@@ -2065,3 +2065,307 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         );
     }
 }
+
+#[test]
+fn t3_code_wrapper_stripping_and_unified_state_dir() {
+    let td = TempDir::new("t3-wrap-state-dir");
+    let ws = td.0.join("ws");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let plugin_data = td.0.join("plugin_data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&plugin_data).unwrap();
+
+    // 1. T3 Code wrapped simple Korean prompt must NOT trigger auto_swarm or visual.
+    let wrapped_single = concat!(
+        "<t3_code_instructions>\n",
+        "## T3 Code interaction mode: Default\n",
+        "- Item 1\n- Item 2\n- Item 3\n",
+        "### Visuals and preview\nUse chart and screenshot.\n",
+        "</t3_code_instructions>\n\n",
+        "<user_request>\n실측테스트\n</user_request><runtime_info>info</runtime_info>"
+    );
+    let pre_single = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-t3-single",
+                "invocationNum": 0,
+                "lastUserInput": wrapped_single,
+                "workspacePaths": [ws]
+            })
+            .to_string(),
+        ),
+    );
+    assert!(pre_single.status.success());
+    let pre_single_val: Value = serde_json::from_slice(&pre_single.stdout).unwrap();
+    let injected = pre_single_val.to_string();
+    assert!(!injected.contains("auto-swarm"), "unexpected auto-swarm: {}", injected);
+    assert!(!injected.contains("category=visual"), "unexpected visual: {}", injected);
+
+    let st_single: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "c-t3-single", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(!st_single["state"]["last_user_input"]
+        .as_str()
+        .unwrap()
+        .contains("t3_code_instructions"));
+    assert!(!st_single["state"]["goal"]
+        .as_str()
+        .unwrap()
+        .contains("t3_code_instructions"));
+
+    // 2. T3 Code wrapped read-only question must return {} and persist turn_read_only=true.
+    let wrapped_ro = concat!(
+        "<t3_code_instructions>\n## T3 Code\n### Visuals\nscreenshot chart\n</t3_code_instructions>\n\n",
+        "<user_request>\n왜 안됨?\n</user_request><runtime_info>info</runtime_info>"
+    );
+    let pre_ro = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-t3-ro",
+                "invocationNum": 0,
+                "lastUserInput": wrapped_ro,
+                "workspacePaths": [ws]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&pre_ro.stdout).unwrap(), json!({}));
+    let st_ro: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "c-t3-ro", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(st_ro["state"]["turn_intent"], "read_only");
+    assert_eq!(st_ro["state"]["turn_read_only"], true);
+    assert_eq!(st_ro["state"]["last_user_input"], "왜 안됨?");
+
+    // 3. Codex wrapped UserPromptSubmit uses the same stripping logic.
+    let codex_ro = run_bin(
+        &["hook", "--codex", "UserPromptSubmit"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-t3-ro",
+                "prompt": wrapped_ro,
+                "cwd": ws
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&codex_ro.stdout).unwrap(), json!({}));
+    let st_codex: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "s-t3-ro", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(st_codex["state"]["turn_intent"], "read_only");
+    assert_eq!(st_codex["state"]["turn_read_only"], true);
+    assert_eq!(st_codex["state"]["last_user_input"], "왜 안됨?");
+
+    // 4. State dir unification: HOME beats PLUGIN_DATA when AGENTWORKFLOW_STATE_DIR is unset.
+    let mut ss_cmd = Command::new(BIN);
+    ss_cmd
+        .args(["hook", "SessionStart"])
+        .env_remove("AGENTWORKFLOW_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("HOME", &fake_home)
+        .env("PLUGIN_DATA", &plugin_data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ss_cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"conversationId": "c-unified", "workspacePaths": [ws]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let ss_out = child.wait_with_output().unwrap();
+    assert!(ss_out.status.success());
+
+    let unified_metrics = fake_home
+        .join(".local")
+        .join("state")
+        .join("agentworkflow")
+        .join("state")
+        .join("_metrics.json");
+    assert!(unified_metrics.is_file(), "expected metrics in HOME state dir");
+    assert!(!plugin_data.join("state").join("_metrics.json").exists());
+
+    let stats_out = Command::new(BIN)
+        .args(["stats", "--json"])
+        .env_remove("AGENTWORKFLOW_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("PLUGIN_DATA")
+        .env("HOME", &fake_home)
+        .output()
+        .unwrap();
+    assert!(stats_out.status.success());
+    let stats_val: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats_val["metrics"]["session_start"], 1);
+
+    // 5. Legacy PLUGIN_DATA/state session migrates non-destructively on first load.
+    let legacy_state = plugin_data.join("state");
+    fs::create_dir_all(&legacy_state).unwrap();
+    fs::write(
+        legacy_state.join("c-legacy.json"),
+        json!({
+            "schema_version": 1,
+            "conversation_id": "c-legacy",
+            "goal": "Legacy active goal",
+            "mode": "boulder",
+            "active": true,
+            "checklist": [{"id": "1", "title": "Finish", "done": false}],
+            "dirty_files": ["src/main.rs"],
+            "paused": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mig_status = Command::new(BIN)
+        .args(["status", "-c", "c-legacy", "--json"])
+        .env_remove("AGENTWORKFLOW_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("HOME", &fake_home)
+        .env("PLUGIN_DATA", &plugin_data)
+        .output()
+        .unwrap();
+    assert!(mig_status.status.success());
+    let mig_val: Value = serde_json::from_slice(&mig_status.stdout).unwrap();
+    assert_eq!(mig_val["status"], "ok");
+    assert_eq!(mig_val["state"]["goal"], "Legacy active goal");
+    assert!(fake_home
+        .join(".local/state/agentworkflow/state/c-legacy.json")
+        .is_file());
+    assert!(legacy_state.join("c-legacy.json").is_file());
+
+    // 6. Relative XDG_STATE_HOME=state is ignored in favor of HOME.
+    let rel_stats = Command::new(BIN)
+        .args(["stats", "--json"])
+        .env_remove("AGENTWORKFLOW_STATE_DIR")
+        .env("XDG_STATE_HOME", "relative_state_should_be_ignored")
+        .env("HOME", &fake_home)
+        .output()
+        .unwrap();
+    assert!(rel_stats.status.success());
+    let rel_val: Value = serde_json::from_slice(&rel_stats.stdout).unwrap();
+    assert_eq!(rel_val["metrics"]["session_start"], 1);
+
+    // 7. Single-extraction consistency on unbalanced inner <user_request> across PreInvocation & PostToolUse edit.
+    let nested_raw =
+        "<user_request><user_request> src/a.rs와 src/b.rs 파서 수정해줘</user_request><runtime_info>info</runtime_info>";
+    let _ = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-single-extract",
+                "invocationNum": 0,
+                "lastUserInput": nested_raw,
+                "workspacePaths": [ws]
+            })
+            .to_string(),
+        ),
+    );
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-single-extract-edit",
+                "lastUserInput": nested_raw,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "edit_file", "args": {"Path": ws.join("a.rs")}}
+            })
+            .to_string(),
+        ),
+    );
+    let s1: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "c-single-extract", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let s2: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "c-single-extract-edit", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        s1["state"]["last_user_input"],
+        "<user_request> src/a.rs와 src/b.rs 파서 수정해줘"
+    );
+    assert_eq!(s1["state"]["last_user_input"], s2["state"]["last_user_input"]);
+    assert_eq!(
+        s1["state"]["last_user_input_hash"],
+        s2["state"]["last_user_input_hash"]
+    );
+
+    // 8. Quoted env assignment in verification command clears dirty_files via PostToolUse.
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-single-extract-edit",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "RUSTFLAGS=\"-D warnings\" cargo test --quiet"}}
+            })
+            .to_string(),
+        ),
+    );
+    let s_verified: Value = serde_json::from_slice(
+        &run_bin(
+            &["status", "-c", "c-single-extract-edit", "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(s_verified["state"]["dirty_files"].as_array().unwrap().is_empty());
+}

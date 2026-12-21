@@ -7,7 +7,9 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use crate::classifier::{classify_prompt, Classification};
+use crate::classifier::{
+    classify_effective_prompt, extract_effective_user_prompt, Classification,
+};
 use crate::config::{load_project_config, ProjectConfig};
 use crate::github::{
     apply_issue_event, detect_issue_tool_call, discover_github_templates, evaluate_issue_gate,
@@ -907,10 +909,12 @@ fn cmd_basename(tok: &str) -> String {
 }
 
 fn segment_is_verification(segment: &str) -> bool {
-    let raw_tokens: Vec<&str> = segment.split_whitespace().collect();
+    let Some(tokens) = tokenize_unquote_shell(segment) else {
+        return false;
+    };
     let mut idx = 0usize;
-    while idx < raw_tokens.len() {
-        let tok = raw_tokens[idx];
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
         if is_env_assignment(tok) {
             idx += 1;
             continue;
@@ -922,13 +926,13 @@ fn segment_is_verification(segment: &str) -> bool {
         }
         break;
     }
-    if idx >= raw_tokens.len() {
+    if idx >= tokens.len() {
         return false;
     }
-    let bin = cmd_basename(raw_tokens[idx]);
-    let rest: Vec<String> = raw_tokens[idx + 1..]
+    let bin = cmd_basename(&tokens[idx]);
+    let rest: Vec<String> = tokens[idx + 1..]
         .iter()
-        .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
+        .map(|t| t.to_ascii_lowercase())
         .collect();
 
     match bin.as_str() {
@@ -1381,6 +1385,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         Some(s) if !s.trim().is_empty() => s,
         _ => return json!({}),
     };
+    let effective_input = extract_effective_user_prompt(last_user_input);
+    if effective_input.is_empty() {
+        return json!({});
+    }
 
     let payload_ws = extract_workspace_paths(payload);
     let payload_cwd = extract_cwd(payload);
@@ -1393,7 +1401,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let artifact_dir = payload
         .get("artifactDirectoryPath")
         .and_then(|v| v.as_str());
-    let turn_key = make_turn_key(payload, last_user_input);
+    let turn_key = make_turn_key(payload, &effective_input);
 
     let store = BoulderStore::new(state_dir);
     let (classification, paused, effective_ws, cfg) = {
@@ -1415,7 +1423,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         }
 
         // Stop-hook continuation re-entry: preserve continuation_count and do not re-inject.
-        if state.pending_continuation && state.matches_turn_input(last_user_input) {
+        if state.pending_continuation && state.matches_turn_input(&effective_input) {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -1425,14 +1433,14 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             return json!({});
         }
 
-        let classification = classify_prompt(last_user_input);
+        let classification = classify_effective_prompt(&effective_input);
         state.continuation_count = 0;
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
         clear_stop_blocker_progress(&mut state.swarm);
-        state.last_user_input = normalize_turn_input(last_user_input);
-        state.last_user_input_hash = fingerprint_turn_input(last_user_input);
+        state.last_user_input = normalize_turn_input(&effective_input);
+        state.last_user_input_hash = fingerprint_turn_input(&effective_input);
         state.turn_intent = classification.intent.clone();
         state.turn_read_only = classification.read_only;
 
@@ -1446,7 +1454,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             state.active = true;
             state.mode = classification.intent.clone();
             if state.goal.trim().is_empty() {
-                state.goal = truncate_chars(last_user_input.trim(), 200);
+                state.goal = truncate_chars(effective_input.trim(), 200);
             }
             should_save = true;
         }
@@ -1545,9 +1553,12 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                 } else {
                     Some(payload_ws.as_slice())
                 };
-                let last_input = payload.get("lastUserInput").and_then(|v| v.as_str());
+                let last_input = payload
+                    .get("lastUserInput")
+                    .and_then(|v| v.as_str())
+                    .map(extract_effective_user_prompt);
                 let (_, edit_status) =
-                    store.record_edit_with_input(cid, &paths, ws_opt, last_input);
+                    store.record_edit_with_input(cid, &paths, ws_opt, last_input.as_deref());
                 if edit_status == LoadStatus::Ok {
                     metrics.record(MetricEvent::PostToolEdit);
                 }
@@ -2484,5 +2495,21 @@ mod tests {
             assert!(mean_ms < 15.0, "{} mean {:.3}ms >= 15ms", event, mean_ms);
             assert!(p95_ms < 15.0, "{} p95 {:.3}ms >= 15ms", event, p95_ms);
         }
+    }
+
+    #[test]
+    fn quoted_env_assignments_recognized_as_verification() {
+        assert!(final_clause_guarantees_verification(
+            r#"RUSTFLAGS="-D warnings" cargo test --quiet"#
+        ));
+        assert!(final_clause_guarantees_verification(
+            r#"CFLAGS="-O2 -g" make test"#
+        ));
+        assert!(final_clause_guarantees_verification(
+            r#"FOO="a b" python3 -m unittest"#
+        ));
+        assert!(!final_clause_guarantees_verification(
+            r#"RUSTFLAGS="-D warnings cargo test"#
+        ));
     }
 }

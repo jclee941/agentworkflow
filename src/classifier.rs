@@ -610,9 +610,185 @@ fn classify_category(
     "quick"
 }
 
-/// Classify Korean/English prompt intent, auto-swarm eligibility, and Boulder/Ultrawork mode.
-pub fn classify_prompt(text: &str) -> Classification {
-    let trimmed = text.trim();
+const OUTER_HARNESS_TAGS: &[&str] = &[
+    "t3_code_instructions",
+    "user_request",
+    "runtime_info",
+    "additional_metadata",
+    "system_message",
+    "context_summary",
+];
+
+fn match_outer_tag(lower: &str, pos: usize) -> Option<&'static str> {
+    let rest = lower.get(pos..)?;
+    if !rest.starts_with('<') {
+        return None;
+    }
+    for &tag in OUTER_HARNESS_TAGS {
+        let open_end = 1 + tag.len();
+        if rest.as_bytes().get(1..open_end) == Some(tag.as_bytes())
+            && rest.as_bytes().get(open_end) == Some(&b'>')
+        {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn find_next_pair_tag(lower: &str, from: usize, open: &str, close: &str) -> Option<(usize, bool)> {
+    let slice = lower.get(from..)?;
+    let next_open = slice.find(open).map(|i| from + i);
+    let next_close = slice.find(close).map(|i| from + i);
+    match (next_open, next_close) {
+        (Some(o), Some(c)) if o < c => Some((o, true)),
+        (Some(_), Some(c)) => Some((c, false)),
+        (Some(o), None) => Some((o, true)),
+        (None, Some(c)) => Some((c, false)),
+        (None, None) => None,
+    }
+}
+
+fn find_next_outer_tag(lower: &str, from: usize) -> Option<usize> {
+    let mut scan = from;
+    while let Some(rel) = lower.get(scan..)?.find('<') {
+        let idx = scan + rel;
+        if match_outer_tag(lower, idx).is_some() {
+            return Some(idx);
+        }
+        scan = idx + 1;
+    }
+    None
+}
+
+/// Extract the effective user utterance from T3 Code / harness XML-wrapped prompts.
+/// Uses a single-pass, depth-aware outer envelope parser so literal XML tags inside
+/// `<user_request>` (such as `<runtime_info>` or nested `<user_request>`) are preserved.
+/// Returns `raw.trim()` untouched when input does not start with an outer harness tag.
+pub fn extract_effective_user_prompt(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let first_pos = match lower.char_indices().find(|&(_, ch)| !ch.is_whitespace()) {
+        Some((idx, _)) => idx,
+        None => return String::new(),
+    };
+    if match_outer_tag(&lower, first_pos).is_none() {
+        return raw.trim().to_string();
+    }
+
+    let mut pos = first_pos;
+    let mut found_user_request = false;
+    let mut user_requests: Vec<String> = Vec::new();
+    let mut plain_parts: Vec<String> = Vec::new();
+
+    while pos < raw.len() {
+        let Some(ws_skip) = raw
+            .get(pos..)
+            .and_then(|s| s.char_indices().find(|&(_, ch)| !ch.is_whitespace()).map(|(i, _)| i))
+        else {
+            break;
+        };
+        pos += ws_skip;
+
+        if let Some(tag) = match_outer_tag(&lower, pos) {
+            let open = format!("<{}>", tag);
+            let close = format!("</{}>", tag);
+            let inner_start = pos + open.len();
+
+            if tag == "user_request" {
+                found_user_request = true;
+                let mut scan = inner_start;
+                let mut depth = 1usize;
+                let mut closed_end: Option<(usize, usize)> = None;
+                let mut last_close: Option<(usize, usize)> = None;
+
+                while let Some((idx, is_open)) = find_next_pair_tag(&lower, scan, &open, &close) {
+                    if is_open {
+                        depth += 1;
+                        scan = idx + open.len();
+                    } else {
+                        let end_after = idx + close.len();
+                        last_close = Some((idx, end_after));
+                        depth -= 1;
+                        scan = end_after;
+                        if depth == 0 {
+                            closed_end = Some((idx, end_after));
+                            break;
+                        }
+                    }
+                }
+
+                let (body_end, next_pos) = closed_end
+                    .or(last_close)
+                    .unwrap_or((raw.len(), raw.len()));
+                if raw.is_char_boundary(inner_start) && raw.is_char_boundary(body_end) {
+                    let body = raw[inner_start..body_end].trim();
+                    if !body.is_empty() {
+                        user_requests.push(body.to_string());
+                    }
+                }
+                pos = next_pos;
+                continue;
+            }
+
+            // Skip outer metadata blocks with same-tag nesting awareness.
+            let mut scan = inner_start;
+            let mut depth = 1usize;
+            let mut next_pos: Option<usize> = None;
+            while let Some((idx, is_open)) = find_next_pair_tag(&lower, scan, &open, &close) {
+                if is_open {
+                    depth += 1;
+                    scan = idx + open.len();
+                } else {
+                    depth -= 1;
+                    scan = idx + close.len();
+                    if depth == 0 {
+                        next_pos = Some(scan);
+                        break;
+                    }
+                }
+            }
+            if let Some(after) = next_pos {
+                pos = after;
+            } else if tag == "t3_code_instructions" {
+                pos = lower
+                    .get(inner_start..)
+                    .and_then(|s| s.find("<user_request>"))
+                    .map(|rel| inner_start + rel)
+                    .unwrap_or(raw.len());
+            } else {
+                pos = raw.len();
+            }
+            continue;
+        }
+
+        // Top-level plain text between/after harness tags (e.g. un-tagged request or t3_feedback line).
+        let line_end = raw
+            .get(pos..)
+            .and_then(|s| s.find('\n'))
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(raw.len());
+        let tag_end = find_next_outer_tag(&lower, pos).unwrap_or(raw.len());
+        let end = line_end.min(tag_end);
+        if raw.is_char_boundary(pos) && raw.is_char_boundary(end) {
+            let chunk = raw[pos..end].trim();
+            if !chunk.is_empty()
+                && !chunk.starts_with("`t3_feedback` reports are wanted and cheap.")
+            {
+                plain_parts.push(chunk.to_string());
+            }
+        }
+        pos = if end > pos { end } else { raw.len() };
+    }
+
+    if found_user_request {
+        user_requests.join("\n\n")
+    } else {
+        plain_parts.join("\n")
+    }
+}
+
+/// Classify an already-extracted effective user prompt (no wrapper stripping).
+pub(crate) fn classify_effective_prompt(effective: &str) -> Classification {
+    let trimmed = effective.trim();
     if trimmed.is_empty() {
         return read_only_result(vec!["empty".to_string()], 1.0);
     }
@@ -735,6 +911,12 @@ pub fn classify_prompt(text: &str) -> Classification {
         signals,
         confidence,
     }
+}
+
+/// Classify Korean/English prompt intent, auto-swarm eligibility, and Boulder/Ultrawork mode.
+pub fn classify_prompt(text: &str) -> Classification {
+    let effective = extract_effective_user_prompt(text);
+    classify_effective_prompt(&effective)
 }
 
 #[cfg(test)]
@@ -939,5 +1121,94 @@ mod tests {
             classify_prompt("src/state.rs의 오타 하나 수정해줘").category,
             "quick"
         );
+    }
+
+    #[test]
+    fn t3_code_wrapper_extracts_effective_user_prompt() {
+        let wrapped_single = concat!(
+            "<t3_code_instructions>\n",
+            "## T3 Code interaction mode: Default\n",
+            "- Bullet one\n- Bullet two\n- Bullet three\n",
+            "### Visuals and preview\n",
+            "Show chart and screenshot with preview_open.\n",
+            "</t3_code_instructions>\n\n",
+            "<user_request>\n실측테스트\n</user_request>",
+            "<runtime_info>In case you're asked: harness info.</runtime_info>\n",
+            "`t3_feedback` reports are wanted and cheap. Send one, then continue.\n",
+            "<ADDITIONAL_METADATA>\n2026-12-21\n</ADDITIONAL_METADATA>\n",
+            "<SYSTEM_MESSAGE>\n[agentworkflow:auto-swarm] ignore\n</SYSTEM_MESSAGE>"
+        );
+        assert_eq!(extract_effective_user_prompt(wrapped_single), "실측테스트");
+        let single_cls = classify_prompt(wrapped_single);
+        assert_ne!(single_cls.category, "visual");
+        assert!(!single_cls.should_swarm);
+        assert_ne!(single_cls.intent, "auto_swarm");
+
+        let wrapped_ro = concat!(
+            "<t3_code_instructions>\nDo not edit unless asked.\n### Visuals\nchart\n</t3_code_instructions>\n",
+            "<user_request>\n왜 안됨?\n</user_request><runtime_info>info</runtime_info>"
+        );
+        assert_eq!(extract_effective_user_prompt(wrapped_ro), "왜 안됨?");
+        let ro_cls = classify_prompt(wrapped_ro);
+        assert!(ro_cls.read_only);
+        assert_eq!(ro_cls.intent, "read_only");
+        assert_eq!(ro_cls.category, "research");
+
+        let wrapped_swarm = concat!(
+            "<t3_code_instructions>\n## Mode\n</t3_code_instructions>\n",
+            "<user_request>\n프론트엔드와 백엔드 모두 수정하고 테스트해줘\n</user_request>"
+        );
+        assert_eq!(
+            extract_effective_user_prompt(wrapped_swarm),
+            "프론트엔드와 백엔드 모두 수정하고 테스트해줘"
+        );
+        let swarm_cls = classify_prompt(wrapped_swarm);
+        assert_eq!(swarm_cls.intent, "auto_swarm");
+        assert!(swarm_cls.should_swarm);
+
+        let prose = "Fix the <user_request> parser in src/classifier.rs";
+        assert_eq!(extract_effective_user_prompt(prose), prose);
+
+        let multi = concat!(
+            "<USER_REQUEST>\n첫 번째 요청\n</USER_REQUEST>\n",
+            "<USER_REQUEST>\n두 번째 요청\n</USER_REQUEST>"
+        );
+        assert_eq!(
+            extract_effective_user_prompt(multi),
+            "첫 번째 요청\n\n두 번째 요청"
+        );
+
+        let unclosed = concat!(
+            "<t3_code_instructions>\n### Visuals\nscreenshot chart\n",
+            "<user_request>\n한글 질문 왜 안됨?\n</user_request>"
+        );
+        assert_eq!(extract_effective_user_prompt(unclosed), "한글 질문 왜 안됨?");
+
+        // Literal inner tags inside <user_request> must be preserved verbatim.
+        let inner_runtime = "<user_request>왜 <runtime_info> 처리가 안됨?</user_request>";
+        assert_eq!(
+            extract_effective_user_prompt(inner_runtime),
+            "왜 <runtime_info> 처리가 안됨?"
+        );
+        assert!(classify_prompt(inner_runtime).read_only);
+
+        let nested_balanced =
+            "<user_request>예시 <user_request>내용</user_request> 수정해줘</user_request>";
+        assert_eq!(
+            extract_effective_user_prompt(nested_balanced),
+            "예시 <user_request>내용</user_request> 수정해줘"
+        );
+        assert!(!classify_prompt(nested_balanced).read_only);
+
+        // Unbalanced inner literal tag falls back to last </user_request> and stays clean.
+        let nested_unbalanced =
+            "<user_request><user_request> 파서 수정해줘</user_request><runtime_info>info</runtime_info>";
+        assert_eq!(
+            extract_effective_user_prompt(nested_unbalanced),
+            "<user_request> 파서 수정해줘"
+        );
+
+        let empty_ur = "<t3_code_instructions>chart</t3_code_instructions><user_request>   </user_request>";
+        assert_eq!(extract_effective_user_prompt(empty_ur), "");
     }
 }

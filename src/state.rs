@@ -56,12 +56,12 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Normalize prompt text for bounded storage in `BoulderState.last_user_input`.
+/// Normalize an already-extracted prompt for bounded storage in `BoulderState.last_user_input`.
 pub fn normalize_turn_input(input: &str) -> String {
     truncate_chars(input.trim(), MAX_LAST_USER_INPUT_CHARS)
 }
 
-/// Stable 64-bit FNV-1a fingerprint plus char count of `input.trim()` (zero dependencies).
+/// Stable 64-bit FNV-1a fingerprint plus char count of an already-extracted prompt (zero deps).
 pub fn fingerprint_turn_input(input: &str) -> String {
     let trimmed = input.trim();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -205,37 +205,56 @@ pub fn default_state(conversation_id: &str, workspace_paths: Option<&[String]>) 
     state
 }
 
-/// Resolve state directory: explicit > AGENTWORKFLOW_STATE_DIR > PLUGIN_DATA/state > XDG default.
-pub fn resolve_state_dir(explicit: Option<&Path>) -> PathBuf {
+fn resolve_state_dir_from(
+    explicit: Option<&Path>,
+    env_state_dir: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+    plugin_data: Option<&str>,
+) -> PathBuf {
     if let Some(dir) = explicit {
         if !dir.as_os_str().is_empty() {
             return dir.to_path_buf();
         }
     }
-    if let Ok(val) = env::var("AGENTWORKFLOW_STATE_DIR") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    if let Some(trimmed) = env_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
     }
-    if let Ok(val) = env::var("PLUGIN_DATA") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("state");
-        }
-    }
-    if let Ok(val) = env::var("XDG_STATE_HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
+    if let Some(trimmed) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(trimmed).is_absolute() {
             return PathBuf::from(trimmed).join("agentworkflow").join("state");
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
+    if let Some(trimmed) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed)
+            .join(".local")
+            .join("state")
+            .join("agentworkflow")
+            .join("state");
+    }
+    if let Some(trimmed) = plugin_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed).join("state");
+    }
+    PathBuf::from(".")
         .join(".local")
         .join("state")
         .join("agentworkflow")
         .join("state")
+}
+
+/// Resolve state directory: explicit > AGENTWORKFLOW_STATE_DIR > XDG_STATE_HOME > HOME/.local/state > PLUGIN_DATA/state fallback.
+pub fn resolve_state_dir(explicit: Option<&Path>) -> PathBuf {
+    let env_state_dir = env::var("AGENTWORKFLOW_STATE_DIR").ok();
+    let xdg_state_home = env::var("XDG_STATE_HOME").ok();
+    let home = env::var("HOME").ok();
+    let plugin_data = env::var("PLUGIN_DATA").ok();
+    resolve_state_dir_from(
+        explicit,
+        env_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+        plugin_data.as_deref(),
+    )
 }
 
 /// Sanitize conversationId into a single safe filename component (prevents path traversal).
@@ -488,15 +507,53 @@ fn is_owned_state_file(path: &Path, expected_safe_id: &str) -> bool {
         && obj.get("paused").map(|v| v.is_boolean()).unwrap_or(false)
 }
 
+fn resolve_legacy_plugin_data_state_dir(
+    explicit: Option<&Path>,
+    resolved: &Path,
+) -> Option<PathBuf> {
+    if explicit.map(|p| !p.as_os_str().is_empty()).unwrap_or(false) {
+        return None;
+    }
+    if env::var("AGENTWORKFLOW_STATE_DIR")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let pd = env::var("PLUGIN_DATA").ok()?;
+    let trimmed = pd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let legacy = PathBuf::from(trimmed).join("state");
+    if legacy == resolved {
+        return None;
+    }
+    Some(legacy)
+}
+
 #[derive(Debug, Clone)]
 pub struct BoulderStore {
     state_dir: PathBuf,
+    legacy_state_dir: Option<PathBuf>,
 }
 
 impl BoulderStore {
     pub fn new(state_dir: Option<&Path>) -> Self {
+        let resolved = resolve_state_dir(state_dir);
+        let legacy_state_dir = resolve_legacy_plugin_data_state_dir(state_dir, &resolved);
         Self {
-            state_dir: resolve_state_dir(state_dir),
+            state_dir: resolved,
+            legacy_state_dir,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_legacy(state_dir: &Path, legacy_state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            legacy_state_dir: Some(legacy_state_dir.to_path_buf()),
         }
     }
 
@@ -518,6 +575,7 @@ impl BoulderStore {
     }
 
     /// Load state fail-open: never panics; returns `Corrupt` on invalid JSON, mismatch, or I/O failure.
+    /// Non-destructively migrates a valid matching session from legacy `PLUGIN_DATA/state` when absent.
     pub fn load(&self, conversation_id: &str) -> (BoulderState, LoadStatus) {
         let safe_id = sanitize_conversation_id(conversation_id);
         let path = self.state_dir.join(format!("{}.json", safe_id));
@@ -527,6 +585,19 @@ impl BoulderStore {
                 Some(state) => (state, LoadStatus::Ok),
                 None => (default_state(&safe_id, None), LoadStatus::Corrupt),
             },
+            (_, LoadStatus::Missing) => {
+                if let Some(legacy_dir) = &self.legacy_state_dir {
+                    let legacy_path = legacy_dir.join(format!("{}.json", safe_id));
+                    if let (Some(val), LoadStatus::Ok) = read_json_object(&legacy_path) {
+                        if let Some(mut state) = parse_owned_state_value(val, &safe_id) {
+                            let _ = atomic_write_json(&path, &state);
+                            state.conversation_id = safe_id;
+                            return (state, LoadStatus::Ok);
+                        }
+                    }
+                }
+                (default_state(&safe_id, None), LoadStatus::Missing)
+            }
             (_, st) => (default_state(&safe_id, None), st),
         }
     }
@@ -1393,5 +1464,90 @@ mod tests {
             debounce_file_path(None, Some(&td.0))
         );
         assert!(!store.path_for("___").file_name().unwrap().to_string_lossy().starts_with('_'));
+    }
+
+    #[test]
+    fn resolve_state_dir_priority_unifies_home_and_xdg_over_plugin_data() {
+        let explicit = Path::new("/tmp/explicit-state");
+        assert_eq!(
+            resolve_state_dir_from(
+                Some(explicit),
+                Some("/tmp/env-state"),
+                Some("/tmp/xdg"),
+                Some("/tmp/home"),
+                Some("/tmp/plugin-data"),
+            ),
+            PathBuf::from("/tmp/explicit-state")
+        );
+        assert_eq!(
+            resolve_state_dir_from(
+                None,
+                Some("/tmp/env-state"),
+                Some("/tmp/xdg"),
+                Some("/tmp/home"),
+                Some("/tmp/plugin-data"),
+            ),
+            PathBuf::from("/tmp/env-state")
+        );
+        assert_eq!(
+            resolve_state_dir_from(
+                None,
+                Some("  "),
+                Some("/tmp/xdg"),
+                Some("/tmp/home"),
+                Some("/tmp/plugin-data"),
+            ),
+            PathBuf::from("/tmp/xdg/agentworkflow/state")
+        );
+        assert_eq!(
+            resolve_state_dir_from(None, None, None, Some("/tmp/home"), Some("/tmp/plugin-data")),
+            PathBuf::from("/tmp/home/.local/state/agentworkflow/state")
+        );
+        assert_eq!(
+            resolve_state_dir_from(None, None, None, Some(" "), Some("/tmp/plugin-data")),
+            PathBuf::from("/tmp/plugin-data/state")
+        );
+        // Relative XDG_STATE_HOME must be ignored per XDG Base Directory spec.
+        assert_eq!(
+            resolve_state_dir_from(None, None, Some("state"), Some("/tmp/home"), Some("/tmp/plugin-data")),
+            PathBuf::from("/tmp/home/.local/state/agentworkflow/state")
+        );
+        assert_eq!(
+            resolve_state_dir_from(None, None, None, None, None),
+            PathBuf::from("./.local/state/agentworkflow/state")
+        );
+    }
+
+    #[test]
+    fn legacy_plugin_data_session_migrates_nondestructively() {
+        let td = TestDir::new("legacy-migrate");
+        let new_dir = td.0.join("new_state");
+        let legacy_dir = td.0.join("plugin_data").join("state");
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let legacy_store = BoulderStore::new(Some(&legacy_dir));
+        let mut st = legacy_store
+            .init_boulder("mig-1", "Keep me", &["item".to_string()], "boulder", 3, &[])
+            .unwrap();
+        st.dirty_files.push("src/lib.rs".to_string());
+        st.paused = true;
+        legacy_store.save(&mut st).unwrap();
+
+        // Corrupt legacy file must be ignored cleanly.
+        fs::write(legacy_dir.join("mig-bad.json"), "{broken").unwrap();
+
+        let store = BoulderStore::new_with_legacy(&new_dir, &legacy_dir);
+        let (loaded, status) = store.load("mig-1");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(loaded.goal, "Keep me");
+        assert_eq!(loaded.dirty_files, vec!["src/lib.rs".to_string()]);
+        assert!(loaded.paused);
+        assert!(new_dir.join("mig-1.json").is_file());
+        assert!(legacy_dir.join("mig-1.json").is_file());
+
+        let (_, bad_status) = store.load("mig-bad");
+        assert_eq!(bad_status, LoadStatus::Missing);
+        assert!(!new_dir.join("mig-bad.json").exists());
     }
 }

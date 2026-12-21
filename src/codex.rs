@@ -7,7 +7,9 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use crate::classifier::{classify_prompt, Classification};
+use crate::classifier::{
+    classify_effective_prompt, extract_effective_user_prompt, Classification,
+};
 use crate::config::{load_project_config, ProjectConfig};
 use crate::github::{apply_issue_event, detect_issue_tool_call, discover_github_templates};
 use crate::hooks::{
@@ -595,6 +597,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     let Some(prompt) = non_empty_str(payload, "prompt") else {
         return json!({});
     };
+    let effective_prompt = extract_effective_user_prompt(prompt);
+    if effective_prompt.is_empty() {
+        return json!({});
+    }
 
     let cwd = extract_cwd(payload);
     if let Some(dir) = cwd {
@@ -603,7 +609,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         }
     }
 
-    let turn_key = make_codex_turn_key(payload, prompt);
+    let turn_key = make_codex_turn_key(payload, &effective_prompt);
     let store = BoulderStore::new(state_dir);
 
     let (classification, paused, effective_ws, cfg) = {
@@ -620,7 +626,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             return json!({});
         }
 
-        if state.pending_continuation && state.matches_turn_input(prompt) {
+        if state.pending_continuation && state.matches_turn_input(&effective_prompt) {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -630,14 +636,14 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             return json!({});
         }
 
-        let classification = classify_prompt(prompt);
+        let classification = classify_effective_prompt(&effective_prompt);
         state.continuation_count = 0;
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
         clear_stop_blocker_progress(&mut state.swarm);
-        state.last_user_input = normalize_turn_input(prompt);
-        state.last_user_input_hash = fingerprint_turn_input(prompt);
+        state.last_user_input = normalize_turn_input(&effective_prompt);
+        state.last_user_input_hash = fingerprint_turn_input(&effective_prompt);
         state.turn_intent = classification.intent.clone();
         state.turn_read_only = classification.read_only;
 
@@ -651,7 +657,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             state.active = true;
             state.mode = classification.intent.clone();
             if state.goal.trim().is_empty() {
-                state.goal = truncate_chars(prompt.trim(), 200);
+                state.goal = truncate_chars(effective_prompt.trim(), 200);
             }
             should_save = true;
         }

@@ -5,7 +5,7 @@
 | OmO (`oh-my-opencode`) 개념 | `agentworkflow` 네이티브 구현 | 핵심 차이 |
 | --- | --- | --- |
 | **Sisyphus / `ultrawork` (`ulw`)** | `PreInvocation` (`invocationNum == 0`) 의도·복잡도 분류기 + `auto-swarm` 스킬 자동 주입 | 키워드(`ulw` 등) 수동 입력 불필요; `"끝까지"`/`"다해"`/≥2 독립 슬라이스 감지 시 자동 승격 |
-| **`.sisyphus/boulder.json`** | `$PLUGIN_DATA/state/<conversationId>.json` (원자적 고유 `tmp` + `fs::rename`) | 목표, 체크리스트, `dirty_files`, 검증 시각/명령, `continuation_count`, `paused`, PR 상태 영속화 |
+| **`.sisyphus/boulder.json`** | `$XDG_STATE_HOME/agentworkflow/state/<conversationId>.json` (기본 `~/.local/state/agentworkflow/state`, 원자적 고유 `tmp` + `fs::rename`; AGY ACP·`agy` CLI·Codex·`agentwf` CLI 단일 통일, `PLUGIN_DATA`는 fallback) | 목표, 체크리스트, `dirty_files`, 검증 시각/명령, `continuation_count`, `paused`, PR 상태 영속화 |
 | **Todo-Continuation-Enforcer** | Antigravity `Stop` 훅 (`terminationReason == "NO_TOOL_CALL"`, `fullyIdle`, `continuationActive` 검사) | 미완료·미검증·백그라운드 미종료 시 `{"decision":"continue","reason":"..."}` 반환 (루프 브레이커 내) |
 | **Post-edit LSP / Test Gate** | Antigravity `PostToolUse` 훅 (`toolCall.name`, `toolCall.args`, `error`) | 편집 도구(`edit_file`, `write_file`, `apply_edits`) 감지 시 `dirty_files` 기록; 테스트/린트 명령 성공 시 `verified_at` 갱신 및 `dirty` 해제 |
 | **Multi-layer Agent Team** | Antigravity 네이티브 `swarm` (`auto-swarm` 스킬: workers + `@verifier` + `@monitor`, `workspace: "share"`) + T3 Code `delegate_task` | 자체 오케스트레이터/역할 20종 대신 런타임 네이티브 + `antigravity ↔ codex` 교차 리뷰 재사용 |
