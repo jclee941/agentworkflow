@@ -1,0 +1,37 @@
+{
+  "agentworkflow": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if [ -n \"${AGENTWORKFLOW_BIN:-}\" ] && [ -x \"$AGENTWORKFLOW_BIN\" ]; then exec \"$AGENTWORKFLOW_BIN\" hook SessionStart; elif [ -x ../target/release/agentwf ]; then exec ../target/release/agentwf hook SessionStart; elif [ -x ../target/debug/agentwf ]; then exec ../target/debug/agentwf hook SessionStart; elif [ -x ./bin/agentwf ]; then exec ./bin/agentwf hook SessionStart; elif B=\"$(command -v agentwf 2>/dev/null)\" && [ -n \"$B\" ]; then exec \"$B\" hook SessionStart; else printf '{}\\n'; fi",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "if [ -n \"${AGENTWORKFLOW_BIN:-}\" ] && [ -x \"$AGENTWORKFLOW_BIN\" ]; then exec \"$AGENTWORKFLOW_BIN\" hook PreInvocation; elif [ -x ../target/release/agentwf ]; then exec ../target/release/agentwf hook PreInvocation; elif [ -x ../target/debug/agentwf ]; then exec ../target/debug/agentwf hook PreInvocation; elif [ -x ./bin/agentwf ]; then exec ./bin/agentwf hook PreInvocation; elif B=\"$(command -v agentwf 2>/dev/null)\" && [ -n \"$B\" ]; then exec \"$B\" hook PreInvocation; else printf '{}\\n'; fi",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|run_command|bash|shell|exec_command|mcp_agy-fast_fast_run_checks|fast_run_checks",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${AGENTWORKFLOW_BIN:-}\" ] && [ -x \"$AGENTWORKFLOW_BIN\" ]; then exec \"$AGENTWORKFLOW_BIN\" hook PostToolUse; elif [ -x ../target/release/agentwf ]; then exec ../target/release/agentwf hook PostToolUse; elif [ -x ../target/debug/agentwf ]; then exec ../target/debug/agentwf hook PostToolUse; elif [ -x ./bin/agentwf ]; then exec ./bin/agentwf hook PostToolUse; elif B=\"$(command -v agentwf 2>/dev/null)\" && [ -n \"$B\" ]; then exec \"$B\" hook PostToolUse; else printf '{}\\n'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "if [ -n \"${AGENTWORKFLOW_BIN:-}\" ] && [ -x \"$AGENTWORKFLOW_BIN\" ]; then exec \"$AGENTWORKFLOW_BIN\" hook Stop; elif [ -x ../target/release/agentwf ]; then exec ../target/release/agentwf hook Stop; elif [ -x ../target/debug/agentwf ]; then exec ../target/debug/agentwf hook Stop; elif [ -x ./bin/agentwf ]; then exec ./bin/agentwf hook Stop; elif B=\"$(command -v agentwf 2>/dev/null)\" && [ -n \"$B\" ]; then exec \"$B\" hook Stop; else printf '{}\\n'; fi",
+        "timeout": 5
+      }
+    ]
+  }
+}

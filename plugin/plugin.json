@@ -1,0 +1,18 @@
+{
+  "name": "agentworkflow",
+  "displayName": "agentworkflow",
+  "version": "0.1.0",
+  "description": "Lightweight autonomous workflow control loop (intent classifier, persistent Boulder state, PostToolUse edit/verification tracking, and Stop continuation enforcer) for Antigravity, Codex, and T3 Code.",
+  "author": {
+    "name": "jclee941"
+  },
+  "license": "MIT",
+  "keywords": [
+    "workflow",
+    "hooks",
+    "boulder",
+    "auto-swarm",
+    "autonomous",
+    "antigravity"
+  ]
+}

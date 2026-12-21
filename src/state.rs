@@ -1,0 +1,1101 @@
+//! Atomic per-conversation Boulder state store and turn-debounce helpers.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_CONTINUATIONS: usize = 3;
+pub const MAX_VERIFICATION_HISTORY: usize = 20;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+fn default_mode() -> String {
+    "idle".to_string()
+}
+
+fn default_max_continuations() -> usize {
+    DEFAULT_MAX_CONTINUATIONS
+}
+
+pub fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Truncate on UTF-8 char boundaries (safe for Korean/Unicode text).
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadStatus {
+    Ok,
+    Missing,
+    Corrupt,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ChecklistItem {
+    pub id: String,
+    pub title: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VerificationRecord {
+    pub command: String,
+    pub ok: bool,
+    pub error: String,
+    pub at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PrState {
+    pub url: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoulderState {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub conversation_id: String,
+    pub workspace_paths: Vec<String>,
+    pub goal: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    pub active: bool,
+    pub checklist: Vec<ChecklistItem>,
+    pub dirty_files: Vec<String>,
+    pub verifications: Vec<VerificationRecord>,
+    pub last_verified_at: Option<f64>,
+    pub last_verified_command: String,
+    pub last_verification_ok: Option<bool>,
+    pub last_edit_at: Option<f64>,
+    pub continuation_count: usize,
+    #[serde(default = "default_max_continuations")]
+    pub max_continuations: usize,
+    pub pending_continuation: bool,
+    pub paused: bool,
+    pub last_user_input: String,
+    pub turn_intent: String,
+    pub turn_read_only: bool,
+    pub pr: PrState,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+impl Default for BoulderState {
+    fn default() -> Self {
+        let now = now_secs();
+        Self {
+            schema_version: SCHEMA_VERSION,
+            conversation_id: "default".to_string(),
+            workspace_paths: Vec::new(),
+            goal: String::new(),
+            mode: default_mode(),
+            active: false,
+            checklist: Vec::new(),
+            dirty_files: Vec::new(),
+            verifications: Vec::new(),
+            last_verified_at: None,
+            last_verified_command: String::new(),
+            last_verification_ok: None,
+            last_edit_at: None,
+            continuation_count: 0,
+            max_continuations: DEFAULT_MAX_CONTINUATIONS,
+            pending_continuation: false,
+            paused: false,
+            last_user_input: String::new(),
+            turn_intent: String::new(),
+            turn_read_only: false,
+            pr: PrState::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+pub fn default_state(conversation_id: &str, workspace_paths: Option<&[String]>) -> BoulderState {
+    let mut state = BoulderState::default();
+    state.conversation_id = sanitize_conversation_id(conversation_id);
+    if let Some(paths) = workspace_paths {
+        state.workspace_paths = paths
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .cloned()
+            .collect();
+    }
+    state
+}
+
+/// Resolve state directory: explicit > AGENTWORKFLOW_STATE_DIR > PLUGIN_DATA/state > XDG default.
+pub fn resolve_state_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        if !dir.as_os_str().is_empty() {
+            return dir.to_path_buf();
+        }
+    }
+    if let Ok(val) = env::var("AGENTWORKFLOW_STATE_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(val) = env::var("PLUGIN_DATA") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("state");
+        }
+    }
+    if let Ok(val) = env::var("XDG_STATE_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("agentworkflow").join("state");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("state")
+        .join("agentworkflow")
+        .join("state")
+}
+
+/// Sanitize conversationId into a single safe filename component (prevents path traversal).
+pub fn sanitize_conversation_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(128));
+    let mut dot_run = 0usize;
+    for ch in trimmed.chars() {
+        let safe = ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-';
+        if safe {
+            if ch == '.' {
+                dot_run += 1;
+                if dot_run == 1 {
+                    out.push('.');
+                } else if dot_run == 2 {
+                    // Collapse consecutive '..' into a single '_'.
+                    out.pop();
+                    out.push('_');
+                }
+            } else {
+                dot_run = 0;
+                out.push(ch);
+            }
+        } else {
+            dot_run = 0;
+            out.push('_');
+        }
+    }
+    let stripped = out.trim_matches('.');
+    let truncated = truncate_chars(stripped, 128);
+    let final_str = truncated.trim_end_matches('.');
+    if final_str.is_empty()
+        || final_str == "."
+        || final_str == ".."
+        || !final_str.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        "default".to_string()
+    } else {
+        final_str.to_string()
+    }
+}
+
+/// Write JSON atomically via a unique temp file in the same directory and `fs::rename`.
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let payload = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let tmp_path = parent.join(format!(
+        "{}.{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        now_nanos(),
+        seq
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res: io::Result<()> = (|| {
+        let mut file: File = opts.open(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.write_all(b"\n")?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn read_json_object(path: &Path) -> (Option<Value>, LoadStatus) {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, LoadStatus::Missing),
+        Err(_) => return (None, LoadStatus::Corrupt),
+    };
+    if raw.trim().is_empty() {
+        return (None, LoadStatus::Corrupt);
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(val) if val.is_object() => (Some(val), LoadStatus::Ok),
+        _ => (None, LoadStatus::Corrupt),
+    }
+}
+
+const LOCK_MAX_ATTEMPTS: usize = 40;
+const LOCK_RETRY_MS: u64 = 1;
+const LOCK_STALE_SECS: u64 = 5;
+const LOCK_MAX_STALE_BREAKS: usize = 2;
+
+/// RAII inter-process lockfile (`O_CREAT | O_EXCL` + `Drop` cleanup).
+pub struct FileLock {
+    path: PathBuf,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn lock_path_for(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquire an exclusive advisory lockfile for `target` (fail-open `None` on timeout/IO error).
+pub fn acquire_lock(target: &Path) -> Option<FileLock> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    let lock_path = lock_path_for(target);
+    let mut stale_breaks = 0usize;
+
+    for attempt in 0..LOCK_MAX_ATTEMPTS {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                return Some(FileLock { path: lock_path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if stale_breaks < LOCK_MAX_STALE_BREAKS {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(mtime) = meta.modified() {
+                            if let Ok(age) = SystemTime::now().duration_since(mtime) {
+                                if age > Duration::from_secs(LOCK_STALE_SECS) {
+                                    let _ = fs::remove_file(&lock_path);
+                                    stale_breaks += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if attempt + 1 < LOCK_MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(LOCK_RETRY_MS));
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn parse_owned_state_value(val: Value, expected_safe_id: &str) -> Option<BoulderState> {
+    let obj = val.as_object()?;
+    if obj.get("schema_version").and_then(|v| v.as_u64()) != Some(SCHEMA_VERSION as u64) {
+        return None;
+    }
+    let raw_cid = obj.get("conversation_id").and_then(|v| v.as_str())?;
+    if raw_cid.trim().is_empty() || sanitize_conversation_id(raw_cid) != expected_safe_id {
+        return None;
+    }
+    let mut state = serde_json::from_value::<BoulderState>(val).ok()?;
+    state.conversation_id = expected_safe_id.to_string();
+    if state.max_continuations == 0 {
+        state.max_continuations = DEFAULT_MAX_CONTINUATIONS;
+    }
+    if state.mode.trim().is_empty() {
+        state.mode = default_mode();
+    }
+    Some(state)
+}
+
+fn is_owned_state_file(path: &Path, expected_safe_id: &str) -> bool {
+    let (Some(Value::Object(obj)), LoadStatus::Ok) = read_json_object(path) else {
+        return false;
+    };
+    if obj.get("schema_version").and_then(|v| v.as_u64()) != Some(SCHEMA_VERSION as u64) {
+        return false;
+    }
+    let Some(raw_cid) = obj.get("conversation_id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if raw_cid.trim().is_empty() || sanitize_conversation_id(raw_cid) != expected_safe_id {
+        return false;
+    }
+    obj.get("dirty_files").map(|v| v.is_array()).unwrap_or(false)
+        && obj.get("checklist").map(|v| v.is_array()).unwrap_or(false)
+        && obj.get("paused").map(|v| v.is_boolean()).unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct BoulderStore {
+    state_dir: PathBuf,
+}
+
+impl BoulderStore {
+    pub fn new(state_dir: Option<&Path>) -> Self {
+        Self {
+            state_dir: resolve_state_dir(state_dir),
+        }
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn path_for(&self, conversation_id: &str) -> PathBuf {
+        let safe_id = sanitize_conversation_id(conversation_id);
+        self.state_dir.join(format!("{}.json", safe_id))
+    }
+
+    pub fn lock_for(&self, conversation_id: &str) -> Option<FileLock> {
+        acquire_lock(&self.path_for(conversation_id))
+    }
+
+    pub fn exists(&self, conversation_id: &str) -> bool {
+        self.path_for(conversation_id).is_file()
+    }
+
+    /// Load state fail-open: never panics; returns `Corrupt` on invalid JSON, mismatch, or I/O failure.
+    pub fn load(&self, conversation_id: &str) -> (BoulderState, LoadStatus) {
+        let safe_id = sanitize_conversation_id(conversation_id);
+        let path = self.state_dir.join(format!("{}.json", safe_id));
+        let (maybe_val, status) = read_json_object(&path);
+        match (maybe_val, status) {
+            (Some(val), LoadStatus::Ok) => match parse_owned_state_value(val, &safe_id) {
+                Some(state) => (state, LoadStatus::Ok),
+                None => (default_state(&safe_id, None), LoadStatus::Corrupt),
+            },
+            (_, st) => (default_state(&safe_id, None), st),
+        }
+    }
+
+    pub fn save(&self, state: &mut BoulderState) -> io::Result<PathBuf> {
+        let safe_id = sanitize_conversation_id(&state.conversation_id);
+        state.conversation_id = safe_id.clone();
+        state.schema_version = SCHEMA_VERSION;
+        state.updated_at = now_secs();
+        let path = self.state_dir.join(format!("{}.json", safe_id));
+        atomic_write_json(&path, state)?;
+        Ok(path)
+    }
+
+    pub fn init_boulder(
+        &self,
+        conversation_id: &str,
+        goal: &str,
+        checklist: &[String],
+        mode: &str,
+        max_continuations: usize,
+        workspace_paths: &[String],
+    ) -> io::Result<BoulderState> {
+        let _lock = self.lock_for(conversation_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "failed to acquire state lock")
+        })?;
+        let mut state = default_state(conversation_id, Some(workspace_paths));
+        state.goal = goal.trim().to_string();
+        state.mode = if mode.trim().is_empty() {
+            "boulder".to_string()
+        } else {
+            mode.trim().to_string()
+        };
+        state.active = true;
+        state.max_continuations = if max_continuations >= 1 {
+            max_continuations
+        } else {
+            DEFAULT_MAX_CONTINUATIONS
+        };
+        state.checklist = checklist
+            .iter()
+            .filter_map(|title| {
+                let t = title.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+            .enumerate()
+            .map(|(idx, title)| ChecklistItem {
+                id: format!("item-{}", idx + 1),
+                title,
+                done: false,
+            })
+            .collect();
+        self.save(&mut state)?;
+        Ok(state)
+    }
+
+    /// Record unique edited paths into `dirty_files`. Refuses to overwrite corrupt state.
+    pub fn record_edit(
+        &self,
+        conversation_id: &str,
+        file_paths: &[String],
+        workspace_paths: Option<&[String]>,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        let mut seen: HashSet<String> = state
+            .dirty_files
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .cloned()
+            .collect();
+        state.dirty_files.retain(|p| !p.trim().is_empty());
+        let mut had_non_empty = false;
+        for raw in file_paths {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty() {
+                had_non_empty = true;
+                if seen.insert(cleaned.to_string()) {
+                    state.dirty_files.push(cleaned.to_string());
+                }
+            }
+        }
+        if had_non_empty {
+            state.last_edit_at = Some(now_secs());
+        }
+        if let Some(ws) = workspace_paths {
+            let cleaned_ws: Vec<String> = ws
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .cloned()
+                .collect();
+            if !cleaned_ws.is_empty() {
+                state.workspace_paths = cleaned_ws;
+            }
+        }
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Record verification result; clears `dirty_files` on pass. Refuses to overwrite corrupt state.
+    pub fn record_verification(
+        &self,
+        conversation_id: &str,
+        command: &str,
+        ok: bool,
+        error: &str,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        let now = now_secs();
+        let cmd_str = truncate_chars(command, 240);
+        let err_str = truncate_chars(error, 200);
+        state.verifications.push(VerificationRecord {
+            command: cmd_str.clone(),
+            ok,
+            error: err_str,
+            at: now,
+        });
+        if state.verifications.len() > MAX_VERIFICATION_HISTORY {
+            let drop_n = state.verifications.len() - MAX_VERIFICATION_HISTORY;
+            state.verifications.drain(0..drop_n);
+        }
+        state.last_verification_ok = Some(ok);
+        if ok {
+            state.last_verified_at = Some(now);
+            state.last_verified_command = cmd_str;
+            state.dirty_files.clear();
+        }
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Toggle paused state; resuming resets `continuation_count` and `pending_continuation`.
+    pub fn set_paused(&self, conversation_id: &str, paused: bool) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        state.paused = paused;
+        if !paused {
+            state.continuation_count = 0;
+            state.pending_continuation = false;
+        }
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Mark checklist item matching `id` or 1-based integer index.
+    pub fn mark_checklist_done(
+        &self,
+        conversation_id: &str,
+        selector: &str,
+        done: bool,
+    ) -> (BoulderState, bool) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), false);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, false);
+        }
+        let sel = selector.trim();
+        let mut target_idx = state.checklist.iter().position(|item| item.id == sel);
+        if target_idx.is_none() && !sel.is_empty() && sel.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(pos) = sel.parse::<usize>() {
+                if pos >= 1 && pos <= state.checklist.len() {
+                    target_idx = Some(pos - 1);
+                }
+            }
+        }
+        let idx = match target_idx {
+            Some(i) => i,
+            None => return (state, false),
+        };
+        state.checklist[idx].done = done;
+        if self.save(&mut state).is_err() {
+            return (state, false);
+        }
+        (state, true)
+    }
+
+    pub fn clear(&self, conversation_id: &str) -> io::Result<bool> {
+        let path = self.path_for(conversation_id);
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Remove only verified Boulder state JSON files matching schema and filename/conversation_id.
+    pub fn clear_all(&self) -> io::Result<usize> {
+        let entries = match fs::read_dir(&self.state_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut removed = 0usize;
+        for entry_res in entries {
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".json") || name_str.starts_with('_') {
+                continue;
+            }
+            let stem = &name_str[..name_str.len() - 5];
+            if !is_owned_state_file(&path, stem) {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn list_states(&self) -> Vec<(BoulderState, LoadStatus)> {
+        let entries = match fs::read_dir(&self.state_dir) {
+            Ok(rd) => rd,
+            Err(_) => return Vec::new(),
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let name = e.file_name().to_str()?.to_string();
+                if name.ends_with(".json") && !name.starts_with('_') {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+
+        let mut results = Vec::with_capacity(names.len());
+        for name in names {
+            let cid = &name[..name.len() - 5];
+            let path = self.state_dir.join(&name);
+            let (maybe_val, status) = read_json_object(&path);
+            match (maybe_val, status) {
+                (Some(val), LoadStatus::Ok) => match parse_owned_state_value(val, cid) {
+                    Some(state) => results.push((state, LoadStatus::Ok)),
+                    None => results.push((default_state(cid, None), LoadStatus::Corrupt)),
+                },
+                _ => results.push((default_state(cid, None), LoadStatus::Corrupt)),
+            }
+        }
+        results
+    }
+}
+
+pub fn debounce_file_path(artifact_dir: Option<&str>, state_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = artifact_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("scratch")
+                .join(".hook_state.json");
+        }
+    }
+    resolve_state_dir(state_dir).join("_hook_state.json")
+}
+
+pub fn is_turn_debounced(
+    artifact_dir: Option<&str>,
+    conversation_id: &str,
+    turn_key: &str,
+    state_dir: Option<&Path>,
+) -> bool {
+    let path = debounce_file_path(artifact_dir, state_dir);
+    let (maybe_val, status) = read_json_object(&path);
+    if status != LoadStatus::Ok {
+        return false;
+    }
+    let cid = sanitize_conversation_id(conversation_id);
+    maybe_val
+        .as_ref()
+        .and_then(|v| v.get(&cid))
+        .and_then(|entry| entry.get("last_turn_key"))
+        .and_then(|k| k.as_str())
+        == Some(turn_key)
+}
+
+pub fn record_turn_debounce(
+    artifact_dir: Option<&str>,
+    conversation_id: &str,
+    turn_key: &str,
+    state_dir: Option<&Path>,
+) {
+    let path = debounce_file_path(artifact_dir, state_dir);
+    let Some(_lock) = acquire_lock(&path) else {
+        return;
+    };
+    let mut map = match read_json_object(&path) {
+        (Some(Value::Object(m)), LoadStatus::Ok) => m,
+        _ => serde_json::Map::new(),
+    };
+    let cid = sanitize_conversation_id(conversation_id);
+    let mut entry = serde_json::Map::new();
+    entry.insert("last_turn_key".to_string(), Value::String(turn_key.to_string()));
+    entry.insert("updated_at".to_string(), Value::from(now_secs()));
+    map.insert(cid, Value::Object(entry));
+    let _ = atomic_write_json(&path, &Value::Object(map));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "agentwf-state-{}-{}-{}-{}",
+                label,
+                std::process::id(),
+                now_nanos(),
+                seq
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sanitize_prevents_traversal_and_limits_length() {
+        let cid = sanitize_conversation_id("../../evil/../id");
+        assert!(!cid.contains('/'));
+        assert!(!cid.contains('\\'));
+        assert!(!cid.contains(".."));
+        assert!(!cid.starts_with('.'));
+        assert_eq!(sanitize_conversation_id(""), "default");
+        assert_eq!(sanitize_conversation_id("..."), "default");
+        assert_eq!(sanitize_conversation_id(&"a".repeat(250)).len(), 128);
+    }
+
+    #[test]
+    fn truncate_chars_is_utf8_safe() {
+        let ko = "가나다라마바사";
+        assert_eq!(truncate_chars(ko, 3), "가나다");
+        assert_eq!(truncate_chars(ko, 20), ko);
+        assert_eq!(truncate_chars(ko, 0), "");
+    }
+
+    #[test]
+    fn atomic_save_load_no_stray_tmp() {
+        let td = TestDir::new("atomic");
+        let store = BoulderStore::new(Some(&td.0));
+        let state = store
+            .init_boulder(
+                "conv-1",
+                "Phase 1 MVP 구현",
+                &["state.rs".to_string(), "hooks.rs".to_string()],
+                "ultrawork",
+                4,
+                &["/tmp/ws".to_string()],
+            )
+            .unwrap();
+        assert!(state.active);
+        assert_eq!(state.mode, "ultrawork");
+        assert_eq!(state.checklist.len(), 2);
+
+        let (loaded, status) = store.load("conv-1");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(loaded.goal, "Phase 1 MVP 구현");
+        assert_eq!(loaded.max_continuations, 4);
+        assert_eq!(loaded.workspace_paths, vec!["/tmp/ws"]);
+
+        let entries: Vec<String> = fs::read_dir(&td.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["conv-1.json"]);
+    }
+
+    #[test]
+    fn missing_and_corrupt_fail_open_without_overwrite() {
+        let td = TestDir::new("corrupt");
+        let store = BoulderStore::new(Some(&td.0));
+
+        let (missing, status) = store.load("missing-id");
+        assert_eq!(status, LoadStatus::Missing);
+        assert!(!missing.active);
+
+        fs::write(store.path_for("bad"), "{corrupt").unwrap();
+        let (loaded, status) = store.load("bad");
+        assert_eq!(status, LoadStatus::Corrupt);
+        assert!(!loaded.active);
+
+        fs::write(store.path_for("arr"), "[1,2,3]").unwrap();
+        assert_eq!(store.load("arr").1, LoadStatus::Corrupt);
+
+        assert_eq!(
+            store.record_edit("bad", &["a.rs".to_string()], None).1,
+            LoadStatus::Corrupt
+        );
+        assert_eq!(
+            store.record_verification("bad", "cargo test", true, "").1,
+            LoadStatus::Corrupt
+        );
+        assert_eq!(store.set_paused("bad", true).1, LoadStatus::Corrupt);
+        assert_eq!(fs::read_to_string(store.path_for("bad")).unwrap(), "{corrupt");
+    }
+
+    #[test]
+    fn edit_verify_bounded_history_pause_done_clear_list() {
+        let td = TestDir::new("lifecycle");
+        let store = BoulderStore::new(Some(&td.0));
+
+        store.record_edit(
+            "c1",
+            &[
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+                "src/a.rs".to_string(),
+                "".to_string(),
+            ],
+            None,
+        );
+        let (st, _) = store.load("c1");
+        assert_eq!(st.dirty_files, vec!["src/a.rs", "src/b.rs"]);
+        assert!(st.last_edit_at.is_some());
+
+        let (st_fail, _) = store.record_verification("c1", "cargo test", false, "exit 1");
+        assert_eq!(st_fail.dirty_files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(st_fail.last_verification_ok, Some(false));
+        assert!(st_fail.last_verified_at.is_none());
+
+        let (st_ok, _) = store.record_verification("c1", "cargo test", true, "");
+        assert!(st_ok.dirty_files.is_empty());
+        assert_eq!(st_ok.last_verification_ok, Some(true));
+        assert!(st_ok.last_verified_at.is_some());
+        assert_eq!(st_ok.last_verified_command, "cargo test");
+
+        for i in 0..(MAX_VERIFICATION_HISTORY + 5) {
+            store.record_verification("hist", &format!("cmd-{}", i), true, "");
+        }
+        let (hist, _) = store.load("hist");
+        assert_eq!(hist.verifications.len(), MAX_VERIFICATION_HISTORY);
+        assert_eq!(
+            hist.verifications.last().unwrap().command,
+            format!("cmd-{}", MAX_VERIFICATION_HISTORY + 4)
+        );
+
+        store
+            .init_boulder("c2", "Goal", &["first".to_string(), "second".to_string()], "boulder", 3, &[])
+            .unwrap();
+        let (mut c2, _) = store.load("c2");
+        c2.continuation_count = 2;
+        c2.pending_continuation = true;
+        store.save(&mut c2).unwrap();
+
+        let (p, _) = store.set_paused("c2", true);
+        assert!(p.paused);
+        assert_eq!(p.continuation_count, 2);
+
+        let (r, _) = store.set_paused("c2", false);
+        assert!(!r.paused);
+        assert_eq!(r.continuation_count, 0);
+        assert!(!r.pending_continuation);
+
+        assert!(store.mark_checklist_done("c2", "item-1", true).1);
+        assert!(store.mark_checklist_done("c2", "2", true).1);
+        assert!(!store.mark_checklist_done("c2", "missing", true).1);
+        let (c2_done, _) = store.load("c2");
+        assert!(c2_done.checklist[0].done && c2_done.checklist[1].done);
+
+        atomic_write_json(&td.0.join("_hook_state.json"), &serde_json::json!({"x": 1})).unwrap();
+        let listed_ids: Vec<String> = store
+            .list_states()
+            .into_iter()
+            .map(|(s, _)| s.conversation_id)
+            .collect();
+        assert_eq!(listed_ids, vec!["c1", "c2", "hist"]);
+
+        assert!(store.clear("c2").unwrap());
+        assert!(!store.clear("c2").unwrap());
+    }
+
+    #[test]
+    fn debounce_helpers_work() {
+        let td = TestDir::new("debounce");
+        let art = td.0.join("artifacts");
+        let art_str = art.to_str().unwrap();
+        assert!(!is_turn_debounced(Some(art_str), "c-deb", "1:hi", Some(&td.0)));
+        record_turn_debounce(Some(art_str), "c-deb", "1:hi", Some(&td.0));
+        assert!(is_turn_debounced(Some(art_str), "c-deb", "1:hi", Some(&td.0)));
+        assert!(!is_turn_debounced(Some(art_str), "c-deb", "2:bye", Some(&td.0)));
+        assert!(art.join("scratch").join(".hook_state.json").is_file());
+    }
+
+    #[test]
+    fn concurrent_record_edit_preserves_all_updates() {
+        let td = TestDir::new("concurrent-edit");
+        let store = BoulderStore::new(Some(&td.0));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let s = store.clone();
+            handles.push(thread::spawn(move || {
+                s.record_edit("race", &[format!("src/file_{}.rs", i)], None);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (st, status) = store.load("race");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(st.dirty_files.len(), 8);
+        for i in 0..8 {
+            assert!(st.dirty_files.contains(&format!("src/file_{}.rs", i)));
+        }
+    }
+
+    #[test]
+    fn concurrent_debounce_preserves_all_entries() {
+        let td = TestDir::new("concurrent-debounce");
+        let art = td.0.join("artifacts");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let art_dir = art.to_string_lossy().into_owned();
+            let sd = td.0.clone();
+            handles.push(thread::spawn(move || {
+                record_turn_debounce(Some(&art_dir), &format!("c-{}", i), &format!("k-{}", i), Some(&sd));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let art_str = art.to_str().unwrap();
+        for i in 0..8 {
+            assert!(is_turn_debounced(Some(art_str), &format!("c-{}", i), &format!("k-{}", i), Some(&td.0)));
+        }
+    }
+
+    #[test]
+    fn mismatched_and_missing_conversation_id_are_corrupt() {
+        let td = TestDir::new("mismatch");
+        let store = BoulderStore::new(Some(&td.0));
+
+        store
+            .init_boulder("b", "Real B", &[], "boulder", 3, &[])
+            .unwrap();
+        let spoof = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "conversation_id": "b",
+            "dirty_files": [],
+            "checklist": [],
+            "paused": false
+        });
+        fs::write(store.path_for("a"), serde_json::to_string(&spoof).unwrap()).unwrap();
+        assert_eq!(store.load("a").1, LoadStatus::Corrupt);
+
+        // Editing "a" must not overwrite "b.json".
+        assert_eq!(
+            store.record_edit("a", &["evil.rs".to_string()], None).1,
+            LoadStatus::Corrupt
+        );
+        let (b_state, b_status) = store.load("b");
+        assert_eq!(b_status, LoadStatus::Ok);
+        assert_eq!(b_state.goal, "Real B");
+        assert!(b_state.dirty_files.is_empty());
+
+        // Missing conversation_id is also corrupt.
+        let missing_cid = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "dirty_files": [],
+            "checklist": [],
+            "paused": false
+        });
+        fs::write(store.path_for("m"), serde_json::to_string(&missing_cid).unwrap()).unwrap();
+        assert_eq!(store.load("m").1, LoadStatus::Corrupt);
+
+        // list_states marks mismatched/missing entries as Corrupt.
+        let statuses: std::collections::HashMap<String, LoadStatus> = store
+            .list_states()
+            .into_iter()
+            .map(|(s, st)| (s.conversation_id, st))
+            .collect();
+        assert_eq!(statuses.get("a"), Some(&LoadStatus::Corrupt));
+        assert_eq!(statuses.get("m"), Some(&LoadStatus::Corrupt));
+        assert_eq!(statuses.get("b"), Some(&LoadStatus::Ok));
+    }
+
+    #[test]
+    fn clear_all_preserves_unrelated_and_mismatched_json() {
+        let td = TestDir::new("clear-all");
+        let store = BoulderStore::new(Some(&td.0));
+        store.init_boulder("ok-1", "G1", &[], "boulder", 3, &[]).unwrap();
+        store.init_boulder("ok-2", "G2", &[], "boulder", 3, &[]).unwrap();
+
+        let unrelated = td.0.join("settings.json");
+        fs::write(&unrelated, r#"{"theme":"dark"}"#).unwrap();
+
+        let mismatched = td.0.join("wrong.json");
+        fs::write(
+            &mismatched,
+            r#"{"schema_version":1,"conversation_id":"other","dirty_files":[],"checklist":[],"paused":false}"#,
+        )
+        .unwrap();
+
+        let removed = store.clear_all().unwrap();
+        assert_eq!(removed, 2);
+        assert!(!store.exists("ok-1"));
+        assert!(!store.exists("ok-2"));
+        assert!(unrelated.is_file());
+        assert!(mismatched.is_file());
+    }
+}

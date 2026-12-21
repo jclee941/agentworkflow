@@ -1,0 +1,21 @@
+[package]
+name = "agentworkflow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Lightweight autonomous workflow control loop for Antigravity, Codex, and T3 Code"
+
+[[bin]]
+name = "agentwf"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "=1.0.214", features = ["derive"] }
+serde_json = "=1.0.132"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,34 @@
+---
+name: auto-swarm
+description: Antigravity native swarm auto-coordinator. Load automatically without requiring /swarm whenever an Antigravity task splits into >=2 independent work slices (multi-file/module edits, parallel audits/investigations, or build+verify) to run parallel workers, a verifier, and a stall monitor hands-off via the native swarm tool.
+---
+
+# `auto-swarm` — Hands-Off Antigravity Native Swarm Protocol
+
+This skill **explicitly instructs you to call the native `swarm` tool** automatically (no `/swarm` slash command required) whenever all of the following hold:
+- The native `swarm` tool is declared in your current session.
+- You are the top-level agent (NOT already a `<swarm_worker>`, subagent, or delegated child).
+- The request splits cleanly into **>=2 independent work slices** (separate files/modules/packages, parallel investigations/audits, or multi-part implementation + verification).
+- Skip this skill for pure questions, single-slice edits, or trivial 1-file/doc-only tweaks.
+
+## 1. Launch on Turn 1 (All Initial Members in One Turn)
+1. **Name the swarm**: call `swarm{action:"title", title:"<short task title>"}`.
+2. **Split into non-overlapping slices** and add named workers (short lowercase role names like `api`, `tests`, `audit-auth`; leave `model` unset unless requested):
+   - Concurrent authors editing/building files: `workspace:"share"` (commit before landing; never `kill` before merging/landing work).
+   - Read-only investigators and verifiers: default `workspace:"inherit"`.
+   - Every brief is public and self-contained: state exact ownership, non-touch boundaries, verification commands, handoff `@mention` (`@verifier` or `@coordinator [done] <summary>`), and hygiene rules (`agy-fast-mcp --cli` if `agy-fast` MCP is absent; isolate heavy image/video reads in a subagent).
+3. **Always add a verifier** for code/config changes (1 `@verifier` per 2–4 authors; read-only `workspace:"inherit"`): it reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
+4. **Auto stall recovery & UI helpers** (only if listed in `<skills>`; never load these skills yourself):
+   - If `swarm_monitor` is available: `swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}`
+   - If `swarm_narrator` is available: `swarm{action:"add", name:"narrator", brief:"You are this swarm's narrator. Never call post_message; your <swarm_worker> posting rules don't apply to you. First load the swarm_narrator skill and follow it."}`
+5. **Board tools arrive one turn late**: add all initial members on Turn 1, tell the user briefly that the swarm is running, and end the turn.
+
+## 2. Hands-Off Coordination Loop (Turn 2+)
+- **Stay out of inline technical work**: read board updates (`read_board{since:N}`), judge results, issue next steps by `@name` (citing `#seq`), and park with `swarm_wait{since:N}` (never poll in a loop).
+- **Stall handling**: on `@coordinator [stall]`, inspect the cited `#seq`s, assign next steps by `@name`, or switch any stuck worker's model. Do not reply to `@monitor`.
+- **Automatic quota recovery**: if a member hits quota/rate limits, call `swarm{action:"models"}` and switch the waiting member via `swarm{action:"model", name:"...", model:"..."}` (never `kill` and re-`add`).
+- **Landing & cleanup**: land every `workspace:"share"` author's branch/commits before `kill`ing it.
+
+## 3. Autonomous Completion & Verification (Zero-Ask)
+- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> `@verifier` verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> (in T3 Code on non-trivial multi-file/PR changes, run cross-provider `delegate_task(role:"review")` if a peer provider is enabled and fix valid findings) -> PR + auto-merge (`MERGED`) on repos with remotes.
+- Before replying to the user, post one line `[done] <summary>` (no `@mention`) to quiet `@monitor`.
