@@ -1254,31 +1254,90 @@ pub(crate) fn build_category_hint(c: &Classification, is_codex: bool) -> String 
     format!("category={} route={}", c.category, route)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GeminiModelRecommendation {
+    pub worker: &'static str,
+    pub verifier: &'static str,
+}
+
+pub(crate) fn recommend_gemini_models(category: &str) -> GeminiModelRecommendation {
+    match category {
+        "quick" => GeminiModelRecommendation {
+            worker: "gemini-4-hydrogen-medium",
+            verifier: "gemini-4-neon-high",
+        },
+        "research" => GeminiModelRecommendation {
+            worker: "gemini-4-hydrogen-high",
+            verifier: "gemini-4-neon-high",
+        },
+        "ops" => GeminiModelRecommendation {
+            worker: "gemini-helium-medium",
+            verifier: "gemini-4-neon-high",
+        },
+        "visual" => GeminiModelRecommendation {
+            worker: "gemini-helium-high",
+            verifier: "gemini-4-neon-high",
+        },
+        "deep" => GeminiModelRecommendation {
+            worker: "gemini-4-neon-high",
+            verifier: "gemini-4-carbon-high",
+        },
+        _ => GeminiModelRecommendation {
+            worker: "gemini-helium-high",
+            verifier: "gemini-4-neon-high",
+        },
+    }
+}
+
+fn format_gemini_swarm_models(category: &str) -> String {
+    if category == "deep" {
+        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium'] + workspace:'inherit' @verifier [model:'gemini-4-carbon-high']".to_string()
+    } else {
+        let rec = recommend_gemini_models(category);
+        format!(
+            "writers [model:'{}'; complex:'gemini-4-neon-high'] + workspace:'inherit' @verifier [model:'{}']",
+            rec.worker, rec.verifier
+        )
+    }
+}
+
 fn build_pre_invocation_directive(c: &Classification) -> String {
     let cat = build_category_hint(c, false);
     match c.intent.as_str() {
         "ultrawork" => {
+            let rec = recommend_gemini_models(&c.category);
             let swarm_hint = if c.should_swarm {
                 format!(
-                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' writers [default Flash; model:'gemini-4-neon-high' for complex slices] + workspace:'inherit' @verifier [model:'gemini-4-neon-high'], park via swarm_wait, cherry-pick/merge commits before kill).",
-                    c.estimated_slices
+                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill).",
+                    c.estimated_slices,
+                    format_gemini_swarm_models(&c.category)
                 )
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier (model:'gemini-4-neon-high') / tests before stopping (Gemini-only).",
-                cat, swarm_hint
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier (model:'{}') / tests before stopping (Gemini-only).",
+                cat, swarm_hint, rec.verifier
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers (default Flash; model:'gemini-4-neon-high' for complex slices) + workspace:'inherit' @verifier (model:'gemini-4-neon-high'), park via swarm_wait, cherry-pick/merge commits before kill; Gemini-only; verify edits before stopping.",
-            cat, c.estimated_slices
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill; Gemini-only; verify edits before stopping.",
+            cat,
+            c.estimated_slices,
+            format_gemini_swarm_models(&c.category)
         ),
-        _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with model:'gemini-4-neon-high' on multi-file changes; Gemini-only) before stopping.",
-            cat
-        ),
+        _ => {
+            let rec = recommend_gemini_models(&c.category);
+            let verifier_hint = if c.category == "deep" {
+                "model:'gemini-4-carbon-high' / 'gemini-4-neon-high'".to_string()
+            } else {
+                format!("model:'{}'", rec.verifier)
+            };
+            format!(
+                "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with {} on multi-file changes; Gemini-only) before stopping.",
+                cat, verifier_hint
+            )
+        }
     }
 }
 
@@ -2511,5 +2570,73 @@ mod tests {
         assert!(!final_clause_guarantees_verification(
             r#"RUSTFLAGS="-D warnings cargo test"#
         ));
+    }
+
+    #[test]
+    fn gemini_lineup_model_routing_all_categories() {
+        let cases = [
+            ("quick", "gemini-4-hydrogen-medium", "gemini-4-neon-high"),
+            ("research", "gemini-4-hydrogen-high", "gemini-4-neon-high"),
+            ("ops", "gemini-helium-medium", "gemini-4-neon-high"),
+            ("visual", "gemini-helium-high", "gemini-4-neon-high"),
+            ("deep", "gemini-4-neon-high", "gemini-4-carbon-high"),
+            ("unknown", "gemini-helium-high", "gemini-4-neon-high"),
+        ];
+        for (cat, worker, verifier) in cases {
+            let rec = recommend_gemini_models(cat);
+            assert_eq!(rec.worker, worker, "category: {}", cat);
+            assert_eq!(rec.verifier, verifier, "category: {}", cat);
+        }
+
+        for cat in ["quick", "research", "ops", "visual", "deep"] {
+            let rec = recommend_gemini_models(cat);
+            for intent in ["auto_swarm", "ultrawork", "boulder"] {
+                let c = Classification {
+                    intent: intent.to_string(),
+                    category: cat.to_string(),
+                    read_only: false,
+                    should_swarm: intent != "boulder",
+                    should_boulder: true,
+                    ultrawork: intent == "ultrawork",
+                    estimated_slices: if intent == "boulder" { 1 } else { 3 },
+                    signals: vec![],
+                    confidence: 0.9,
+                };
+                let msg = build_pre_invocation_directive(&c);
+                assert!(msg.contains("Gemini-only"), "{}/{}: {}", cat, intent, msg);
+                assert!(msg.contains(rec.verifier), "{}/{}: {}", cat, intent, msg);
+                if intent != "boulder" {
+                    assert!(msg.contains(rec.worker), "{}/{}: {}", cat, intent, msg);
+                }
+                if cat == "deep" && intent != "boulder" {
+                    for expected in [
+                        "gemini-helium-high",
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-xhigh",
+                        "gemini-4-hydrogen-medium",
+                        "gemini-4-carbon-high",
+                    ] {
+                        assert!(msg.contains(expected), "{}/{}: {}", cat, intent, msg);
+                    }
+                }
+                if cat == "deep" && intent == "boulder" {
+                    assert!(
+                        msg.contains("gemini-4-carbon-high") && msg.contains("gemini-4-neon-high"),
+                        "msg: {}",
+                        msg
+                    );
+                }
+                for forbidden in ["Codex", "codex", "Claude", "claude", "delegate_task", "agy-fast"] {
+                    assert!(
+                        !msg.contains(forbidden),
+                        "{}/{} leaked '{}': {}",
+                        cat,
+                        intent,
+                        forbidden,
+                        msg
+                    );
+                }
+            }
+        }
     }
 }

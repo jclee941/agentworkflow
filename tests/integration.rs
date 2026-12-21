@@ -1612,13 +1612,62 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
     assert!(agy_msg.contains("swarm(title)"), "msg: {}", agy_msg);
     assert!(agy_msg.contains("workspace:'share'"), "msg: {}", agy_msg);
     assert!(agy_msg.contains("@verifier"), "msg: {}", agy_msg);
-    assert!(agy_msg.contains("gemini-4-neon-high"), "msg: {}", agy_msg);
-    assert!(agy_msg.contains("Gemini-only"), "msg: {}", agy_msg);
+    for expected in [
+        "gemini-helium-high",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-carbon-high",
+        "Gemini-only",
+    ] {
+        assert!(agy_msg.contains(expected), "missing {} in msg: {}", expected, agy_msg);
+    }
     assert!(!agy_msg.contains("Codex"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("Claude"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("delegate_task"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("auto-swarm skill"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("agy-fast"), "msg: {}", agy_msg);
+
+    // Category-specific Gemini lineup routing checks (visual, ops).
+    for (cid_cat, prompt, expected_worker, expected_verifier) in [
+        (
+            "c-zero-vis",
+            "UI 버튼 컴포넌트와 모달 레이아웃 병렬로 수정해줘",
+            "gemini-helium-high",
+            "gemini-4-neon-high",
+        ),
+        (
+            "c-zero-ops",
+            "도커 설정과 CI 배포 워크플로우 병렬로 수정해줘",
+            "gemini-helium-medium",
+            "gemini-4-neon-high",
+        ),
+    ] {
+        let out = run_bin(
+            &["hook", "PreInvocation"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid_cat,
+                    "workspacePaths": [ws],
+                    "invocationNum": 0,
+                    "initialNumSteps": 1,
+                    "lastUserInput": prompt
+                })
+                .to_string(),
+            ),
+        );
+        let msg = serde_json::from_slice::<Value>(&out.stdout).unwrap()["injectSteps"][0]
+            ["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains(expected_worker), "{}: {}", cid_cat, msg);
+        assert!(msg.contains(expected_verifier), "{}: {}", cid_cat, msg);
+        assert!(msg.contains("Gemini-only"), "{}: {}", cid_cat, msg);
+        assert!(!msg.contains("Codex") && !msg.contains("Claude"), "{}: {}", cid_cat, msg);
+    }
 
     let codex_up = run_bin(
         &["hook", "--codex", "UserPromptSubmit"],
