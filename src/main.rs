@@ -3,10 +3,16 @@
 use std::env;
 use std::path::Path;
 
-fn fast_parse_hook_args(args: &[String]) -> Option<(&str, Option<&str>)> {
+enum FastHookTarget<'a> {
+    Antigravity(&'a str, Option<&'a str>),
+    Codex(&'a str, Option<&'a str>),
+}
+
+fn fast_parse_hook_args(args: &[String]) -> Option<FastHookTarget<'_>> {
     let mut state_dir: Option<&str> = None;
     let mut event: Option<&str> = None;
     let mut saw_hook = false;
+    let mut is_codex = false;
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -31,6 +37,11 @@ fn fast_parse_hook_args(args: &[String]) -> Option<(&str, Option<&str>)> {
             i += 1;
             continue;
         }
+        if saw_hook && !is_codex && tok == "--codex" {
+            is_codex = true;
+            i += 1;
+            continue;
+        }
         if saw_hook && event.is_none() && !tok.starts_with('-') {
             event = Some(tok);
             i += 1;
@@ -38,21 +49,29 @@ fn fast_parse_hook_args(args: &[String]) -> Option<(&str, Option<&str>)> {
         }
         return None;
     }
-    if saw_hook {
-        event
-            .filter(|e| agentworkflow::cli::is_valid_hook_event(e))
-            .map(|e| (e, state_dir))
+    if !saw_hook {
+        return None;
+    }
+    let ev = event?;
+    if is_codex {
+        agentworkflow::codex::is_valid_codex_event(ev)
+            .then_some(FastHookTarget::Codex(ev, state_dir))
     } else {
-        None
+        agentworkflow::cli::is_valid_hook_event(ev)
+            .then_some(FastHookTarget::Antigravity(ev, state_dir))
     }
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let code = if let Some((event, state_dir)) = fast_parse_hook_args(&args) {
-        agentworkflow::hooks::run_hook_from_stdio(event, state_dir.map(Path::new))
-    } else {
-        agentworkflow::cli::run(&args)
+    let code = match fast_parse_hook_args(&args) {
+        Some(FastHookTarget::Antigravity(event, state_dir)) => {
+            agentworkflow::hooks::run_hook_from_stdio(event, state_dir.map(Path::new))
+        }
+        Some(FastHookTarget::Codex(event, state_dir)) => {
+            agentworkflow::codex::run_codex_hook_from_stdio(event, state_dir.map(Path::new))
+        }
+        None => agentworkflow::cli::run(&args),
     };
     std::process::exit(code);
 }

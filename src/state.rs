@@ -79,12 +79,8 @@ pub struct VerificationRecord {
     pub at: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct PrState {
-    pub url: String,
-    pub state: String,
-}
+pub use crate::pr::PrTracking;
+pub type PrState = PrTracking;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -112,7 +108,7 @@ pub struct BoulderState {
     pub last_user_input: String,
     pub turn_intent: String,
     pub turn_read_only: bool,
-    pub pr: PrState,
+    pub pr: PrTracking,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -141,7 +137,7 @@ impl Default for BoulderState {
             last_user_input: String::new(),
             turn_intent: String::new(),
             turn_read_only: false,
-            pr: PrState::default(),
+            pr: PrTracking::default(),
             created_at: now,
             updated_at: now,
         }
@@ -232,6 +228,8 @@ pub fn sanitize_conversation_id(raw: &str) -> String {
         || !final_str.chars().any(|c| c.is_ascii_alphanumeric())
     {
         "default".to_string()
+    } else if final_str.starts_with('_') {
+        truncate_chars(&format!("conv{}", final_str), 128)
     } else {
         final_str.to_string()
     }
@@ -299,7 +297,7 @@ fn read_json_object(path: &Path) -> (Option<Value>, LoadStatus) {
     }
 }
 
-const LOCK_MAX_ATTEMPTS: usize = 40;
+const LOCK_MAX_ATTEMPTS: usize = 12;
 const LOCK_RETRY_MS: u64 = 1;
 const LOCK_STALE_SECS: u64 = 5;
 const LOCK_MAX_STALE_BREAKS: usize = 2;
@@ -321,6 +319,58 @@ fn lock_path_for(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn is_stale_lock(lock_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(lock_path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(mtime)
+        .map(|age| age > Duration::from_secs(LOCK_STALE_SECS))
+        .unwrap_or(false)
+}
+
+fn open_lock_file(lock_path: &Path) -> io::Result<FileLock> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(lock_path)?;
+    let _ = write!(file, "{}", std::process::id());
+    Ok(FileLock {
+        path: lock_path.to_path_buf(),
+    })
+}
+
+/// Non-blocking single-attempt lockfile acquisition (+1 stale-lock break if `mtime > 5s`).
+/// Never sleeps, keeping hook telemetry strictly fail-open and low-latency under contention.
+pub fn try_acquire_lock(target: &Path) -> Option<FileLock> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    let lock_path = lock_path_for(target);
+    match open_lock_file(&lock_path) {
+        Ok(lock) => Some(lock),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if is_stale_lock(&lock_path) {
+                let _ = fs::remove_file(&lock_path);
+                return open_lock_file(&lock_path).ok();
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Acquire an exclusive advisory lockfile for `target` (fail-open `None` on timeout/IO error).
 pub fn acquire_lock(target: &Path) -> Option<FileLock> {
     let parent = target
@@ -334,31 +384,13 @@ pub fn acquire_lock(target: &Path) -> Option<FileLock> {
     let mut stale_breaks = 0usize;
 
     for attempt in 0..LOCK_MAX_ATTEMPTS {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&lock_path) {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                return Some(FileLock { path: lock_path });
-            }
+        match open_lock_file(&lock_path) {
+            Ok(lock) => return Some(lock),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if stale_breaks < LOCK_MAX_STALE_BREAKS {
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        if let Ok(mtime) = meta.modified() {
-                            if let Ok(age) = SystemTime::now().duration_since(mtime) {
-                                if age > Duration::from_secs(LOCK_STALE_SECS) {
-                                    let _ = fs::remove_file(&lock_path);
-                                    stale_breaks += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                if stale_breaks < LOCK_MAX_STALE_BREAKS && is_stale_lock(&lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    stale_breaks += 1;
+                    continue;
                 }
                 if attempt + 1 < LOCK_MAX_ATTEMPTS {
                     thread::sleep(Duration::from_millis(LOCK_RETRY_MS));
@@ -1097,5 +1129,59 @@ mod tests {
         assert!(!store.exists("ok-2"));
         assert!(unrelated.is_file());
         assert!(mismatched.is_file());
+    }
+
+    #[test]
+    fn legacy_pr_state_json_deserializes_with_defaults() {
+        let td = TestDir::new("legacy-pr");
+        let store = BoulderStore::new(Some(&td.0));
+        let legacy = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "conversation_id": "legacy-1",
+            "goal": "Upgrade schema",
+            "dirty_files": [],
+            "checklist": [],
+            "paused": false,
+            "pr": {
+                "url": "https://github.com/jclee941/agentworkflow/pull/12",
+                "state": "OPEN"
+            }
+        });
+        fs::write(
+            store.path_for("legacy-1"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let (state, status) = store.load("legacy-1");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(
+            state.pr.url,
+            "https://github.com/jclee941/agentworkflow/pull/12"
+        );
+        assert_eq!(state.pr.state, "OPEN");
+        assert_eq!(state.pr.number, None);
+        assert_eq!(state.pr.repo, "");
+        assert_eq!(state.pr.review_status, "");
+        assert_eq!(state.pr.review_provider, "");
+        assert_eq!(state.pr.review_task_id, "");
+        assert!(!state.pr.auto_merge_enabled);
+        assert_eq!(state.pr.updated_at, 0.0);
+    }
+
+    #[test]
+    fn reserved_underscore_ids_never_collide_with_metadata_files() {
+        let td = TestDir::new("reserved-ids");
+        let store = BoulderStore::new(Some(&td.0));
+        assert_eq!(sanitize_conversation_id("_metrics"), "conv_metrics");
+        assert_eq!(sanitize_conversation_id("_hook_state"), "conv_hook_state");
+        assert_ne!(
+            store.path_for("_metrics"),
+            crate::metrics::MetricsStore::new(Some(&td.0)).path()
+        );
+        assert_ne!(
+            store.path_for("_hook_state"),
+            debounce_file_path(None, Some(&td.0))
+        );
+        assert!(!store.path_for("___").file_name().unwrap().to_string_lossy().starts_with('_'));
     }
 }

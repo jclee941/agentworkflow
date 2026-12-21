@@ -1,6 +1,8 @@
 //! Isolated CLI, plugin bundle, and cold subprocess latency integration tests.
 
+use agentworkflow::codex::validate_codex_hook_output;
 use agentworkflow::hooks::{validate_hook_output, EDIT_TOOL_NAMES, VERIFY_TOOL_NAMES};
+use agentworkflow::pr::PR_TOOL_NAMES;
 use std::collections::BTreeSet;
 use serde_json::{json, Value};
 use std::env;
@@ -150,6 +152,9 @@ fn install_safety_gate_and_dry_run() {
     assert_eq!(refuse.status.code(), Some(2));
     assert_eq!(fs::read_dir(&fake_home).unwrap().count(), 0);
 
+    let conflict = run_bin(&["install", "--dry-run", "--apply"], &state_dir, &fake_home, None);
+    assert_eq!(conflict.status.code(), Some(2));
+
     let dry = run_bin(&["install", "--dry-run", "--json"], &state_dir, &fake_home, None);
     assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
     let report: Value = serde_json::from_slice(&dry.stdout).unwrap();
@@ -157,6 +162,604 @@ fn install_safety_gate_and_dry_run() {
     assert_eq!(report["wrote_files"], false);
     assert_eq!(report["bundle"]["valid"], true);
     assert_eq!(fs::read_dir(&fake_home).unwrap().count(), 0);
+}
+
+#[test]
+fn install_apply_backup_idempotent_and_uninstall_preserve_codex_entries() {
+    let td = TempDir::new("install-apply");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let plugin_dir = td.0.join("plugin-dst");
+    let bin_dir = td.0.join("bin-dst");
+    let backup_dir = td.0.join("backups");
+    let agy_hooks = td.0.join("agy-hooks.json");
+    let codex_hooks = td.0.join("codex-hooks.json");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // Seed existing Codex hooks.json with unrelated entries that must be preserved.
+    let existing_codex = json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": "/usr/local/bin/herdr-agent-state.sh start" }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "edit_file",
+                    "hooks": [
+                        { "type": "command", "command": "python3 /opt/check-links.py" }
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(
+        &codex_hooks,
+        serde_json::to_string_pretty(&existing_codex).unwrap(),
+    )
+    .unwrap();
+
+    let common_args = [
+        "--target",
+        "all",
+        "--plugin-dir",
+        plugin_dir.to_str().unwrap(),
+        "--hooks-file",
+        agy_hooks.to_str().unwrap(),
+        "--codex-hooks-file",
+        codex_hooks.to_str().unwrap(),
+        "--bin-dir",
+        bin_dir.to_str().unwrap(),
+        "--backup-dir",
+        backup_dir.to_str().unwrap(),
+        "--json",
+    ];
+
+    // First apply creates verified tar.zst backup, installs bundle+binary, merges Codex hooks.
+    let mut apply1_args = vec!["install", "--apply"];
+    apply1_args.extend_from_slice(&common_args);
+    let apply1 = run_bin(&apply1_args, &state_dir, &fake_home, None);
+    assert!(
+        apply1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&apply1.stdout),
+        String::from_utf8_lossy(&apply1.stderr)
+    );
+    let rep1: Value = serde_json::from_slice(&apply1.stdout).unwrap();
+    assert_eq!(rep1["ok"], true);
+    assert_eq!(rep1["wrote_files"], true);
+    let archive_path = rep1["backup"]["archive_path"].as_str().unwrap();
+    assert_eq!(rep1["backup"]["verified"], true);
+    let zstd_check = Command::new("zstd").args(["-t", archive_path]).output().unwrap();
+    assert!(zstd_check.status.success(), "zstd -t failed on {}", archive_path);
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(bin_dir.join("agentwf").is_file());
+    assert!(!agy_hooks.exists(), "global Antigravity hooks.json must stay untouched");
+
+    let codex_after_1 = fs::read_to_string(&codex_hooks).unwrap();
+    assert!(codex_after_1.contains("herdr-agent-state.sh"));
+    assert!(codex_after_1.contains("check-links.py"));
+    assert!(codex_after_1.contains("hook --codex Stop"));
+
+    // Idempotent double-apply must not duplicate agentworkflow entries.
+    let apply2 = run_bin(&apply1_args, &state_dir, &fake_home, None);
+    assert!(apply2.status.success(), "{}", String::from_utf8_lossy(&apply2.stderr));
+    let codex_after_2 = fs::read_to_string(&codex_hooks).unwrap();
+    let count_stop_2 = codex_after_2.matches("hook --codex Stop").count();
+    assert_eq!(count_stop_2, 1, "double-apply duplicated Stop hook: {}", codex_after_2);
+    assert!(codex_after_2.contains("herdr-agent-state.sh"));
+    assert!(codex_after_2.contains("check-links.py"));
+
+    // Uninstall removes only agentworkflow entries while preserving existing Codex hooks.
+    let mut uninstall_args = vec!["install", "--uninstall"];
+    uninstall_args.extend_from_slice(&common_args);
+    let un = run_bin(&uninstall_args, &state_dir, &fake_home, None);
+    assert!(
+        un.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&un.stdout),
+        String::from_utf8_lossy(&un.stderr)
+    );
+    let un_rep: Value = serde_json::from_slice(&un.stdout).unwrap();
+    assert_eq!(un_rep["ok"], true);
+    assert!(!plugin_dir.exists());
+    assert!(!bin_dir.join("agentwf").exists());
+
+    let codex_after_un = fs::read_to_string(&codex_hooks).unwrap();
+    assert!(codex_after_un.contains("herdr-agent-state.sh"));
+    assert!(codex_after_un.contains("check-links.py"));
+    assert!(!codex_after_un.contains("hook --codex"));
+}
+
+#[test]
+fn codex_hooks_end_to_end_and_loop_breaker() {
+    let td = TempDir::new("codex-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // Seed active Boulder state so SessionStart restores context.
+    assert!(run_bin(
+        &["init", "-c", "s-e2e", "-g", "Codex parity", "-i", "Wire CLI"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+
+    let ss_out = run_bin(
+        &["hook", "--codex", "SessionStart"],
+        &state_dir,
+        &fake_home,
+        Some(&json!({"session_id": "s-e2e"}).to_string()),
+    );
+    assert!(ss_out.status.success());
+    let ss_val: Value = serde_json::from_slice(&ss_out.stdout).unwrap();
+    assert!(validate_codex_hook_output("SessionStart", &ss_val).is_empty());
+    assert!(ss_val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("Codex parity"));
+
+    let up_out = run_bin(
+        &["hook", "--codex", "UserPromptSubmit"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-e2e",
+                "prompt": "다음을 병렬로 구현해줘:\n1. src/a.rs\n2. src/b.rs"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(up_out.status.success());
+    let up_val: Value = serde_json::from_slice(&up_out.stdout).unwrap();
+    assert!(validate_codex_hook_output("UserPromptSubmit", &up_val).is_empty());
+    assert!(up_val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("auto-swarm"));
+
+    let pt_out = run_bin(
+        &["hook", "--codex", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-e2e",
+                "tool_name": "edit_file",
+                "tool_input": {"Path": "src/a.rs"}
+            })
+            .to_string(),
+        ),
+    );
+    assert!(pt_out.status.success());
+    let pt_val: Value = serde_json::from_slice(&pt_out.stdout).unwrap();
+    assert!(validate_codex_hook_output("PostToolUse", &pt_val).is_empty());
+
+    // Stop blocks up to default max_continuations=3, then allows stop.
+    for i in 1..=3 {
+        let stop_out = run_bin(
+            &["hook", "--codex", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(&json!({"session_id": "s-e2e", "stop_hook_active": i > 1}).to_string()),
+        );
+        assert!(stop_out.status.success());
+        let val: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+        assert!(validate_codex_hook_output("Stop", &val).is_empty());
+        assert_eq!(val["decision"], "block");
+        assert!(val["reason"].as_str().unwrap().contains(&format!("{}/3", i)));
+    }
+    let stop_allow = run_bin(
+        &["hook", "--codex", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(&json!({"session_id": "s-e2e", "stop_hook_active": true}).to_string()),
+    );
+    assert!(stop_allow.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&stop_allow.stdout).unwrap(), json!({}));
+
+    // Invalid Codex events and flags exit 2.
+    for bad in [
+        vec!["hook", "--codex"],
+        vec!["hook", "--codex", "PreInvocation"],
+        vec!["hook", "--codex", "Stop", "extra"],
+        vec!["hook", "--codex", "--bogus"],
+    ] {
+        let out = run_bin(&bad, &state_dir, &fake_home, None);
+        assert_eq!(out.status.code(), Some(2), "args={:?}", bad);
+    }
+}
+
+#[test]
+fn cli_pr_lifecycle_and_stats_reset() {
+    let td = TempDir::new("pr-stats");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    assert!(run_bin(
+        &[
+            "pr",
+            "set",
+            "-c",
+            "c-pr",
+            "--url",
+            "https://github.com/jclee941/agentworkflow/pull/77",
+            "--state",
+            "OPEN",
+            "--auto-merge",
+            "true",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+
+    assert!(run_bin(
+        &[
+            "pr",
+            "review",
+            "-c",
+            "c-pr",
+            "--provider",
+            "codex",
+            "--status",
+            "approved",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+
+    let st_out = run_bin(&["pr", "status", "-c", "c-pr", "--json"], &state_dir, &fake_home, None);
+    assert!(st_out.status.success());
+    let st_val: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_val["pr"]["number"], 77);
+    assert_eq!(st_val["pr"]["state"], "OPEN");
+    assert_eq!(st_val["pr"]["auto_merge_enabled"], true);
+    assert_eq!(st_val["pr"]["review_provider"], "codex");
+    assert_eq!(st_val["pr"]["review_status"], "approved");
+
+    assert!(run_bin(&["pr", "clear", "-c", "c-pr"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let after_clear: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-pr", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after_clear["pr"]["url"], "");
+    assert_eq!(after_clear["pr"]["state"], "");
+    assert_eq!(after_clear["pr"]["review_status"], "");
+    assert_eq!(after_clear["pr"]["auto_merge_enabled"], false);
+
+    // Invalid PR arguments exit 2.
+    assert_eq!(run_bin(&["pr", "set", "-c", "c-pr"], &state_dir, &fake_home, None).status.code(), Some(2));
+    assert_eq!(
+        run_bin(&["pr", "set", "-c", "c-pr", "--state", "BOGUS"], &state_dir, &fake_home, None)
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_bin(
+            &["pr", "review", "-c", "c-pr", "--provider", "codex", "--status", "lgtm"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Drive a hook so metrics populate, verify stats --json, then reset.
+    let _ = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(&json!({"conversationId": "c-pr", "terminationReason": "NO_TOOL_CALL"}).to_string()),
+    );
+    let stats_out = run_bin(&["stats", "--json"], &state_dir, &fake_home, None);
+    assert!(stats_out.status.success());
+    let stats_val: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert!(stats_val["metrics"]["stop_total"].as_u64().unwrap() >= 1);
+
+    let reset_out = run_bin(&["stats", "--reset", "--json"], &state_dir, &fake_home, None);
+    assert!(reset_out.status.success());
+    let reset_val: Value = serde_json::from_slice(&reset_out.stdout).unwrap();
+    assert_eq!(reset_val["metrics"]["stop_total"], 0);
+}
+
+#[test]
+fn project_config_overrides_and_pr_gates() {
+    let td = TempDir::new("proj-cfg");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Ignore docs/, add custom verify command, require peer review and PR merged.
+    fs::write(
+        repo.join(".agentworkflow.json"),
+        serde_json::to_string_pretty(&json!({
+            "ignore_dirty_paths": ["docs/"],
+            "extra_verify_commands": ["just verify"],
+            "require_peer_review": true,
+            "require_pr_merged": true,
+            "max_continuations": 2
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // Editing ignored path must NOT mark dirty or increment post_tool_edits.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "edit_file", "args": {"Path": "docs/notes.md"}}
+            })
+            .to_string(),
+        ),
+    );
+    let st_ignored: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_ignored["status"], "missing");
+
+    // Non-ignored edit marks dirty.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/main.rs"}}
+            })
+            .to_string(),
+        ),
+    );
+    // Custom verify command clears dirty_files.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "just verify"}}
+            })
+            .to_string(),
+        ),
+    );
+    let st_ver: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(st_ver["state"]["dirty_files"].as_array().unwrap().is_empty());
+
+    // Stop blocks due to require_peer_review + require_pr_merged (and respects max_continuations=2!).
+    let stop_gate_1 = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let gate_val_1: Value = serde_json::from_slice(&stop_gate_1.stdout).unwrap();
+    assert_eq!(gate_val_1["decision"], "continue");
+    assert!(gate_val_1["reason"].as_str().unwrap().contains("1/2"));
+    assert!(gate_val_1["reason"].as_str().unwrap().contains("peer review"));
+    assert!(gate_val_1["reason"].as_str().unwrap().contains("MERGED"));
+
+    // Satisfy peer review via CLI and PR merge via gh PostToolUse hook.
+    assert!(run_bin(
+        &["pr", "review", "-c", "c-cfg", "--provider", "codex", "--status", "approved"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 42 --squash"}}
+            })
+            .to_string(),
+        ),
+    );
+    let stop_pass = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_pass.stdout).unwrap(), json!({}));
+
+    // Disabled repo immediately fails open on Stop even with dirty files and PR gate.
+    let disabled_repo = td.0.join("disabled-repo");
+    fs::create_dir_all(disabled_repo.join(".git")).unwrap();
+    fs::write(disabled_repo.join(".agentworkflow.json"), r#"{"disabled": true}"#).unwrap();
+    let dws = disabled_repo.to_string_lossy().into_owned();
+    assert!(run_bin(
+        &["init", "-c", "c-dis", "-g", "Disabled test", "-i", "Pending"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let dis_stop = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dis",
+                "workspacePaths": [dws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&dis_stop.stdout).unwrap(), json!({}));
+
+    // PR switch via `agentwf pr set --url` resets stale review/state/auto-merge;
+    // mismatched `gh pr merge 99` must not mark PR #88 merged; `# ;` comment must not verify or merge.
+    assert!(run_bin(
+        &[
+            "pr",
+            "set",
+            "-c",
+            "c-cfg",
+            "--url",
+            "https://github.com/jclee941/agentworkflow/pull/88",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let switched: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(switched["pr"]["number"], 88);
+    assert_eq!(switched["pr"]["repo"], "jclee941/agentworkflow");
+    assert_eq!(switched["pr"]["state"], "OPEN");
+    assert_eq!(switched["pr"]["review_status"], "");
+    assert_eq!(switched["pr"]["auto_merge_enabled"], false);
+
+    // Mismatched PR merge and commented PR merge must leave PR #88 OPEN.
+    for cmd in ["gh pr merge 99 --squash", "true # ; gh pr merge 88 --squash"] {
+        run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-cfg",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}
+                })
+                .to_string(),
+            ),
+        );
+    }
+    let after_mismatch: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after_mismatch["pr"]["state"], "OPEN");
+
+    // Review response toolResult with taskId correlation approves only matching taskId.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_delegate_task",
+                    "args": {"role": "review", "target": {"providerInstanceId": "codex"}}
+                },
+                "toolResult": {"taskId": "rev-88"}
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_task_status",
+                    "args": {"taskId": "rev-wrong"}
+                },
+                "toolResult": {"reviewStatus": "approved"}
+            })
+            .to_string(),
+        ),
+    );
+    let after_wrong_tid: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after_wrong_tid["pr"]["review_status"], "pending");
+
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-cfg",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_task_status",
+                    "args": {"taskId": "rev-88"}
+                },
+                "toolResult": {"reviewStatus": "approved"}
+            })
+            .to_string(),
+        ),
+    );
+    let after_right_tid: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-cfg", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after_right_tid["pr"]["review_status"], "approved");
 }
 
 #[test]
@@ -212,6 +815,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
     let expected_set: BTreeSet<&str> = EDIT_TOOL_NAMES
         .iter()
         .chain(VERIFY_TOOL_NAMES.iter())
+        .chain(PR_TOOL_NAMES.iter())
         .copied()
         .collect();
     assert_eq!(matcher_set, expected_set, "PostToolUse matcher must exactly match handler tool lists");
@@ -334,4 +938,19 @@ fn cold_subprocess_hook_latency_under_15ms() {
         let med = samples[samples.len() / 2];
         assert!(med < 15.0, "{} median {:.2}ms >= 15ms", event, med);
     }
+
+    let mut codex_samples = Vec::with_capacity(10);
+    let codex_input = json!({"session_id": "c-codex-lat"}).to_string();
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let out = run_bin(&["hook", "--codex", "Stop"], &state_dir, &fake_home, Some(&codex_input));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(out.status.success());
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(validate_codex_hook_output("Stop", &val).is_empty());
+        codex_samples.push(elapsed_ms);
+    }
+    codex_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let codex_med = codex_samples[codex_samples.len() / 2];
+    assert!(codex_med < 15.0, "codex Stop median {:.2}ms >= 15ms", codex_med);
 }

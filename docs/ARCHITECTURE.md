@@ -56,16 +56,21 @@ agentworkflow/
 │   ├── state.rs                       # 원자적 Boulder 상태 저장소 및 턴 디바운스
 │   ├── classifier.rs                  # 한국어/영어 의도·복잡도·울트라워크 분류기 (외부 크레이트 0개)
 │   ├── hooks.rs                       # 엄격 protojson SessionStart/PreInvocation/PostToolUse/Stop 핸들러
-│   └── cli.rs                         # status/init/pause/resume/done/clear/hook/install --dry-run
+│   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
+│   ├── install.rs                     # 검증된 tar.zst 백업 및 비파괴 Codex 병합 설치/제거 엔진
+│   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적
+│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처
+│   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
+│   └── cli.rs                         # status/init/pause/resume/done/clear/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
 │   └── skills/auto-swarm/SKILL.md     # 네이티브 swarm 자동 기동 스킬
 └── tests/
-    └── integration.rs                 # 무LLM 격리 CLI·플러그인·콜드 스타트 지연 통합 테스트
+    └── integration.rs                 # 무LLM 격리 CLI·Codex·설치·PR·설정·메트릭·지연 통합 테스트
 ```
 
-- **Phase 1 (MVP Core)**: 위 모듈 레이아웃 전체 구현 + 엄격 protojson 스키마/디바운스/루프브레이커/편집→미검증 차단→테스트 통과 허용/`install --dry-run`/콜드 스타트 지연(`<15ms`) 테스트 100% 통과.
-- **Phase 2 (Antigravity Plugin & Codex Hook Parity)**: `agentwf install --antigravity|--codex --dry-run|--apply` (자동 `tar.zst` 백업·무결성 검증 포함) 및 Codex `hooks.json` 연동.
-- **Phase 3 (T3 Code & PR Gate Integration)**: PR `MERGED` 상태·크로스 프로바이더 리뷰 완료 여부 추적 및 요약 리포트.
-- **Phase 4 (Observability & Tuning)**: `agentwf status --json` 확장, 오탐/루프 메트릭, 프로젝트별 `.agentworkflow.json` 오버라이드.
+- **Phase 1 (MVP Core, 완료)**: 위 기본 코어 모듈 구현 + 엄격 protojson 스키마/디바운스/루프브레이커/편집→미검증 차단→테스트 통과 허용/`install --dry-run`/콜드 스타트 지연(`<15ms`) 테스트 통과.
+- **Phase 2 (Antigravity Plugin & Codex Hook Parity, 완료)**: `agentwf install (--dry-run|--apply|--uninstall) --target antigravity|codex|all` (자동 `tar.zst` 백업·`zstd -t` 검증·기존 Codex 훅 보존) 및 `agentwf hook --codex` 연동.
+- **Phase 3 (T3 Code & PR Gate Integration, 완료)**: `PrTracking` (`state.pr` 하위호환 확장), `agentwf pr status|set|review|clear`, 도구 호출 감지(`gh pr`, `pull_request_create`, `delegate_task`, `task_status`), `require_peer_review`/`require_pr_merged` 게이트.
+- **Phase 4 (Observability & Tuning, 완료)**: `agentwf stats [--json] [--reset]` (`_metrics.json`), `.agentworkflow.json` 프로젝트별 오버라이드(`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`).

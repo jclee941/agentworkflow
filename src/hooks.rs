@@ -8,6 +8,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use crate::classifier::{classify_prompt, Classification};
+use crate::config::{load_project_config, ProjectConfig};
+use crate::metrics::{MetricEvent, MetricsStore};
+use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
 use crate::state::{
     is_turn_debounced, record_turn_debounce, truncate_chars, BoulderStore, LoadStatus,
     DEFAULT_MAX_CONTINUATIONS,
@@ -233,25 +236,48 @@ fn split_top_level_clauses(cmd: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut in_comment = false;
+    let mut at_comment_start = true;
+
     for ch in cmd.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+                at_comment_start = true;
+            }
+            continue;
+        }
         if escaped {
             buf.push(ch);
             escaped = false;
+            at_comment_start = false;
             continue;
         }
         if ch == '\\' && !in_single {
             buf.push(ch);
             escaped = true;
+            at_comment_start = false;
             continue;
         }
         if ch == '\'' && !in_double {
             in_single = !in_single;
             buf.push(ch);
+            at_comment_start = false;
             continue;
         }
         if ch == '"' && !in_single {
             in_double = !in_double;
             buf.push(ch);
+            at_comment_start = false;
+            continue;
+        }
+        if !in_single && !in_double && ch == '#' && at_comment_start {
+            in_comment = true;
             continue;
         }
         if !in_single && !in_double && (ch == ';' || ch == '\n') {
@@ -260,9 +286,11 @@ fn split_top_level_clauses(cmd: &str) -> Vec<String> {
                 clauses.push(trimmed.to_string());
             }
             buf.clear();
+            at_comment_start = true;
             continue;
         }
         buf.push(ch);
+        at_comment_start = !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|');
     }
     let trimmed = buf.trim();
     if !trimmed.is_empty() {
@@ -271,13 +299,13 @@ fn split_top_level_clauses(cmd: &str) -> Vec<String> {
     clauses
 }
 
-/// Only accept commands whose final `;`/`\n` clause guarantees every `&&`-chained
-/// verification segment actually ran and succeeded (rejects `||`, `|`, background `&`, `!`).
-fn final_clause_guarantees_verification(cmd: &str) -> bool {
+/// Shared `#`-comment-aware POSIX shell parser returning `&&`-chained segments
+/// from the final `;`/`\n` clause only. Returns `None` when exit status may be
+/// masked or malformed (`||`, `|`, standalone background `&`, leading `!`, or
+/// empty/dangling `&&` operands). Redirections like `2>&1` and `&>` are allowed.
+pub fn final_clause_safe_and_segments(cmd: &str) -> Option<Vec<String>> {
     let clauses = split_top_level_clauses(cmd);
-    let Some(final_clause) = clauses.last() else {
-        return false;
-    };
+    let final_clause = clauses.last()?;
 
     let chars: Vec<char> = final_clause.chars().collect();
     let mut segments = Vec::new();
@@ -285,6 +313,7 @@ fn final_clause_guarantees_verification(cmd: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut saw_and_and = false;
     let mut i = 0usize;
 
     while i < chars.len() {
@@ -316,15 +345,17 @@ fn final_clause_guarantees_verification(cmd: &str) -> bool {
         if !in_single && !in_double {
             if ch == '|' {
                 // Reject both `||` (short-circuit fallback) and `|` (pipeline masking exit code).
-                return false;
+                return None;
             }
             if ch == '&' {
                 if i + 1 < chars.len() && chars[i + 1] == '&' {
                     let trimmed = buf.trim();
-                    if !trimmed.is_empty() {
-                        segments.push(trimmed.to_string());
+                    if trimmed.is_empty() {
+                        return None;
                     }
+                    segments.push(trimmed.to_string());
                     buf.clear();
+                    saw_and_and = true;
                     i += 2;
                     continue;
                 }
@@ -336,21 +367,33 @@ fn final_clause_guarantees_verification(cmd: &str) -> bool {
                     i += 1;
                     continue;
                 }
-                // Standalone background `&` does not wait for verification exit status.
-                return false;
+                // Standalone background `&` does not wait for command exit status.
+                return None;
             }
         }
         buf.push(ch);
         i += 1;
     }
     let trimmed = buf.trim();
-    if !trimmed.is_empty() {
+    if trimmed.is_empty() {
+        if saw_and_and {
+            return None;
+        }
+    } else {
         segments.push(trimmed.to_string());
     }
-    if segments.iter().any(|s| s.trim_start().starts_with('!')) {
-        return false;
+    if segments.is_empty() || segments.iter().any(|s| s.trim_start().starts_with('!')) {
+        return None;
     }
-    segments.iter().any(|s| segment_is_verification(s))
+    Some(segments)
+}
+
+/// Only accept commands whose final `;`/`\n` clause guarantees every `&&`-chained
+/// verification segment actually ran and succeeded.
+fn final_clause_guarantees_verification(cmd: &str) -> bool {
+    final_clause_safe_and_segments(cmd)
+        .map(|segments| segments.iter().any(|s| segment_is_verification(s)))
+        .unwrap_or(false)
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -557,6 +600,35 @@ fn build_pre_invocation_directive(c: &Classification) -> String {
     }
 }
 
+pub(crate) fn extract_shell_command_str<'a>(tool_name: &str, args: &'a Value) -> Option<&'a str> {
+    let norm = normalize_tool_name(tool_name);
+    if !matches!(norm.as_str(), "run_command" | "bash" | "shell" | "exec_command") {
+        return None;
+    }
+    ["CommandLine", "command", "cmd"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_cwd(payload: &Value) -> Option<&str> {
+    payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn load_hook_config(payload: &Value, fallback_ws: &[String]) -> ProjectConfig {
+    let ws = extract_workspace_paths(payload);
+    let effective_ws = if ws.is_empty() {
+        fallback_ws
+    } else {
+        ws.as_slice()
+    };
+    load_project_config(effective_ws, extract_cwd(payload))
+}
+
 fn extract_workspace_paths(payload: &Value) -> Vec<String> {
     payload
         .get("workspacePaths")
@@ -578,10 +650,18 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
     };
     let store = BoulderStore::new(state_dir);
     let (state, status) = store.load(cid);
+    let cfg = load_hook_config(payload, &state.workspace_paths);
+    if cfg.disabled {
+        return json!({});
+    }
+    MetricsStore::new(state_dir).record(MetricEvent::SessionStart);
     if status != LoadStatus::Ok {
         return json!({});
     }
-    let has_dirty = state.dirty_files.iter().any(|p| !p.trim().is_empty());
+    let has_dirty = state
+        .dirty_files
+        .iter()
+        .any(|p| !p.trim().is_empty() && !cfg.is_path_ignored(p));
     let has_pending = state.checklist.iter().any(|i| !i.done);
     if !(state.active || has_dirty || has_pending) {
         return json!({});
@@ -611,6 +691,13 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         _ => return json!({}),
     };
 
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
+    let has_payload_loc = !payload_ws.is_empty() || payload_cwd.is_some();
+    if has_payload_loc && load_project_config(&payload_ws, payload_cwd).disabled {
+        return json!({});
+    }
+
     let artifact_dir = payload
         .get("artifactDirectoryPath")
         .and_then(|v| v.as_str());
@@ -623,6 +710,12 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         };
         let (mut state, status) = store.load(cid);
         if status == LoadStatus::Corrupt {
+            return json!({});
+        }
+        if !has_payload_loc
+            && !state.workspace_paths.is_empty()
+            && load_project_config(&state.workspace_paths, None).disabled
+        {
             return json!({});
         }
 
@@ -644,9 +737,8 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         state.turn_intent = classification.intent.clone();
         state.turn_read_only = classification.read_only;
 
-        let ws = extract_workspace_paths(payload);
-        if !ws.is_empty() {
-            state.workspace_paths = ws;
+        if !payload_ws.is_empty() {
+            state.workspace_paths = payload_ws;
         }
 
         let mut should_save =
@@ -668,10 +760,13 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
 
     record_turn_debounce(artifact_dir, cid, &turn_key, state_dir);
 
+    let metrics = MetricsStore::new(state_dir);
     if classification.read_only || classification.intent == "single" || paused {
+        metrics.record(MetricEvent::PreInvocation);
         return json!({});
     }
 
+    metrics.record_many(&[MetricEvent::PreInvocation, MetricEvent::PreInvocationInjected]);
     let out = PreInvocationOutput {
         inject_steps: Some(vec![system_message_step(build_pre_invocation_directive(
             &classification,
@@ -704,56 +799,145 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         Some(other) => (true, other.to_string()),
     };
 
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
     let store = BoulderStore::new(state_dir);
+    let cfg = if !payload_ws.is_empty() || payload_cwd.is_some() {
+        load_project_config(&payload_ws, payload_cwd)
+    } else {
+        let (st, st_status) = store.load(cid);
+        if st_status == LoadStatus::Ok && !st.workspace_paths.is_empty() {
+            load_project_config(&st.workspace_paths, None)
+        } else {
+            ProjectConfig::default()
+        }
+    };
+    if cfg.disabled {
+        return json!({});
+    }
+
+    let metrics = MetricsStore::new(state_dir);
     if is_edit_tool(tool_name) {
         if !has_error {
-            let paths = extract_edited_paths(args);
+            let paths: Vec<String> = extract_edited_paths(args)
+                .into_iter()
+                .filter(|p| !cfg.is_path_ignored(p))
+                .collect();
             if !paths.is_empty() {
-                let ws = extract_workspace_paths(payload);
-                let ws_opt = if ws.is_empty() {
+                let ws_opt = if payload_ws.is_empty() {
                     None
                 } else {
-                    Some(ws.as_slice())
+                    Some(payload_ws.as_slice())
                 };
-                store.record_edit(cid, &paths, ws_opt);
+                let (_, edit_status) = store.record_edit(cid, &paths, ws_opt);
+                if edit_status == LoadStatus::Ok {
+                    metrics.record(MetricEvent::PostToolEdit);
+                }
             }
         }
         return json!({});
     }
 
-    if let Some(cmd_summary) = is_verification_tool_call(tool_name, args) {
-        store.record_verification(cid, &cmd_summary, !has_error, if has_error { &error_str } else { "" });
+    let mut metric_events = Vec::new();
+    let verify_cmd = is_verification_tool_call(tool_name, args).or_else(|| {
+        extract_shell_command_str(tool_name, args)
+            .filter(|cmd| cfg.matches_extra_verify_command(cmd))
+            .map(|cmd| truncate_chars(cmd, 240))
+    });
+    if let Some(cmd_summary) = verify_cmd {
+        let (_, ver_status) = store.record_verification(
+            cid,
+            &cmd_summary,
+            !has_error,
+            if has_error { &error_str } else { "" },
+        );
+        if ver_status == LoadStatus::Ok {
+            metric_events.push(if has_error {
+                MetricEvent::PostToolVerificationFail
+            } else {
+                MetricEvent::PostToolVerificationOk
+            });
+        }
+    }
+
+    let tool_response = payload
+        .get("toolResult")
+        .or_else(|| payload.get("tool_response"))
+        .or_else(|| payload.get("result"))
+        .or_else(|| payload.get("response"));
+    if let Some(pr_event) = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error) {
+        if let Some(_lock) = store.lock_for(cid) {
+            let (mut state, status) = store.load(cid);
+            if status != LoadStatus::Corrupt {
+                apply_pr_event(&mut state.pr, &pr_event);
+                if !payload_ws.is_empty() {
+                    state.workspace_paths = payload_ws;
+                }
+                let _ = store.save(&mut state);
+            }
+        }
+    }
+
+    if !metric_events.is_empty() {
+        metrics.record_many(&metric_events);
     }
     json!({})
 }
 
 pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
+    let has_payload_loc = !payload_ws.is_empty() || payload_cwd.is_some();
+    if has_payload_loc && load_project_config(&payload_ws, payload_cwd).disabled {
+        return json!({});
+    }
+
+    let metrics = MetricsStore::new(state_dir);
+
     // Guard 1: never trap non-NO_TOOL_CALL terminations or errors.
     if payload.get("terminationReason").and_then(|v| v.as_str()) != Some("NO_TOOL_CALL") {
+        metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
         return json!({});
     }
     match payload.get("error") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s.trim().is_empty() => {}
-        Some(_) => return json!({}),
+        Some(_) => {
+            metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
+            return json!({});
+        }
     }
 
     let cid = match payload.get("conversationId").and_then(|v| v.as_str()) {
         Some(s) if !s.trim().is_empty() => s,
-        _ => return json!({}),
+        _ => {
+            metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
+            return json!({});
+        }
     };
 
     let store = BoulderStore::new(state_dir);
     let Some(_lock) = store.lock_for(cid) else {
+        metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
         return json!({});
     };
     let (mut state, status) = store.load(cid);
     // Guard 2: fail-open on corrupt state.
     if status == LoadStatus::Corrupt {
+        drop(_lock);
+        metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
         return json!({});
     }
+
+    let cfg = load_hook_config(payload, &state.workspace_paths);
+    if cfg.disabled {
+        return json!({});
+    }
+
     // Guard 3: respect pause toggle.
     if state.paused {
+        drop(_lock);
+        metrics.record(MetricEvent::StopTotal);
         return json!({});
     }
 
@@ -761,20 +945,24 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         .dirty_files
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !cfg.is_path_ignored(s))
         .collect();
     // Guard 4: read-only turn with no dirty files and no active Boulder exits immediately,
     // even when fullyIdle=false.
     if state.turn_read_only && dirty_files.is_empty() && !state.active {
+        drop(_lock);
+        metrics.record(MetricEvent::StopTotal);
         return json!({});
     }
 
-    // Guard 5: loop-breaker (persisted + stateless executionNum fallback).
-    let max_c = if state.max_continuations >= 1 {
-        state.max_continuations
-    } else {
-        DEFAULT_MAX_CONTINUATIONS
-    };
+    // Guard 5: loop-breaker (project override + persisted + stateless executionNum fallback).
+    let max_c = cfg.max_continuations.filter(|&n| n >= 1).unwrap_or_else(|| {
+        if state.max_continuations >= 1 {
+            state.max_continuations
+        } else {
+            DEFAULT_MAX_CONTINUATIONS
+        }
+    });
     let cont_active = payload.get("continuationActive").and_then(|v| v.as_bool()) == Some(true);
     let exec_num = payload
         .get("executionNum")
@@ -784,6 +972,8 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let stateless_count = if cont_active { exec_num } else { 0 };
     let effective = state.continuation_count.max(stateless_count);
     if effective >= max_c {
+        drop(_lock);
+        metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopLoopBreakerHit]);
         return json!({});
     }
 
@@ -829,8 +1019,17 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             truncate_chars(next_title, 80)
         ));
     }
+    if cfg.require_peer_review || cfg.require_pr_merged {
+        let pr_cfg = PrGateConfig {
+            require_peer_review: cfg.require_peer_review,
+            require_pr_merged: cfg.require_pr_merged,
+        };
+        reasons.extend(evaluate_pr_gate(&state.pr, &pr_cfg));
+    }
 
     if reasons.is_empty() {
+        drop(_lock);
+        metrics.record(MetricEvent::StopTotal);
         return json!({});
     }
 
@@ -839,8 +1038,12 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     state.pending_continuation = true;
     // Fail-open if persistence fails so we never enter an unbounded continuation loop.
     if store.save(&mut state).is_err() {
+        drop(_lock);
+        metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
         return json!({});
     }
+    drop(_lock);
+    metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopContinued]);
 
     let out = StopOutput {
         decision: Some("continue".to_string()),
@@ -1188,6 +1391,8 @@ mod tests {
             "cargo test &",
             "! cargo test",
             "echo \"cargo test\"",
+            "true # ; cargo test",
+            "cargo test && # comment",
         ] {
             handle_post_tool_use(
                 &json!({
@@ -1203,6 +1408,20 @@ mod tests {
                 bypass
             );
         }
+
+        // Comment line followed by real verification command clears dirty_files.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {
+                    "name": "bash",
+                    "args": {"command": "true # comment\ncargo test 2>&1"}
+                }
+            }),
+            Some(&td.0),
+        );
+        assert!(store.load(cid).0.dirty_files.is_empty());
+        store.record_edit(cid, &["src/lib.rs".to_string()], None);
 
         // Valid chained command with redirection clears dirty_files.
         handle_post_tool_use(
