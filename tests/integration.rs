@@ -1617,6 +1617,7 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh",
         "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
         "gemini-4-carbon-high",
         "Gemini-only",
     ] {

@@ -1291,7 +1291,7 @@ pub(crate) fn recommend_gemini_models(category: &str) -> GeminiModelRecommendati
 
 fn format_gemini_swarm_models(category: &str) -> String {
     if category == "deep" {
-        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium'] + workspace:'inherit' @verifier [model:'gemini-4-carbon-high']".to_string()
+        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium', research:'gemini-4-hydrogen-high'] + workspace:'inherit' @verifier [model:'gemini-4-carbon-high']".to_string()
     } else {
         let rec = recommend_gemini_models(category);
         format!(
@@ -2614,6 +2614,7 @@ mod tests {
                         "gemini-4-neon-high",
                         "gemini-4-neon-xhigh",
                         "gemini-4-hydrogen-medium",
+                        "gemini-4-hydrogen-high",
                         "gemini-4-carbon-high",
                     ] {
                         assert!(msg.contains(expected), "{}/{}: {}", cat, intent, msg);
