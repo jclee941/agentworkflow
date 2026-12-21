@@ -1611,7 +1611,9 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         .to_string();
     assert!(agy_msg.contains("swarm(title)"), "msg: {}", agy_msg);
     assert!(agy_msg.contains("workspace:'share'"), "msg: {}", agy_msg);
-    assert!(agy_msg.contains("delegate_task(role:'review')"), "msg: {}", agy_msg);
+    assert!(agy_msg.contains("@verifier"), "msg: {}", agy_msg);
+    assert!(!agy_msg.contains("Codex"), "msg: {}", agy_msg);
+    assert!(!agy_msg.contains("delegate_task"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("auto-swarm skill"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("agy-fast"), "msg: {}", agy_msg);
 

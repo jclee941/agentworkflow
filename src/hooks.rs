@@ -1267,16 +1267,16 @@ fn build_pre_invocation_directive(c: &Classification) -> String {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Run Codex delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier / tests before stopping.",
                 cat, swarm_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill; run Codex delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill; verify edits before stopping.",
             cat, c.estimated_slices
         ),
         _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones, run Codex delegate_task(role:'review') after non-trivial multi-file edits, and verify edits before stopping.",
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
             cat
         ),
     }

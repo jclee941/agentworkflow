@@ -32,5 +32,5 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 - **Landing & cleanup**: land every `workspace:"share"` author's branch/commits before `kill`ing it.
 
 ## 3. Autonomous Completion & Verification (Zero-Ask)
-- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> `@verifier` verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> (in T3 Code on non-trivial multi-file/PR changes, run cross-provider `delegate_task(role:"review")` if a peer provider is enabled and fix valid findings) -> PR + auto-merge (`MERGED`) on repos with remotes.
+- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Use Antigravity only; never delegate to `codex`.)
 - Before replying to the user, post one line `[done] <summary>` (no `@mention`) to quiet `@monitor`.
