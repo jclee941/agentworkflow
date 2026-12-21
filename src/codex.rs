@@ -9,14 +9,17 @@ use std::path::Path;
 
 use crate::classifier::{classify_prompt, Classification};
 use crate::config::{load_project_config, ProjectConfig};
+use crate::github::{apply_issue_event, detect_issue_tool_call, discover_github_templates};
 use crate::hooks::{
-    extract_edited_paths, extract_shell_command_str, is_edit_tool, is_verification_tool_call,
+    build_category_hint, collect_extra_stop_reasons, effective_workspace_list,
+    extract_edited_paths, extract_shell_command_str, format_dirty_files_reason,
+    format_session_summary, is_edit_tool, is_verification_tool_call,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
 use crate::state::{
-    is_turn_debounced, record_turn_debounce, truncate_chars, BoulderState, BoulderStore,
-    LoadStatus, DEFAULT_MAX_CONTINUATIONS,
+    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
+    truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
 };
 
 pub const CODEX_HOOK_EVENTS: &[&str] = &[
@@ -404,60 +407,37 @@ fn detect_codex_verification(tool_name: &str, tool_input: Option<&Value>) -> Opt
     None
 }
 
-fn build_session_restore_message(state: &BoulderState) -> String {
-    let mut parts = vec!["[agentworkflow] Active Boulder state restored".to_string()];
-    if !state.goal.trim().is_empty() {
-        parts.push(format!("goal={}", truncate_chars(state.goal.trim(), 120)));
-    }
-    if !state.mode.trim().is_empty() && state.mode != "idle" {
-        parts.push(format!("mode={}", state.mode));
-    }
-    let pending = state.checklist.iter().filter(|i| !i.done).count();
-    if pending > 0 {
-        parts.push(format!("pending_items={}", pending));
-    }
-    let dirty = state
-        .dirty_files
-        .iter()
-        .filter(|p| !p.trim().is_empty())
-        .count();
-    if dirty > 0 {
-        parts.push(format!("dirty_files={}", dirty));
-    }
-    if state.paused {
-        parts.push("paused=true".to_string());
-    }
-    parts.join(" | ")
-}
-
 fn build_prompt_directive(c: &Classification) -> String {
+    let cat = build_category_hint(c, true);
     match c.intent.as_str() {
         "ultrawork" => {
             let parallel_hint = if c.should_swarm {
                 format!(
-                    " (parallel split recommended: ~{} slices).",
+                    " (parallel delegate_task recommended: ~{} slices).",
                     c.estimated_slices
                 )
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] Autonomous completion active{} Verify edits before stopping.",
-                parallel_hint
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits before stopping.",
+                cat, parallel_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] Multi-slice task detected (~{} slices). Split independent slices across parallel workers and verify edits before stopping.",
-            c.estimated_slices
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Use delegate_task for independent parallel slices and verify edits before stopping.",
+            cat, c.estimated_slices
         ),
-        _ => "[agentworkflow:boulder] Structured multi-step task detected. Track milestones and verify edits before stopping.".to_string(),
+        _ => format!(
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
+            cat
+        ),
     }
 }
 
 fn make_codex_turn_key(payload: &Value, prompt: &str) -> String {
     let turn_tag = non_empty_str(payload, "turn_id").unwrap_or("na");
-    let head = truncate_chars(prompt, 512);
-    format!("codex:{}:{}:{}", turn_tag, prompt.chars().count(), head)
+    format!("codex:{}:{}", turn_tag, fingerprint_turn_input(prompt))
 }
 
 fn context_output(event: &'static str, context: String) -> Value {
@@ -529,6 +509,28 @@ fn detect_codex_pr_event(
     }
 }
 
+fn detect_codex_issue_event(
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    tool_response: Option<&Value>,
+    has_error: bool,
+) -> Option<crate::github::IssueToolEvent> {
+    if has_error {
+        return None;
+    }
+    if is_codex_shell_tool(tool_name) {
+        let normalized = extract_shell_command_args(tool_input)?;
+        return detect_issue_tool_call("shell", Some(&normalized), tool_response, false);
+    }
+    match tool_input {
+        Some(Value::String(raw)) => {
+            let parsed = serde_json::from_str::<Value>(raw).ok()?;
+            detect_issue_tool_call(tool_name, Some(&parsed), tool_response, false)
+        }
+        other => detect_issue_tool_call(tool_name, other, tool_response, false),
+    }
+}
+
 pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> Value {
     let Some(sid) = extract_session_id(payload) else {
         return json!({});
@@ -548,10 +550,15 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
         .iter()
         .any(|p| !p.trim().is_empty() && !cfg.is_path_ignored(p));
     let has_pending = state.checklist.iter().any(|i| !i.done);
-    if !(state.active || has_dirty || has_pending) {
+    let has_plan = !state.plan_file.trim().is_empty();
+    let has_issues = !state.issues.linked.is_empty();
+    if !(state.active || has_dirty || has_pending || has_plan || has_issues) {
         return json!({});
     }
-    context_output("SessionStart", build_session_restore_message(&state))
+    context_output(
+        "SessionStart",
+        format_session_summary(&state, &state.workspace_paths, extract_cwd(payload)),
+    )
 }
 
 pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>) -> Value {
@@ -572,7 +579,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     let turn_key = make_codex_turn_key(payload, prompt);
     let store = BoulderStore::new(state_dir);
 
-    let (classification, paused) = {
+    let (classification, paused, effective_ws, cfg) = {
         let Some(_lock) = store.lock_for(sid) else {
             return json!({});
         };
@@ -580,14 +587,13 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         if status == LoadStatus::Corrupt {
             return json!({});
         }
-        if cwd.is_none()
-            && !state.workspace_paths.is_empty()
-            && load_project_config(&state.workspace_paths, None).disabled
-        {
+        let eff_ws = effective_workspace_list(&state.workspace_paths, cwd);
+        let cfg = load_project_config(&eff_ws, cwd);
+        if cfg.disabled {
             return json!({});
         }
 
-        if state.pending_continuation && state.last_user_input == prompt {
+        if state.pending_continuation && state.matches_turn_input(prompt) {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -600,7 +606,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         let classification = classify_prompt(prompt);
         state.continuation_count = 0;
         state.pending_continuation = false;
-        state.last_user_input = prompt.to_string();
+        state.edited_this_turn.clear();
+        state.active_blockers.clear();
+        state.last_user_input = normalize_turn_input(prompt);
+        state.last_user_input_hash = fingerprint_turn_input(prompt);
         state.turn_intent = classification.intent.clone();
         state.turn_read_only = classification.read_only;
 
@@ -622,22 +631,41 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         if should_save {
             let _ = store.save(&mut state);
         }
-        (classification, state.paused)
+        (classification, state.paused, eff_ws, cfg)
     };
 
     record_turn_debounce(None, sid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || classification.intent == "single" || paused {
+    if classification.read_only || paused {
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::PreInvocation]);
         return json!({});
     }
+    let template_hint = if cfg.inject_github_templates && !effective_ws.is_empty() {
+        discover_github_templates(&effective_ws).format_directive_hint()
+    } else {
+        None
+    };
+    let directive = if classification.intent == "single" {
+        template_hint
+    } else {
+        let mut text = build_prompt_directive(&classification);
+        if let Some(hint) = template_hint {
+            text.push(' ');
+            text.push_str(&hint);
+        }
+        Some(text)
+    };
+    let Some(message) = directive else {
+        metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::PreInvocation]);
+        return json!({});
+    };
     metrics.record_many(&[
         MetricEvent::CodexEvent,
         MetricEvent::PreInvocation,
         MetricEvent::PreInvocationInjected,
     ]);
-    context_output("UserPromptSubmit", build_prompt_directive(&classification))
+    context_output("UserPromptSubmit", message)
 }
 
 pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value {
@@ -680,7 +708,9 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
             if !paths.is_empty() {
                 let ws_vec = cwd.map(|d| vec![d.to_string()]);
                 let ws_opt = ws_vec.as_deref();
-                let (_, edit_status) = store.record_edit(sid, &paths, ws_opt);
+                let prompt = payload.get("prompt").and_then(|v| v.as_str());
+                let (_, edit_status) =
+                    store.record_edit_with_input(sid, &paths, ws_opt, prompt);
                 if edit_status == LoadStatus::Ok {
                     metric_events.push(MetricEvent::PostToolEdit);
                 }
@@ -713,11 +743,18 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         .or_else(|| payload.get("tool_response"))
         .or_else(|| payload.get("result"))
         .or_else(|| payload.get("response"));
-    if let Some(pr_event) = detect_codex_pr_event(tool_name, tool_input, tool_response, has_error) {
+    let pr_event = detect_codex_pr_event(tool_name, tool_input, tool_response, has_error);
+    let issue_event = detect_codex_issue_event(tool_name, tool_input, tool_response, has_error);
+    if pr_event.is_some() || issue_event.is_some() {
         if let Some(_lock) = store.lock_for(sid) {
             let (mut state, status) = store.load(sid);
             if status != LoadStatus::Corrupt {
-                apply_pr_event(&mut state.pr, &pr_event);
+                if let Some(ev) = pr_event {
+                    apply_pr_event(&mut state.pr, &ev);
+                }
+                if let Some(ev) = issue_event {
+                    apply_issue_event(&mut state.issues, ev);
+                }
                 if let Some(dir) = cwd {
                     state.workspace_paths = vec![dir.to_string()];
                 }
@@ -836,23 +873,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
 
     let mut reasons = Vec::new();
     if !dirty_files.is_empty() {
-        let mut preview = dirty_files
-            .iter()
-            .take(3)
-            .copied()
-            .collect::<Vec<&str>>()
-            .join(", ");
-        if dirty_files.len() > 3 {
-            preview.push_str(&format!(" (+{} more)", dirty_files.len() - 3));
-        }
-        if state.last_verification_ok == Some(false) {
-            reasons.push(format!(
-                "last verification failed; dirty files unverified: {}",
-                preview
-            ));
-        } else {
-            reasons.push(format!("unverified edited files: {}", preview));
-        }
+        reasons.push(format_dirty_files_reason(
+            &dirty_files,
+            state.last_verification_ok,
+        ));
     }
     if state.active && !pending_items.is_empty() {
         let next_title = if !pending_items[0].title.trim().is_empty() {
@@ -868,6 +892,12 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             truncate_chars(next_title, 80)
         ));
     }
+    reasons.extend(collect_extra_stop_reasons(
+        &state,
+        &cfg,
+        &state.workspace_paths,
+        cwd,
+    ));
     if cfg.require_peer_review || cfg.require_pr_merged {
         let pr_cfg = PrGateConfig {
             require_peer_review: cfg.require_peer_review,
@@ -877,6 +907,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     }
 
     if reasons.is_empty() {
+        if !state.active_blockers.is_empty() {
+            state.active_blockers.clear();
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::StopTotal]);
         return json!({});
@@ -885,6 +919,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let next_count = state.continuation_count + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
+    state.active_blockers = reasons.clone();
     if store.save(&mut state).is_err() {
         drop(_lock);
         metrics.record_many(&[

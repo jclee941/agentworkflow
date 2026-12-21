@@ -9,11 +9,14 @@
 - `hooks.json` handler stdout MUST strictly match Antigravity's documented camelCase schemas (`SessionStart` / `PreInvocationHookResult` / `PostToolUse` / `Stop` `{"decision": "continue", "reason": "..."}`) and Codex schemas via `agentwf hook --codex` (`SessionStart` / `UserPromptSubmit` / `PostToolUse` / `Stop` `{"decision": "block", "reason": "..."}`).
 - All output structs MUST use `#[serde(deny_unknown_fields, rename_all = "camelCase")]` (or `#[serde(deny_unknown_fields)]` for flat Codex outputs); never emit unknown top-level keys (e.g., `additionalContext` on Antigravity), because strict deserialization drops the entire output.
 
-## CLI Surface (Phases 1–4)
-- Core state: `status`, `init`, `pause`, `resume`, `done`, `clear`
+## CLI Surface (Phases 1–5)
+- Core state: `status`, `init [--plan PATH]`, `pause`, `resume`, `done`, `clear`
+- Plan loop: `plan status|bind|clear` (`plan_file` in state, auto-bound on plan file edits; fenced code blocks ignored)
+- GitHub issues & templates: `issue status|link|clear|templates` (`IssueTracking` in `state.issues`, `.github/` template discovery & directive injection)
 - PR/review gate: `pr status|set|review|clear` (`PrTracking` in `state.pr`, backward-compatible via `#[serde(default)]`)
-- Metrics & overrides: `stats [--json] [--reset]` (`_metrics.json`), `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`)
-- Hooks & install: `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall) [--target antigravity|codex|all]` (verified `tar.zst` backup + non-destructive Codex merge)
+- Metrics & overrides: `stats [--json] [--reset]` (`_metrics.json`), `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`, `require_issue_link`, `inject_github_templates`, `check_comment_slop`, `disable_quality_guard`)
+- Verification parser: `final_clause_verification_segments` allows `|` pipelines only under active unconditional `set -o pipefail` (while `final_clause_safe_and_segments` stays strict for PR/issue detection)
+- Hooks & install: `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall) [--target antigravity|codex|all]` (verified `tar.zst` backup + non-destructive Codex merge + `InstallReport.notes` for Codex `.hook-trust` and new-session reload)
 
 ## Loop-Breaker & Fail-Open Invariants
 - `Stop` hooks MUST allow stopping immediately when:

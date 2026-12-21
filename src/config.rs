@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 pub const PROJECT_CONFIG_FILE: &str = ".agentworkflow.json";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProjectConfig {
     pub disabled: bool,
@@ -18,6 +22,28 @@ pub struct ProjectConfig {
     pub ignore_dirty_paths: Vec<String>,
     pub require_peer_review: bool,
     pub require_pr_merged: bool,
+    pub require_issue_link: bool,
+    #[serde(default = "default_true")]
+    pub inject_github_templates: bool,
+    pub check_comment_slop: bool,
+    pub disable_quality_guard: bool,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            max_continuations: None,
+            extra_verify_commands: Vec::new(),
+            ignore_dirty_paths: Vec::new(),
+            require_peer_review: false,
+            require_pr_merged: false,
+            require_issue_link: false,
+            inject_github_templates: true,
+            check_comment_slop: false,
+            disable_quality_guard: false,
+        }
+    }
 }
 
 fn parse_config_str(raw: &str) -> ProjectConfig {
@@ -238,7 +264,7 @@ fn path_matches_pattern(norm_path: &str, raw_pattern: &str) -> bool {
     path_basename(norm_path) == pat
 }
 
-use crate::hooks::final_clause_safe_and_segments;
+use crate::hooks::final_clause_verification_segments;
 
 fn tokenize_command(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -366,14 +392,15 @@ impl ProjectConfig {
     }
 
     /// Returns `true` if `cmd`'s final `;`/`\n` clause consists solely of safe
-    /// `&&`-chained segments (rejecting `||`, `|`, background `&` except redirections
-    /// like `2>&1`/`&>`, and `!` negation) and at least one segment matches an entry
+    /// `&&`-chained segments (allowing `|` only when `set -o pipefail` is active;
+    /// rejecting `||`, unguarded `|`, background `&` except redirections like
+    /// `2>&1`/`&>`, and `!` negation) and at least one segment matches an entry
     /// in `extra_verify_commands` on token boundaries.
     pub fn matches_extra_verify_command(&self, cmd: &str) -> bool {
         if self.extra_verify_commands.is_empty() || cmd.trim().is_empty() {
             return false;
         }
-        let Some(segments) = final_clause_safe_and_segments(cmd) else {
+        let Some(segments) = final_clause_verification_segments(cmd) else {
             return false;
         };
         let parsed_patterns: Vec<Vec<String>> = self
@@ -694,5 +721,30 @@ mod tests {
         }
 
         assert!(!ProjectConfig::default().matches_extra_verify_command("just test"));
+        assert!(cfg.matches_extra_verify_command("set -o pipefail; just test 2>&1 | tail -5"));
+        assert!(cfg.matches_extra_verify_command("set -euo pipefail && just test | head -n 5"));
+        assert!(!cfg.matches_extra_verify_command("set -o pipefail; set +o pipefail; just test | tail -5"));
+    }
+
+    #[test]
+    fn new_project_config_fields_default_and_override() {
+        let def = ProjectConfig::default();
+        assert!(!def.require_issue_link);
+        assert!(def.inject_github_templates);
+        assert!(!def.check_comment_slop);
+        assert!(!def.disable_quality_guard);
+
+        let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
+        assert!(omitted.require_issue_link);
+        assert!(omitted.inject_github_templates);
+        assert!(!omitted.check_comment_slop);
+        assert!(!omitted.disable_quality_guard);
+
+        let overridden = parse_config_str(
+            r#"{"inject_github_templates": false, "check_comment_slop": true, "disable_quality_guard": true}"#,
+        );
+        assert!(!overridden.inject_github_templates);
+        assert!(overridden.check_comment_slop);
+        assert!(overridden.disable_quality_guard);
     }
 }

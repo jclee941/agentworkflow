@@ -14,10 +14,16 @@ const MAX_TASK_ID_CHARS: usize = 128;
 pub const PR_TOOL_NAMES: &[&str] = &[
     "pull_request_create",
     "mcp_t3-code_pull_request_create",
+    "mcp__t3_code__pull_request_create",
     "delegate_task",
     "mcp_t3-code_delegate_task",
+    "mcp__t3_code__delegate_task",
     "task_status",
     "mcp_t3-code_task_status",
+    "mcp__t3_code__task_status",
+    "tool_call",
+    "mcp_t3-code_tool_call",
+    "mcp__t3_code__tool_call",
 ];
 
 /// Persistent PR lifecycle and cross-provider review state (backward-compatible with `{url, state}`).
@@ -188,12 +194,21 @@ fn normalize_repo(raw: &str) -> Option<String> {
 }
 
 fn normalize_tool_name(name: &str) -> String {
-    let lower = name.trim().to_ascii_lowercase();
-    if let Some(stripped) = lower.strip_prefix("cortex_step_type_") {
-        stripped.to_string()
-    } else {
-        lower
+    let mut s = name.trim().to_ascii_lowercase();
+    if let Some(stripped) = s.strip_prefix("cortex_step_type_") {
+        s = stripped.to_string();
     }
+    for prefix in [
+        "mcp_t3-code_",
+        "mcp__t3_code__",
+        "mcp__t3-code__",
+        "mcp_t3_code_",
+    ] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            return stripped.to_string();
+        }
+    }
+    s
 }
 
 fn is_shell_tool(norm: &str) -> bool {
@@ -549,14 +564,83 @@ fn parse_gh_pr_merge(args: &[ShellToken], mut repo: Option<String>) -> Option<Pr
     }
 }
 
-fn parse_response_obj(response: Option<&Value>) -> Option<Value> {
-    match response? {
-        Value::Object(_) => response.cloned(),
+fn parse_json_object_value(val: &Value) -> Option<Value> {
+    match val {
+        Value::Object(_) => Some(val.clone()),
         Value::String(raw) => serde_json::from_str::<Value>(raw)
             .ok()
             .filter(|v| v.is_object()),
         _ => None,
     }
+}
+
+fn parse_response_obj(response: Option<&Value>) -> Option<Value> {
+    let root = parse_json_object_value(response?)?;
+    for key in ["structuredContent", "structured_content"] {
+        if let Some(obj) = root.get(key).and_then(parse_json_object_value) {
+            return Some(obj);
+        }
+    }
+    if let Some(items) = root.get("content").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(text_val) = item.get("text") {
+                if let Some(obj) = parse_json_object_value(text_val) {
+                    return Some(obj);
+                }
+            }
+        }
+    }
+    Some(root)
+}
+
+fn extract_first_pr_url_from_text(text: &str) -> Option<String> {
+    for scheme in ["https://", "http://"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(scheme) {
+            let start = &rest[pos..];
+            let end = start
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '>' | '<' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(start.len());
+            let candidate = start[..end].trim_end_matches('.');
+            if parse_pr_number(candidate).is_some() && parse_pr_repo(candidate).is_some() {
+                return Some(truncate_chars(candidate, MAX_URL_CHARS));
+            }
+            rest = &start[scheme.len()..];
+        }
+    }
+    None
+}
+
+fn extract_pr_url_from_response(response: Option<&Value>) -> Option<String> {
+    let root = parse_json_object_value(response?)?;
+    for key in ["structuredContent", "structured_content"] {
+        if let Some(obj) = root.get(key).and_then(parse_json_object_value) {
+            if let Some(u) = extract_optional_url(&obj) {
+                return Some(u);
+            }
+        }
+    }
+    if let Some(items) = root.get("content").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                if let Some(obj) = serde_json::from_str::<Value>(text)
+                    .ok()
+                    .filter(|v| v.is_object())
+                {
+                    if let Some(u) = extract_optional_url(&obj) {
+                        return Some(u);
+                    }
+                }
+                if let Some(u) = extract_first_pr_url_from_text(text) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    extract_optional_url(&root)
 }
 
 fn extract_task_id(val: &Value) -> Option<String> {
@@ -610,6 +694,24 @@ pub fn detect_pr_or_review_tool_call(
     }
     let norm = normalize_tool_name(tool_name);
 
+    // Unwrap Antigravity deferred MCP wrapper (`mcp_t3-code_tool_call` / `tool_call`).
+    if norm == "tool_call" {
+        let inner_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if normalize_tool_name(inner_name) == "tool_call" {
+            return None;
+        }
+        let parsed_inner_args = match args.get("arguments") {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => Value::Object(serde_json::Map::new()),
+        };
+        return detect_pr_or_review_tool_call(inner_name, &parsed_inner_args, response, false);
+    }
+
     if is_shell_tool(&norm) {
         let cmd = ["CommandLine", "command", "cmd"]
             .iter()
@@ -632,14 +734,15 @@ pub fn detect_pr_or_review_tool_call(
     let resp_obj = parse_response_obj(response);
 
     match norm.as_str() {
-        "pull_request_create" | "mcp_t3-code_pull_request_create" => {
+        "pull_request_create" => {
             let url = resp_obj
                 .as_ref()
                 .and_then(extract_optional_url)
+                .or_else(|| extract_pr_url_from_response(response))
                 .or_else(|| extract_optional_url(args));
             Some(PrToolEvent::PrCreated { url })
         }
-        "mcp_t3-code_delegate_task" | "delegate_task" => {
+        "delegate_task" => {
             let role = args
                 .get("role")
                 .and_then(|v| v.as_str())
@@ -660,7 +763,7 @@ pub fn detect_pr_or_review_tool_call(
                 .or_else(|| extract_task_id(args));
             Some(PrToolEvent::PeerReviewStarted { provider, task_id })
         }
-        "mcp_t3-code_task_status" | "task_status" => {
+        "task_status" => {
             let role = args
                 .get("role")
                 .and_then(|v| v.as_str())
@@ -1745,5 +1848,68 @@ mod tests {
         } else {
             panic!("expected PrCreated with url");
         }
+    }
+
+    #[test]
+    fn detect_mcp_aliases_tool_call_and_envelopes() {
+        let structured = json!({
+            "structuredContent": {
+                "url": "https://github.com/jclee941/agentworkflow/pull/91"
+            }
+        });
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "mcp__t3_code__pull_request_create",
+                &json!({"title": "PR"}),
+                Some(&structured),
+                false,
+            ),
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/jclee941/agentworkflow/pull/91".to_string()),
+            })
+        );
+
+        let text_env = json!({
+            "content": [{"type": "text", "text": "Opened https://github.com/jclee941/agentworkflow/pull/92"}]
+        });
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "mcp_t3-code_tool_call",
+                &json!({"name": "pull_request_create", "arguments": "{\"title\":\"PR\"}"}),
+                Some(&text_env),
+                false,
+            ),
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/jclee941/agentworkflow/pull/92".to_string()),
+            })
+        );
+
+        let review_env = json!({
+            "content": [{"type": "text", "text": "{\"taskId\":\"rev-9\",\"reviewStatus\":\"approved\",\"provider\":\"codex\"}"}]
+        });
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "mcp__t3_code__task_status",
+                &json!({"taskId": "rev-9"}),
+                Some(&review_env),
+                false,
+            ),
+            Some(PrToolEvent::PeerReviewCompleted {
+                provider: "codex".to_string(),
+                task_id: Some("rev-9".to_string()),
+                status: "approved".to_string(),
+            })
+        );
+
+        // Nested tool_call -> tool_call rejected safely.
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "mcp_t3-code_tool_call",
+                &json!({"name": "mcp__t3_code__tool_call", "arguments": {}}),
+                None,
+                false,
+            ),
+            None
+        );
     }
 }

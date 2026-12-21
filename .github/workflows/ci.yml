@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75.0
+      - name: Run tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Verify install dry-run
+        run: ./target/release/agentwf install --dry-run

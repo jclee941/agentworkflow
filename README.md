@@ -6,20 +6,27 @@ OmO(`oh-my-opencode`)의 핵심 자율 제어 루프에서 영감을 받아, **�
 
 ## 핵심 축
 
-1. **무명령어 자동 오케스트레이션**: `PreInvocation` 의도·복잡도 분류기가 입력을 판별하고, ≥2개 독립 슬라이스면 `auto-swarm` 스킬을 통해 Antigravity 네이티브 `swarm`(또는 T3 Code `delegate_task`)을 자동 기동합니다.
-2. **영속 Boulder 상태**: `conversationId`별 목표·체크리스트·수정 파일(`dirty_files`)·검증 기록·연속 개입 횟수·PR 상태를 원자적으로 저장해 컨텍스트 압축과 서버 재시작을 버팁니다.
-3. **프로그래매틱 계속 실행 & 검증 게이트**: `PostToolUse`가 편집/검증 결과를 추적하고, `Stop` 훅(OmO Todo-Continuation-Enforcer의 Antigravity `hooks.json` 네이티브 구현)이 미완료·미검증·실행 중 백그라운드 작업 시 루프 브레이커 안에서만 `decision: "continue"`로 재진입합니다.
-4. **크로스 프로바이더 검증 & 자동 머지**: T3 Code/GitHub `gh pr` 도구 호출을 추적해 크로스 프로바이더 리뷰 승인(`approved`) 및 PR `MERGED` 게이트를 `.agentworkflow.json` 정책으로 강제할 수 있습니다 (`agentwf pr`).
-5. **경량 `agentwf` 단일 바이너리 & 안전 설치**: `status`, `init`, `pause`, `resume`, `done`, `clear`, `pr`, `stats`, `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall)` (검증된 `tar.zst` 백업·기존 Codex 훅 보존) 및 격리 통합 테스트.
+1. **무명령어 자동 오케스트레이션**: `PreInvocation` / `UserPromptSubmit` 의도·복잡도·카테고리(`research`/`quick`/`deep`/`visual`/`ops`) 분류기가 입력을 판별하고, ≥2개 독립 슬라이스면 `auto-swarm` 스킬을 통해 Antigravity 네이티브 `swarm` 또는 Codex/T3 Code `delegate_task`를 자동 안내합니다.
+2. **영속 Boulder & Plan 체크박스 루프**: `conversationId`별 목표·체크리스트·`plan_file`(자동 바인딩/CLI)·`edited_this_turn`·`active_blockers`·수정 파일(`dirty_files`)·검증 기록·PR·GitHub 이슈 상태를 원자적으로 저장합니다.
+3. **프로그래매틱 계속 실행, 품질 가드 & 검증 게이트**: `PostToolUse`가 편집(단일 턴 `lastUserInput` 백필 포함)·검증(직접 실행 또는 `set -o pipefail` 파이프라인)·PR/이슈 이벤트를 추적하고, `Stop` 훅이 미완료 Plan 체크박스·품질 이슈(`todo!()`, `unimplemented!()`, `NotImplementedError`, `debugger;`, 병합 충돌 마커)·미검증 파일·PR/이슈 게이트를 루프 브레이커 안에서만 차단합니다.
+4. **GitHub 이슈·템플릿 & 크로스 프로바이더 검증**: `.github/PULL_REQUEST_TEMPLATE.md` 및 `.github/ISSUE_TEMPLATE/*`를 자동 탐색해 턴 시작 시 주입하고, `create_issue`/`link_issue`/`gh issue create`/`gh pr create --body "Closes #<n>"`/`pull_request_create` 및 PR 리뷰/머지 상태를 `.agentworkflow.json` 정책으로 추적합니다 (`agentwf issue`, `agentwf pr`).
+5. **경량 `agentwf` 단일 바이너리 & 안전 설치**: `status`, `init [--plan]`, `pause`, `resume`, `done`, `clear`, `plan`, `issue`, `pr`, `stats`, `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall)` (검증된 `tar.zst` 백업·기존 Codex 훅 보존·`.hook-trust`/새 세션 안내 `notes`) 및 격리 통합 테스트.
 
 ## CLI 요약
 
-- 상태 제어: `agentwf status [-c ID] [--json]`, `init`, `pause`, `resume`, `done`, `clear`
+- 상태 제어: `agentwf status [-c ID] [--json]`, `init [--plan PATH]`, `pause`, `resume`, `done`, `clear`
+- Plan 루프: `agentwf plan status|bind|clear`
+- GitHub 이슈·템플릿: `agentwf issue status|link|clear|templates`
 - PR/리뷰 게이트: `agentwf pr status|set|review|clear`
 - 관측성 메트릭: `agentwf stats [--json] [--reset]` (`_metrics.json`)
-- 프로젝트 오버라이드: `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`)
+- 프로젝트 오버라이드: `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`, `require_issue_link`, `inject_github_templates`, `check_comment_slop`, `disable_quality_guard`)
 - 훅 실행: `agentwf hook <Event>` (Antigravity), `agentwf hook --codex <Event>` (Codex)
 - 설치/제거: `agentwf install (--dry-run|--apply|--uninstall) [--target antigravity|codex|all] [--plugin-dir PATH] [--hooks-file PATH] [--codex-hooks-file PATH] [--bin-dir PATH] [--backup-dir PATH] [--json]`
+
+## 설치 후 활성화 안내
+
+- **Codex CLI**: `~/.codex/hooks.json`을 변경한 뒤에는 Codex 대화형 화면에서 최초 1회 `.hook-trust` 승인을 완료해야 훅이 실행됩니다.
+- **Antigravity / T3 Code**: 이미 실행 중인 세션은 이전 훅 구성을 유지하므로, 플러그인 설치·업데이트 후 새 세션을 시작해야 반영됩니다.
 
 ## 빌드 및 검증
 

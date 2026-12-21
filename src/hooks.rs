@@ -9,12 +9,19 @@ use std::path::Path;
 
 use crate::classifier::{classify_prompt, Classification};
 use crate::config::{load_project_config, ProjectConfig};
-use crate::metrics::{MetricEvent, MetricsStore};
-use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
-use crate::state::{
-    is_turn_debounced, record_turn_debounce, truncate_chars, BoulderStore, LoadStatus,
-    DEFAULT_MAX_CONTINUATIONS,
+use crate::github::{
+    apply_issue_event, detect_issue_tool_call, discover_github_templates, evaluate_issue_gate,
 };
+use crate::metrics::{MetricEvent, MetricsStore};
+use crate::plan::load_plan_summary;
+use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
+use crate::quality::{scan_files_for_issues, QualityOptions};
+use crate::state::{
+    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
+    truncate_chars, BoulderState, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
+};
+use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -230,37 +237,59 @@ pub fn extract_edited_paths(args: &Value) -> Vec<String> {
     paths
 }
 
+fn ends_with_continuation_op(buf: &str) -> bool {
+    let trimmed = buf.trim_end();
+    trimmed.ends_with("&&") || trimmed.ends_with("||") || (trimmed.ends_with('|') && !trimmed.ends_with("||"))
+}
+
 fn split_top_level_clauses(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
     let mut clauses = Vec::new();
     let mut buf = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
     let mut in_comment = false;
     let mut at_comment_start = true;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
 
-    for ch in cmd.chars() {
+    while i < chars.len() {
+        let ch = chars[i];
         if in_comment {
             if ch == '\n' {
                 in_comment = false;
-                let trimmed = buf.trim();
-                if !trimmed.is_empty() {
-                    clauses.push(trimmed.to_string());
+                if paren_depth > 0 || brace_depth > 0 || ends_with_continuation_op(&buf) {
+                    buf.push(' ');
+                } else {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    buf.clear();
                 }
-                buf.clear();
                 at_comment_start = true;
             }
+            i += 1;
             continue;
         }
-        if escaped {
+        if !in_single && ch == '\\' {
+            // Shell line continuation (`\<LF>` or `\<CR><LF>`) outside single quotes.
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 2;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+                i += 3;
+                continue;
+            }
             buf.push(ch);
-            escaped = false;
-            at_comment_start = false;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            buf.push(ch);
-            escaped = true;
+            if let Some(next) = chars.get(i + 1) {
+                buf.push(*next);
+                i += 2;
+            } else {
+                i += 1;
+            }
             at_comment_start = false;
             continue;
         }
@@ -268,29 +297,85 @@ fn split_top_level_clauses(cmd: &str) -> Vec<String> {
             in_single = !in_single;
             buf.push(ch);
             at_comment_start = false;
+            i += 1;
             continue;
         }
         if ch == '"' && !in_single {
             in_double = !in_double;
             buf.push(ch);
             at_comment_start = false;
+            i += 1;
             continue;
         }
-        if !in_single && !in_double && ch == '#' && at_comment_start {
-            in_comment = true;
-            continue;
-        }
-        if !in_single && !in_double && (ch == ';' || ch == '\n') {
-            let trimmed = buf.trim();
-            if !trimmed.is_empty() {
-                clauses.push(trimmed.to_string());
+        if !in_single && !in_double {
+            if ch == '#' && at_comment_start {
+                in_comment = true;
+                i += 1;
+                continue;
             }
-            buf.clear();
-            at_comment_start = true;
-            continue;
+            if ch == '(' {
+                paren_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == '{'
+                && at_comment_start
+                && i.checked_sub(1).and_then(|idx| chars.get(idx)) != Some(&'$')
+                && matches!(chars.get(i + 1), Some(c) if c.is_whitespace() || *c == ';' || *c == '\n')
+            {
+                brace_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == '}'
+                && brace_depth > 0
+                && at_comment_start
+                && matches!(chars.get(i + 1), None | Some(';' | '\n' | ')' | '|' | '&' | ' ' | '\t'))
+            {
+                brace_depth -= 1;
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == ';' || ch == '\n' {
+                if paren_depth > 0 || brace_depth > 0 {
+                    buf.push(ch);
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                if ch == '\n' && ends_with_continuation_op(&buf) {
+                    buf.push(' ');
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
         }
         buf.push(ch);
-        at_comment_start = !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|');
+        at_comment_start =
+            !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|' || ch == '(');
+        i += 1;
     }
     let trimmed = buf.trim();
     if !trimmed.is_empty() {
@@ -388,10 +473,411 @@ pub fn final_clause_safe_and_segments(cmd: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+fn has_compound_or_subst_syntax(segment: &str) -> bool {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'('))) {
+            return true;
+        }
+        if !in_single && !in_double && matches!(ch, '(' | ')' | '{' | '}') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tokenize_unquote_shell(segment: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_token = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            if let Some(next) = chars.get(i + 1) {
+                if !in_double || matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    buf.push(*next);
+                } else {
+                    buf.push('\\');
+                    buf.push(*next);
+                }
+                in_token = true;
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut buf));
+                in_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        buf.push(ch);
+        in_token = true;
+        i += 1;
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_token {
+        tokens.push(buf);
+    }
+    Some(tokens)
+}
+
+fn clause_mentions_pipefail_off(clause: &str) -> bool {
+    clause.contains("+o") && clause.contains("pipefail")
+}
+
+/// Parse a standalone `set` builtin command for valid Bash `pipefail` toggles.
+/// Returns `Some(true)` ONLY for `-o pipefail` or `-<letters>o pipefail` (separate token),
+/// `Some(false)` for `+o pipefail` / `+<letters>o pipefail` (including quoted/escaped `"pipefail"`),
+/// or `None` for invalid Bash bundles (`-opipefail`, `-eopipefail`), compound constructs, or unrelated commands.
+fn parse_set_pipefail_toggle(segment: &str) -> Option<bool> {
+    if has_compound_or_subst_syntax(segment) {
+        return None;
+    }
+    let trimmed = segment.trim_start();
+    if let Some(first_word) = trimmed.split_whitespace().next() {
+        if matches!(
+            first_word,
+            "if" | "elif" | "else" | "then" | "while" | "until" | "for" | "case"
+        ) {
+            return None;
+        }
+    }
+    let tokens = tokenize_unquote_shell(segment)?;
+    if tokens.first().map(|s| s.as_str()) != Some("set") {
+        return None;
+    }
+    let mut result: Option<bool> = None;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o" || tok == "+o" {
+            let enable = tok.starts_with('-');
+            if let Some(opt) = tokens.get(i + 1) {
+                if opt == "pipefail" {
+                    result = Some(enable);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1)
+            || (tok.starts_with('+') && !tok.starts_with("++") && tok.len() > 1)
+        {
+            let enable = tok.starts_with('-');
+            let flags = &tok[1..];
+            if flags.ends_with('o') && flags[..flags.len() - 1].bytes().all(|b| b.is_ascii_alphabetic()) {
+                if let Some(opt) = tokens.get(i + 1) {
+                    if opt == "pipefail" {
+                        result = Some(enable);
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if flags.contains('o') {
+                // Reject invalid Bash syntax like `-opipefail` / `-eopipefail`.
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    result
+}
+
+/// Split a single clause on top-level `&&`, keeping single `|` inside elements
+/// while rejecting `||`, standalone background `&` (except redirections), and empty/dangling `&&`.
+fn split_and_elements_keeping_pipes(clause: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut elements = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut saw_and_and = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '|' && chars.get(i + 1).copied() == Some('|') {
+                return None;
+            }
+            if ch == '&' {
+                if chars.get(i + 1).copied() == Some('&') {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    elements.push(trimmed.to_string());
+                    buf.clear();
+                    saw_and_and = true;
+                    i += 2;
+                    continue;
+                }
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_redir = matches!(prev, Some('>') | Some('<')) || next == Some('>');
+                if is_redir {
+                    buf.push(ch);
+                    i += 1;
+                    continue;
+                }
+                return None;
+            }
+        }
+        buf.push(ch);
+        i += 1;
+    }
+
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        if saw_and_and {
+            return None;
+        }
+    } else {
+        elements.push(trimmed.to_string());
+    }
+    if elements.is_empty() {
+        return None;
+    }
+    Some(elements)
+}
+
+/// Split an element on top-level single `|` (quote/escape-aware).
+fn split_top_level_pipe_stages(element: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = element.chars().collect();
+    let mut stages = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut saw_pipe = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch == '|' {
+            if chars.get(i + 1).copied() == Some('|') {
+                return None;
+            }
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            stages.push(trimmed.to_string());
+            buf.clear();
+            saw_pipe = true;
+            i += 1;
+            continue;
+        }
+        buf.push(ch);
+        i += 1;
+    }
+
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        if saw_pipe {
+            return None;
+        }
+    } else {
+        stages.push(trimmed.to_string());
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    Some(stages)
+}
+
+/// `#`-comment-aware POSIX shell parser for verification commands.
+/// Behaves like `final_clause_safe_and_segments`, except it permits `|` pipelines
+/// **only** while an unconditional `set -o pipefail` (or `-euo pipefail`, `-eo pipefail`,
+/// `-e -o pipefail`, etc.) is active and not later disabled by `set +o pipefail`.
+/// Rejects `||`, unguarded `|`, standalone `&` (still allows `2>&1`, `&>`, `<&`),
+/// leading `!`, dangling `&&`, empty pipeline stages, and `#`-commented tails.
+pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
+    let clauses = split_top_level_clauses(cmd);
+    let (final_clause, prior_clauses) = clauses.split_last()?;
+
+    let mut pipefail = false;
+    for clause in prior_clauses {
+        if has_compound_or_subst_syntax(clause) {
+            if clause_mentions_pipefail_off(clause) {
+                pipefail = false;
+            }
+            continue;
+        }
+        if let Some(elems) = split_and_elements_keeping_pipes(clause) {
+            let mut still_leading_set = true;
+            for elem in elems {
+                let Some(stages) = split_top_level_pipe_stages(&elem) else {
+                    still_leading_set = false;
+                    if clause_mentions_pipefail_off(&elem) {
+                        pipefail = false;
+                    }
+                    continue;
+                };
+                if stages.len() == 1 {
+                    if let Some(toggle) = parse_set_pipefail_toggle(&stages[0]) {
+                        if !toggle {
+                            pipefail = false;
+                        } else if still_leading_set {
+                            pipefail = true;
+                        }
+                    } else {
+                        if clause_mentions_pipefail_off(&stages[0]) {
+                            pipefail = false;
+                        }
+                        still_leading_set = false;
+                    }
+                } else {
+                    still_leading_set = false;
+                    if stages.iter().any(|st| {
+                        parse_set_pipefail_toggle(st) == Some(false)
+                            || clause_mentions_pipefail_off(st)
+                    }) {
+                        pipefail = false;
+                    }
+                }
+            }
+        } else if clause_mentions_pipefail_off(clause) {
+            pipefail = false;
+        }
+    }
+
+    let elements = split_and_elements_keeping_pipes(final_clause)?;
+    let mut segments = Vec::new();
+    for elem in elements {
+        let stages = split_top_level_pipe_stages(&elem)?;
+        if stages.len() == 1 {
+            let stage = &stages[0];
+            if stage.trim_start().starts_with('!') {
+                return None;
+            }
+            if let Some(toggle) = parse_set_pipefail_toggle(stage) {
+                pipefail = toggle;
+            } else if has_compound_or_subst_syntax(stage) && clause_mentions_pipefail_off(stage) {
+                pipefail = false;
+            }
+            segments.push(stage.clone());
+        } else {
+            if !pipefail {
+                return None;
+            }
+            for stage in stages {
+                if stage.trim().is_empty() || stage.trim_start().starts_with('!') {
+                    return None;
+                }
+                segments.push(stage);
+            }
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
 /// Only accept commands whose final `;`/`\n` clause guarantees every `&&`-chained
-/// verification segment actually ran and succeeded.
+/// verification segment (or `pipefail`-guarded pipeline) actually ran and succeeded.
 fn final_clause_guarantees_verification(cmd: &str) -> bool {
-    final_clause_safe_and_segments(cmd)
+    final_clause_verification_segments(cmd)
         .map(|segments| segments.iter().any(|s| segment_is_verification(s)))
         .unwrap_or(false)
 }
@@ -549,11 +1035,76 @@ fn make_turn_key(payload: &Value, last_user_input: &str) -> String {
         Some(n) => n.to_string(),
         None => "na".to_string(),
     };
-    let head = truncate_chars(last_user_input, 512);
-    format!("{}:{}:{}", step_tag, last_user_input.chars().count(), head)
+    format!("{}:{}", step_tag, fingerprint_turn_input(last_user_input))
 }
 
-fn build_session_restore_message(state: &crate::state::BoulderState) -> String {
+pub(crate) fn resolve_workspace_path(
+    raw: &str,
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+) -> PathBuf {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let base = workspace_paths
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .or_else(|| cwd.map(str::trim).filter(|s| !s.is_empty()));
+    match base {
+        Some(b) => Path::new(b).join(p),
+        None => p.to_path_buf(),
+    }
+}
+
+pub(crate) fn effective_workspace_list(workspace_paths: &[String], cwd: Option<&str>) -> Vec<String> {
+    let non_empty: Vec<String> = workspace_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if !non_empty.is_empty() {
+        return non_empty;
+    }
+    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![c.to_string()];
+    }
+    Vec::new()
+}
+
+pub(crate) fn resolve_plan_path_within_workspaces(
+    raw: &str,
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let roots: Vec<PathBuf> = effective_workspace_list(workspace_paths, cwd)
+        .into_iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let candidate = resolve_workspace_path(trimmed, workspace_paths, cwd);
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    if roots.iter().any(|root| canon_target.starts_with(root)) {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_session_summary(
+    state: &BoulderState,
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+) -> String {
     let mut parts = vec!["[agentworkflow] Active Boulder state restored".to_string()];
     if !state.goal.trim().is_empty() {
         parts.push(format!("goal={}", truncate_chars(state.goal.trim(), 120)));
@@ -564,6 +1115,18 @@ fn build_session_restore_message(state: &crate::state::BoulderState) -> String {
     let pending = state.checklist.iter().filter(|i| !i.done).count();
     if pending > 0 {
         parts.push(format!("pending_items={}", pending));
+    }
+    if !state.plan_file.trim().is_empty() {
+        if let Some(plan_path) =
+            resolve_plan_path_within_workspaces(&state.plan_file, workspace_paths, cwd)
+        {
+            if let Some(summary) = load_plan_summary(&plan_path) {
+                parts.push(format!("plan={}/{}", summary.done, summary.total));
+            }
+        }
+    }
+    if !state.issues.linked.is_empty() {
+        parts.push(format!("issues={}", state.issues.linked.len()));
     }
     let dirty = state
         .dirty_files
@@ -579,24 +1142,123 @@ fn build_session_restore_message(state: &crate::state::BoulderState) -> String {
     parts.join(" | ")
 }
 
+pub(crate) fn collect_extra_stop_reasons(
+    state: &BoulderState,
+    cfg: &ProjectConfig,
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !state.plan_file.trim().is_empty() {
+        if let Some(plan_path) =
+            resolve_plan_path_within_workspaces(&state.plan_file, workspace_paths, cwd)
+        {
+            if let Some(summary) = load_plan_summary(&plan_path) {
+                if summary.pending > 0 {
+                    let first_text = summary
+                        .pending_items
+                        .first()
+                        .map(|item| item.text.as_str())
+                        .unwrap_or("checkbox");
+                    reasons.push(format!(
+                        "{} unchecked plan item(s) remain in {} (next: {})",
+                        summary.pending,
+                        truncate_chars(&state.plan_file, 60),
+                        truncate_chars(first_text, 80)
+                    ));
+                }
+            }
+        }
+    }
+    if !cfg.disable_quality_guard && !state.edited_this_turn.is_empty() {
+        let scan_paths: Vec<String> = state
+            .edited_this_turn
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| {
+                resolve_workspace_path(p, workspace_paths, cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let findings = scan_files_for_issues(
+            &scan_paths,
+            QualityOptions {
+                check_comment_slop: cfg.check_comment_slop,
+            },
+        );
+        if let Some(first) = findings.first() {
+            reasons.push(format!(
+                "{} quality issue(s) in edited files (first: {}:{} [{}] {})",
+                findings.len(),
+                truncate_chars(&first.path, 60),
+                first.line,
+                first.kind,
+                truncate_chars(&first.snippet, 60)
+            ));
+        }
+    }
+    if let Some(issue_reason) = evaluate_issue_gate(&state.issues, cfg.require_issue_link) {
+        reasons.push(issue_reason);
+    }
+    reasons
+}
+
+pub(crate) fn format_dirty_files_reason(dirty_files: &[&str], last_verification_ok: Option<bool>) -> String {
+    let mut preview = dirty_files
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<&str>>()
+        .join(", ");
+    if dirty_files.len() > 3 {
+        preview.push_str(&format!(" (+{} more)", dirty_files.len() - 3));
+    }
+    if last_verification_ok == Some(false) {
+        format!(
+            "last verification failed; dirty files unverified: {} (run verification directly or with 'set -o pipefail')",
+            preview
+        )
+    } else {
+        format!(
+            "unverified edited files: {} (run verification directly or with 'set -o pipefail')",
+            preview
+        )
+    }
+}
+
+pub(crate) fn build_category_hint(c: &Classification, is_codex: bool) -> String {
+    let route = match (c.category.as_str(), is_codex) {
+        ("deep" | "visual" | "ops", false) => "swarm",
+        ("deep" | "visual" | "ops", true) => "delegate_task",
+        ("research", _) => "read-only",
+        _ => "single",
+    };
+    format!("category={} route={}", c.category, route)
+}
+
 fn build_pre_invocation_directive(c: &Classification) -> String {
+    let cat = build_category_hint(c, false);
     match c.intent.as_str() {
         "ultrawork" => {
             let swarm_hint = if c.should_swarm {
-                format!(" (auto-swarm recommended: ~{} slices).", c.estimated_slices)
+                format!(" (auto-swarm via swarm recommended: ~{} slices).", c.estimated_slices)
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] Autonomous completion active{} Verify edits before stopping.",
-                swarm_hint
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits before stopping.",
+                cat, swarm_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] Multi-slice task detected (~{} slices). Use native swarm via auto-swarm skill when available; verify edits before stopping.",
-            c.estimated_slices
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Use native swarm via auto-swarm skill when available; verify edits before stopping.",
+            cat, c.estimated_slices
         ),
-        _ => "[agentworkflow:boulder] Structured multi-step task detected. Track milestones and verify edits before stopping.".to_string(),
+        _ => format!(
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
+            cat
+        ),
     }
 }
 
@@ -663,11 +1325,23 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
         .iter()
         .any(|p| !p.trim().is_empty() && !cfg.is_path_ignored(p));
     let has_pending = state.checklist.iter().any(|i| !i.done);
-    if !(state.active || has_dirty || has_pending) {
+    let has_plan = !state.plan_file.trim().is_empty();
+    let has_issues = !state.issues.linked.is_empty();
+    if !(state.active || has_dirty || has_pending || has_plan || has_issues) {
         return json!({});
     }
+    let payload_ws = extract_workspace_paths(payload);
+    let effective_ws = if payload_ws.is_empty() {
+        state.workspace_paths.as_slice()
+    } else {
+        payload_ws.as_slice()
+    };
     let out = SessionStartOutput {
-        inject_steps: Some(vec![system_message_step(build_session_restore_message(&state))]),
+        inject_steps: Some(vec![system_message_step(format_session_summary(
+            &state,
+            effective_ws,
+            extract_cwd(payload),
+        ))]),
     };
     serde_json::to_value(out).unwrap_or_else(|_| json!({}))
 }
@@ -693,8 +1367,9 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
 
     let payload_ws = extract_workspace_paths(payload);
     let payload_cwd = extract_cwd(payload);
-    let has_payload_loc = !payload_ws.is_empty() || payload_cwd.is_some();
-    if has_payload_loc && load_project_config(&payload_ws, payload_cwd).disabled {
+    if (!payload_ws.is_empty() || payload_cwd.is_some())
+        && load_project_config(&payload_ws, payload_cwd).disabled
+    {
         return json!({});
     }
 
@@ -704,7 +1379,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let turn_key = make_turn_key(payload, last_user_input);
 
     let store = BoulderStore::new(state_dir);
-    let (classification, paused) = {
+    let (classification, paused, effective_ws, cfg) = {
         let Some(_lock) = store.lock_for(cid) else {
             return json!({});
         };
@@ -712,15 +1387,18 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         if status == LoadStatus::Corrupt {
             return json!({});
         }
-        if !has_payload_loc
-            && !state.workspace_paths.is_empty()
-            && load_project_config(&state.workspace_paths, None).disabled
-        {
+        let eff_ws = if !payload_ws.is_empty() {
+            payload_ws.clone()
+        } else {
+            effective_workspace_list(&state.workspace_paths, payload_cwd)
+        };
+        let cfg = load_project_config(&eff_ws, payload_cwd);
+        if cfg.disabled {
             return json!({});
         }
 
         // Stop-hook continuation re-entry: preserve continuation_count and do not re-inject.
-        if state.pending_continuation && state.last_user_input == last_user_input {
+        if state.pending_continuation && state.matches_turn_input(last_user_input) {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -733,7 +1411,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         let classification = classify_prompt(last_user_input);
         state.continuation_count = 0;
         state.pending_continuation = false;
-        state.last_user_input = last_user_input.to_string();
+        state.edited_this_turn.clear();
+        state.active_blockers.clear();
+        state.last_user_input = normalize_turn_input(last_user_input);
+        state.last_user_input_hash = fingerprint_turn_input(last_user_input);
         state.turn_intent = classification.intent.clone();
         state.turn_read_only = classification.read_only;
 
@@ -755,22 +1436,39 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         if should_save {
             let _ = store.save(&mut state);
         }
-        (classification, state.paused)
+        (classification, state.paused, eff_ws, cfg)
     };
 
     record_turn_debounce(artifact_dir, cid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || classification.intent == "single" || paused {
+    if classification.read_only || paused {
         metrics.record(MetricEvent::PreInvocation);
         return json!({});
     }
+    let template_hint = if cfg.inject_github_templates && !effective_ws.is_empty() {
+        discover_github_templates(&effective_ws).format_directive_hint()
+    } else {
+        None
+    };
+    let directive = if classification.intent == "single" {
+        template_hint
+    } else {
+        let mut text = build_pre_invocation_directive(&classification);
+        if let Some(hint) = template_hint {
+            text.push(' ');
+            text.push_str(&hint);
+        }
+        Some(text)
+    };
+    let Some(message) = directive else {
+        metrics.record(MetricEvent::PreInvocation);
+        return json!({});
+    };
 
     metrics.record_many(&[MetricEvent::PreInvocation, MetricEvent::PreInvocationInjected]);
     let out = PreInvocationOutput {
-        inject_steps: Some(vec![system_message_step(build_pre_invocation_directive(
-            &classification,
-        ))]),
+        inject_steps: Some(vec![system_message_step(message)]),
         termination_behavior: Some(String::new()),
     };
     serde_json::to_value(out).unwrap_or_else(|_| json!({}))
@@ -829,7 +1527,9 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                 } else {
                     Some(payload_ws.as_slice())
                 };
-                let (_, edit_status) = store.record_edit(cid, &paths, ws_opt);
+                let last_input = payload.get("lastUserInput").and_then(|v| v.as_str());
+                let (_, edit_status) =
+                    store.record_edit_with_input(cid, &paths, ws_opt, last_input);
                 if edit_status == LoadStatus::Ok {
                     metrics.record(MetricEvent::PostToolEdit);
                 }
@@ -865,11 +1565,18 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         .or_else(|| payload.get("tool_response"))
         .or_else(|| payload.get("result"))
         .or_else(|| payload.get("response"));
-    if let Some(pr_event) = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error) {
+    let pr_event = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error);
+    let issue_event = detect_issue_tool_call(tool_name, Some(args), tool_response, has_error);
+    if pr_event.is_some() || issue_event.is_some() {
         if let Some(_lock) = store.lock_for(cid) {
             let (mut state, status) = store.load(cid);
             if status != LoadStatus::Corrupt {
-                apply_pr_event(&mut state.pr, &pr_event);
+                if let Some(ev) = pr_event {
+                    apply_pr_event(&mut state.pr, &ev);
+                }
+                if let Some(ev) = issue_event {
+                    apply_issue_event(&mut state.issues, ev);
+                }
                 if !payload_ws.is_empty() {
                     state.workspace_paths = payload_ws;
                 }
@@ -887,8 +1594,9 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
 pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let payload_ws = extract_workspace_paths(payload);
     let payload_cwd = extract_cwd(payload);
-    let has_payload_loc = !payload_ws.is_empty() || payload_cwd.is_some();
-    if has_payload_loc && load_project_config(&payload_ws, payload_cwd).disabled {
+    if (!payload_ws.is_empty() || payload_cwd.is_some())
+        && load_project_config(&payload_ws, payload_cwd).disabled
+    {
         return json!({});
     }
 
@@ -987,23 +1695,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         reasons.push("background task is still running (fullyIdle=false)".to_string());
     }
     if !dirty_files.is_empty() {
-        let mut preview = dirty_files
-            .iter()
-            .take(3)
-            .copied()
-            .collect::<Vec<&str>>()
-            .join(", ");
-        if dirty_files.len() > 3 {
-            preview.push_str(&format!(" (+{} more)", dirty_files.len() - 3));
-        }
-        if state.last_verification_ok == Some(false) {
-            reasons.push(format!(
-                "last verification failed; dirty files unverified: {}",
-                preview
-            ));
-        } else {
-            reasons.push(format!("unverified edited files: {}", preview));
-        }
+        reasons.push(format_dirty_files_reason(
+            &dirty_files,
+            state.last_verification_ok,
+        ));
     }
     if state.active && !pending_items.is_empty() {
         let next_title = if !pending_items[0].title.trim().is_empty() {
@@ -1019,6 +1714,17 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             truncate_chars(next_title, 80)
         ));
     }
+    let effective_ws = if payload_ws.is_empty() {
+        state.workspace_paths.as_slice()
+    } else {
+        payload_ws.as_slice()
+    };
+    reasons.extend(collect_extra_stop_reasons(
+        &state,
+        &cfg,
+        effective_ws,
+        payload_cwd,
+    ));
     if cfg.require_peer_review || cfg.require_pr_merged {
         let pr_cfg = PrGateConfig {
             require_peer_review: cfg.require_peer_review,
@@ -1028,6 +1734,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     }
 
     if reasons.is_empty() {
+        if !state.active_blockers.is_empty() {
+            state.active_blockers.clear();
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record(MetricEvent::StopTotal);
         return json!({});
@@ -1036,6 +1746,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let next_count = effective + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
+    state.active_blockers = reasons.clone();
     // Fail-open if persistence fails so we never enter an unbounded continuation loop.
     if store.save(&mut state).is_err() {
         drop(_lock);
@@ -1435,6 +2146,145 @@ mod tests {
             Some(&td.0),
         );
         assert!(store.load(cid).0.dirty_files.is_empty());
+    }
+
+    #[test]
+    fn verification_pipefail_parser_edge_cases() {
+        for ok in [
+            "set -o pipefail; cargo test 2>&1 | tail -5",
+            "set -euo pipefail && pytest | head -n 5",
+            "set -eo pipefail; cd repo && cargo test | tail -n 20",
+            "set -e -o pipefail; python3 -m unittest 2>&1 | cat",
+            "set -o errexit -o pipefail; cargo clippy | tail -5",
+            "set -o pipefail; echo \"a || b\" && cargo test | tail -5",
+            "set -o \\pipefail; cargo test | tail -5",
+        ] {
+            assert!(
+                final_clause_verification_segments(ok).is_some(),
+                "expected accepted: {}",
+                ok
+            );
+            assert!(
+                final_clause_guarantees_verification(ok),
+                "expected verification match: {}",
+                ok
+            );
+        }
+
+        for rejected in [
+            "cargo test | tail -5",
+            "set -eopipefail; cargo test | tail -5",
+            "set -opipefail; cargo test | tail -5",
+            "( true; set -o pipefail; true ); cargo test | cat",
+            "{ true; set -o pipefail; }; cargo test | cat",
+            "set -o pipefail; set +o \"pipefail\"; cargo test | cat",
+            "set -o pipefail; set +o 'pipefail'; cargo test | cat",
+            "set -o pipefail; set +o pipefail; cargo test | tail -5",
+            "set -o pipefail && set +o pipefail && cargo test | tail -5",
+            "set -o pipefail && cargo test || true",
+            "set -o pipefail; cargo test |",
+            "set -o pipefail; ! cargo test | tail -5",
+            "set -o pipefail; cargo test | ! tail -5",
+            "set -o pipefail; cargo test &",
+            "true || set -o pipefail; cargo test | tail -5",
+            "true ||\ncargo test",
+            "true || # note\ncargo test",
+            "set -- -o pipefail; cargo test | tail -5",
+            "echo set -o pipefail; cargo test | tail -5",
+            "set -o pipefail +o pipefail; cargo test | tail -5",
+            "set -o pipefail; cargo test | tail -5; echo done",
+        ] {
+            assert!(
+                !final_clause_guarantees_verification(rejected),
+                "expected rejected verification: {}",
+                rejected
+            );
+        }
+        assert!(parse_set_pipefail_toggle("set -eopipefail").is_none());
+        assert!(parse_set_pipefail_toggle("set -opipefail").is_none());
+        assert!(parse_set_pipefail_toggle("set +o \"pipefail\"").is_some());
+        assert_eq!(parse_set_pipefail_toggle("set +o \"pipefail\""), Some(false));
+        assert!(final_clause_safe_and_segments("true ||\ncargo test").is_none());
+        assert!(final_clause_safe_and_segments("true || # note\ncargo test").is_none());
+        assert!(final_clause_safe_and_segments("true ||\ngh issue edit 1").is_none());
+        assert!(final_clause_safe_and_segments("false &&\\\ncargo test").is_some());
+        // Strict helper used by PR/GitHub MUST keep rejecting pipelines even with pipefail.
+        assert!(final_clause_safe_and_segments("set -o pipefail; cargo test | tail -5").is_none());
+        // `# ;` commented tail remains rejected even with pipefail active.
+        assert!(!final_clause_guarantees_verification(
+            "set -o pipefail; true # ; cargo test"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_path_symlink_outside_workspace_is_skipped() {
+        let td = TestDir::new("plan-sym");
+        let ws = td.0.join("ws");
+        let outside = td.0.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("PLAN.md");
+        fs::write(&secret, "- [ ] secret\n").unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("PLAN.md")).unwrap();
+
+        let ws_vec = vec![ws.to_string_lossy().into_owned()];
+        assert!(resolve_plan_path_within_workspaces("PLAN.md", &ws_vec, None).is_none());
+        assert!(resolve_plan_path_within_workspaces("../outside/PLAN.md", &ws_vec, None).is_none());
+    }
+
+    #[test]
+    fn long_prompt_fingerprint_reentry_and_prefix_collision() {
+        let td = TestDir::new("fp");
+        let state_dir = td.0.join("state");
+        let art_dir = td.0.join("art");
+        let store = BoulderStore::new(Some(&state_dir));
+        let prefix = "a".repeat(600);
+        let prompt_a = format!("{} first ending", prefix);
+        let prompt_b = format!("{} second ending", prefix);
+
+        store.record_edit_with_input(
+            "c-fp",
+            &["src/lib.rs".to_string()],
+            None,
+            Some(&prompt_a),
+        );
+        let (mut st, _) = store.load("c-fp");
+        st.continuation_count = 2;
+        st.pending_continuation = true;
+        store.save(&mut st).unwrap();
+
+        // Exact >600-char continuation re-entry preserves continuation_count.
+        assert_eq!(
+            handle_pre_invocation(
+                &json!({
+                    "conversationId": "c-fp",
+                    "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                    "invocationNum": 0,
+                    "initialNumSteps": 10,
+                    "lastUserInput": prompt_a
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        assert_eq!(store.load("c-fp").0.continuation_count, 2);
+
+        // Different >600-char prompt sharing the first 600 chars resets turn!
+        let (mut st2, _) = store.load("c-fp");
+        st2.pending_continuation = true;
+        store.save(&mut st2).unwrap();
+        handle_pre_invocation(
+            &json!({
+                "conversationId": "c-fp",
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "invocationNum": 0,
+                "initialNumSteps": 12,
+                "lastUserInput": prompt_b
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load("c-fp").0.continuation_count, 0);
     }
 
     #[test]

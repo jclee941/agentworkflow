@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_CONTINUATIONS: usize = 3;
 pub const MAX_VERIFICATION_HISTORY: usize = 20;
+const MAX_EDITED_THIS_TURN: usize = 64;
+const MAX_LAST_USER_INPUT_CHARS: usize = 512;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +54,27 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
         Some((idx, _)) => s[..idx].to_string(),
         None => s.to_string(),
     }
+}
+
+/// Normalize prompt text for bounded storage in `BoulderState.last_user_input`.
+pub fn normalize_turn_input(input: &str) -> String {
+    truncate_chars(input.trim(), MAX_LAST_USER_INPUT_CHARS)
+}
+
+/// Stable 64-bit FNV-1a fingerprint plus char count of `input.trim()` (zero dependencies).
+pub fn fingerprint_turn_input(input: &str) -> String {
+    let trimmed = input.trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in trimmed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}:{:016x}", trimmed.chars().count(), hash)
+}
+
+fn has_parent_dir_component(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.split('/').any(|seg| seg == "..")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,11 +129,29 @@ pub struct BoulderState {
     pub pending_continuation: bool,
     pub paused: bool,
     pub last_user_input: String,
+    #[serde(default)]
+    pub last_user_input_hash: String,
     pub turn_intent: String,
     pub turn_read_only: bool,
     pub pr: PrTracking,
+    pub issues: crate::github::IssueTracking,
+    pub plan_file: String,
+    pub edited_this_turn: Vec<String>,
+    pub active_blockers: Vec<String>,
     pub created_at: f64,
     pub updated_at: f64,
+}
+
+impl BoulderState {
+    /// Compare `raw` against the stored turn input using the full-text fingerprint
+    /// when present, falling back to normalized prefix equality for legacy states.
+    pub fn matches_turn_input(&self, raw: &str) -> bool {
+        if !self.last_user_input_hash.is_empty() {
+            self.last_user_input_hash == fingerprint_turn_input(raw)
+        } else {
+            self.last_user_input == normalize_turn_input(raw)
+        }
+    }
 }
 
 impl Default for BoulderState {
@@ -135,9 +176,14 @@ impl Default for BoulderState {
             pending_continuation: false,
             paused: false,
             last_user_input: String::new(),
+            last_user_input_hash: String::new(),
             turn_intent: String::new(),
             turn_read_only: false,
             pr: PrTracking::default(),
+            issues: crate::github::IssueTracking::default(),
+            plan_file: String::new(),
+            edited_this_turn: Vec::new(),
+            active_blockers: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -502,6 +548,28 @@ impl BoulderStore {
         max_continuations: usize,
         workspace_paths: &[String],
     ) -> io::Result<BoulderState> {
+        self.init_boulder_with_plan(
+            conversation_id,
+            goal,
+            checklist,
+            mode,
+            max_continuations,
+            workspace_paths,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_boulder_with_plan(
+        &self,
+        conversation_id: &str,
+        goal: &str,
+        checklist: &[String],
+        mode: &str,
+        max_continuations: usize,
+        workspace_paths: &[String],
+        plan_file: Option<&str>,
+    ) -> io::Result<BoulderState> {
         let _lock = self.lock_for(conversation_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::WouldBlock, "failed to acquire state lock")
         })?;
@@ -518,6 +586,9 @@ impl BoulderStore {
         } else {
             DEFAULT_MAX_CONTINUATIONS
         };
+        if let Some(pf) = plan_file.map(str::trim).filter(|s| !s.is_empty()) {
+            state.plan_file = pf.to_string();
+        }
         state.checklist = checklist
             .iter()
             .filter_map(|title| {
@@ -539,12 +610,84 @@ impl BoulderStore {
         Ok(state)
     }
 
+    /// Bind or clear `state.plan_file` atomically under `FileLock`. Refuses to overwrite corrupt state.
+    pub fn set_plan_file(
+        &self,
+        conversation_id: &str,
+        plan_file: &str,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        state.plan_file = plan_file.trim().to_string();
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Apply a GitHub issue event atomically under `FileLock`. Refuses to overwrite corrupt state.
+    pub fn apply_issue_event(
+        &self,
+        conversation_id: &str,
+        event: crate::github::IssueToolEvent,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        crate::github::apply_issue_event(&mut state.issues, event);
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Clear `state.issues` atomically under `FileLock`. Refuses to overwrite corrupt state.
+    pub fn clear_issues(&self, conversation_id: &str) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        if status == LoadStatus::Missing {
+            return (state, LoadStatus::Missing);
+        }
+        state.issues = crate::github::IssueTracking::default();
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
     /// Record unique edited paths into `dirty_files`. Refuses to overwrite corrupt state.
     pub fn record_edit(
         &self,
         conversation_id: &str,
         file_paths: &[String],
         workspace_paths: Option<&[String]>,
+    ) -> (BoulderState, LoadStatus) {
+        self.record_edit_with_input(conversation_id, file_paths, workspace_paths, None)
+    }
+
+    /// Record unique edited paths, auto-bind plan files, track `edited_this_turn`,
+    /// and backfill `last_user_input` on single-turn edits where `PreInvocation` did not run.
+    /// Refuses to overwrite corrupt state.
+    pub fn record_edit_with_input(
+        &self,
+        conversation_id: &str,
+        file_paths: &[String],
+        workspace_paths: Option<&[String]>,
+        last_user_input: Option<&str>,
     ) -> (BoulderState, LoadStatus) {
         let Some(_lock) = self.lock_for(conversation_id) else {
             return (default_state(conversation_id, None), LoadStatus::Corrupt);
@@ -560,6 +703,13 @@ impl BoulderStore {
             .cloned()
             .collect();
         state.dirty_files.retain(|p| !p.trim().is_empty());
+        let mut seen_turn: HashSet<String> = state
+            .edited_this_turn
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .cloned()
+            .collect();
+        state.edited_this_turn.retain(|p| !p.trim().is_empty());
         let mut had_non_empty = false;
         for raw in file_paths {
             let cleaned = raw.trim();
@@ -568,10 +718,29 @@ impl BoulderStore {
                 if seen.insert(cleaned.to_string()) {
                     state.dirty_files.push(cleaned.to_string());
                 }
+                if seen_turn.insert(cleaned.to_string()) {
+                    state.edited_this_turn.push(cleaned.to_string());
+                }
+                if crate::plan::is_plan_file_path(cleaned) && !has_parent_dir_component(cleaned) {
+                    state.plan_file = cleaned.to_string();
+                }
             }
+        }
+        if state.edited_this_turn.len() > MAX_EDITED_THIS_TURN {
+            let drop_n = state.edited_this_turn.len() - MAX_EDITED_THIS_TURN;
+            state.edited_this_turn.drain(0..drop_n);
         }
         if had_non_empty {
             state.last_edit_at = Some(now_secs());
+        }
+        if state.last_user_input.is_empty() {
+            if let Some(trimmed) = last_user_input.map(str::trim).filter(|s| !s.is_empty()) {
+                state.last_user_input = normalize_turn_input(trimmed);
+                state.last_user_input_hash = fingerprint_turn_input(trimmed);
+                if state.turn_intent.is_empty() {
+                    state.turn_intent = "single".to_string();
+                }
+            }
         }
         if let Some(ws) = workspace_paths {
             let cleaned_ws: Vec<String> = ws

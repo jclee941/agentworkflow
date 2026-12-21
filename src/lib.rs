@@ -5,10 +5,13 @@ pub mod classifier;
 pub mod cli;
 pub mod codex;
 pub mod config;
+pub mod github;
 pub mod hooks;
 pub mod install;
 pub mod metrics;
+pub mod plan;
 pub mod pr;
+pub mod quality;
 pub mod state;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

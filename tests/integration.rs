@@ -1,7 +1,9 @@
 //! Isolated CLI, plugin bundle, and cold subprocess latency integration tests.
 
 use agentworkflow::codex::validate_codex_hook_output;
+use agentworkflow::github::ISSUE_TOOL_NAMES;
 use agentworkflow::hooks::{validate_hook_output, EDIT_TOOL_NAMES, VERIFY_TOOL_NAMES};
+use agentworkflow::install::CODEX_POST_TOOL_MATCHER;
 use agentworkflow::pr::PR_TOOL_NAMES;
 use std::collections::BTreeSet;
 use serde_json::{json, Value};
@@ -161,7 +163,16 @@ fn install_safety_gate_and_dry_run() {
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["wrote_files"], false);
     assert_eq!(report["bundle"]["valid"], true);
+    let notes = report["notes"].as_array().expect("expected install notes");
+    assert!(notes.iter().any(|n| n.as_str().unwrap_or("").contains(".hook-trust")));
+    assert!(notes.iter().any(|n| n.as_str().unwrap_or("").contains("new session")));
     assert_eq!(fs::read_dir(&fake_home).unwrap().count(), 0);
+
+    let dry_text = run_bin(&["install", "--dry-run"], &state_dir, &fake_home, None);
+    assert!(dry_text.status.success());
+    let dry_stdout = String::from_utf8_lossy(&dry_text.stdout);
+    assert!(dry_stdout.contains(".hook-trust"), "stdout: {}", dry_stdout);
+    assert!(dry_stdout.contains("new session"), "stdout: {}", dry_stdout);
 }
 
 #[test]
@@ -232,6 +243,9 @@ fn install_apply_backup_idempotent_and_uninstall_preserve_codex_entries() {
     let rep1: Value = serde_json::from_slice(&apply1.stdout).unwrap();
     assert_eq!(rep1["ok"], true);
     assert_eq!(rep1["wrote_files"], true);
+    let apply_notes = rep1["notes"].as_array().expect("expected apply notes");
+    assert!(apply_notes.iter().any(|n| n.as_str().unwrap_or("").contains(".hook-trust")));
+    assert!(apply_notes.iter().any(|n| n.as_str().unwrap_or("").contains("new session")));
     let archive_path = rep1["backup"]["archive_path"].as_str().unwrap();
     assert_eq!(rep1["backup"]["verified"], true);
     let zstd_check = Command::new("zstd").args(["-t", archive_path]).output().unwrap();
@@ -816,9 +830,33 @@ fn plugin_bundle_and_all_hook_commands_executable() {
         .iter()
         .chain(VERIFY_TOOL_NAMES.iter())
         .chain(PR_TOOL_NAMES.iter())
+        .chain(ISSUE_TOOL_NAMES.iter())
         .copied()
         .collect();
     assert_eq!(matcher_set, expected_set, "PostToolUse matcher must exactly match handler tool lists");
+
+    let codex_matcher_set: BTreeSet<&str> = CODEX_POST_TOOL_MATCHER.split('|').collect();
+    let codex_expected_set: BTreeSet<&str> = expected_set
+        .iter()
+        .copied()
+        .chain(
+            [
+                "Edit",
+                "Write",
+                "MultiEdit",
+                "file_change",
+                "patch_file",
+                "Bash",
+                "shell_command",
+                "local_shell_call",
+            ]
+            .into_iter(),
+        )
+        .collect();
+    assert_eq!(
+        codex_matcher_set, codex_expected_set,
+        "CODEX_POST_TOOL_MATCHER must stay in exact parity with handler tool lists + Codex aliases"
+    );
     let post_cmd = group["hooks"][0]["command"].as_str().unwrap();
     let mut child = Command::new("sh")
         .args(["-c", post_cmd])
@@ -953,4 +991,586 @@ fn cold_subprocess_hook_latency_under_15ms() {
     codex_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let codex_med = codex_samples[codex_samples.len() / 2];
     assert!(codex_med < 15.0, "codex Stop median {:.2}ms >= 15ms", codex_med);
+}
+
+#[test]
+fn plan_checkbox_loop_and_cli() {
+    let td = TempDir::new("plan-loop");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let plan_path = repo.join("PLAN.md");
+    fs::write(
+        &plan_path,
+        "# Plan\n- [x] Setup\n- [ ] Wire hooks\n```md\n- [ ] Ignored fenced item\n```\n",
+    )
+    .unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    let init_out = run_bin(
+        &[
+            "init",
+            "-c",
+            "c-plan",
+            "-g",
+            "Finish plan",
+            "--plan",
+            "PLAN.md",
+            "-w",
+            &ws,
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
+
+    let plan_st = run_bin(&["plan", "status", "-c", "c-plan", "--json"], &state_dir, &fake_home, None);
+    assert!(plan_st.status.success());
+    let plan_json: Value = serde_json::from_slice(&plan_st.stdout).unwrap();
+    assert_eq!(plan_json["summary"]["total"], 2);
+    assert_eq!(plan_json["summary"]["done"], 1);
+    assert_eq!(plan_json["summary"]["pending"], 1);
+
+    let ss_out = run_bin(
+        &["hook", "SessionStart"],
+        &state_dir,
+        &fake_home,
+        Some(&json!({"conversationId": "c-plan", "workspacePaths": [ws]}).to_string()),
+    );
+    let ss_val: Value = serde_json::from_slice(&ss_out.stdout).unwrap();
+    assert!(ss_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("plan=1/2"));
+
+    let stop_blocked = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-plan",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let blocked_val: Value = serde_json::from_slice(&stop_blocked.stdout).unwrap();
+    assert_eq!(blocked_val["decision"], "continue");
+    assert!(blocked_val["reason"].as_str().unwrap().contains("Wire hooks"));
+
+    // Check off the remaining item (fenced item remains ignored).
+    fs::write(
+        &plan_path,
+        "# Plan\n- [x] Setup\n- [x] Wire hooks\n```md\n- [ ] Ignored fenced item\n```\n",
+    )
+    .unwrap();
+    let stop_ok = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-plan",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_ok.stdout).unwrap(), json!({}));
+
+    assert!(run_bin(&["plan", "clear", "-c", "c-plan"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let after_clear: Value = serde_json::from_slice(
+        &run_bin(&["plan", "status", "-c", "c-plan", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(after_clear["plan_file"], "");
+    assert!(run_bin(&["plan", "bind", "-c", "c-plan", "PLAN.md"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    assert_eq!(
+        run_bin(&["plan", "bind", "-c", "c-plan"], &state_dir, &fake_home, None)
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn quality_guard_blocks_stubs_and_respects_disable_flag() {
+    let td = TempDir::new("quality");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let src_file = repo.join("src/app.rs");
+    let stub = format!("pub fn run() {{ {}!(); }}\n", "todo");
+    fs::write(&src_file, &stub).unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // Edit recorded with lastUserInput backfill when PreInvocation didn't run.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-qual",
+                "workspacePaths": [ws],
+                "lastUserInput": "Single-turn quick fix",
+                "toolCall": {"name": "edit_file", "args": {"Path": src_file.to_str().unwrap()}}
+            })
+            .to_string(),
+        ),
+    );
+    let st_after_edit: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-qual", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_after_edit["state"]["last_user_input"], "Single-turn quick fix");
+    assert_eq!(st_after_edit["state"]["turn_intent"], "single");
+
+    // Verify passes so dirty_files clears, yet quality guard still blocks on todo!() in edited_this_turn.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-qual",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}
+            })
+            .to_string(),
+        ),
+    );
+    let stop_stub = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-qual",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let stub_val: Value = serde_json::from_slice(&stop_stub.stdout).unwrap();
+    assert_eq!(stub_val["decision"], "continue");
+    assert!(stub_val["reason"].as_str().unwrap().contains("todo_macro"));
+
+    // active_blockers persisted while blocked.
+    let st_blocked: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-qual", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(!st_blocked["state"]["active_blockers"].as_array().unwrap().is_empty());
+
+    // Clean edit allows Stop and clears active_blockers.
+    fs::write(&src_file, "pub fn run() { let _ = 1; }\n").unwrap();
+    let stop_clean = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-qual",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_clean.stdout).unwrap(), json!({}));
+    let st_clean: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-qual", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(st_clean["state"]["active_blockers"].as_array().unwrap().is_empty());
+
+    // disable_quality_guard: true bypasses merge conflict/stub check.
+    let conflict = format!("{}\nfn bad() {{}}\n", "<".repeat(7));
+    fs::write(&src_file, &conflict).unwrap();
+    fs::write(repo.join(".agentworkflow.json"), r#"{"disable_quality_guard": true}"#).unwrap();
+    let stop_disabled = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-qual",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_disabled.stdout).unwrap(), json!({}));
+}
+
+#[test]
+fn issue_cli_templates_injection_and_gate() {
+    let td = TempDir::new("issue-gate");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".github/ISSUE_TEMPLATE")).unwrap();
+    fs::write(
+        repo.join(".github/PULL_REQUEST_TEMPLATE.md"),
+        "## 요약\n\n## 검증\nCloses #N\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".github/ISSUE_TEMPLATE/bug.yml"),
+        "name: Bug report\ndescription: File a bug\nlabels: [\"bug\", \"P2\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".agentworkflow.json"),
+        r#"{"require_issue_link": true, "extra_verify_commands": ["python3 -c"]}"#,
+    )
+    .unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // issue templates --json
+    let tpl_out = run_bin(&["issue", "templates", "--cwd", &ws, "--json"], &state_dir, &fake_home, None);
+    assert!(tpl_out.status.success());
+    let tpl_json: Value = serde_json::from_slice(&tpl_out.stdout).unwrap();
+    assert_eq!(tpl_json["pr_headings"], json!(["요약", "검증"]));
+    assert_eq!(tpl_json["issue_templates"][0]["labels"], json!(["bug", "P2"]));
+
+    // PreInvocation(0) includes category + swarm routing + [github] template hint (no Claude/OpenCode).
+    let pre_out = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-iss",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let pre_val: Value = serde_json::from_slice(&pre_out.stdout).unwrap();
+    assert!(validate_hook_output("PreInvocation", &pre_val).is_empty());
+    let msg = pre_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("category="), "msg: {}", msg);
+    assert!(msg.contains("swarm"), "msg: {}", msg);
+    assert!(msg.contains("[github]"), "msg: {}", msg);
+    assert!(!msg.to_ascii_lowercase().contains("claude"));
+    assert!(!msg.to_ascii_lowercase().contains("opencode"));
+
+    // Codex UserPromptSubmit injects delegate_task + [github].
+    let codex_up = run_bin(
+        &["hook", "--codex", "UserPromptSubmit"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-iss",
+                "cwd": ws,
+                "prompt": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let codex_val: Value = serde_json::from_slice(&codex_up.stdout).unwrap();
+    assert!(validate_codex_hook_output("UserPromptSubmit", &codex_val).is_empty());
+    let cmsg = codex_val["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(cmsg.contains("category="), "cmsg: {}", cmsg);
+    assert!(cmsg.contains("delegate_task"), "cmsg: {}", cmsg);
+    assert!(cmsg.contains("[github]"), "cmsg: {}", cmsg);
+
+    // require_issue_link blocks Stop until linked or PR body has Closes #<n>.
+    let stop_need_issue = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-iss",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let need_val: Value = serde_json::from_slice(&stop_need_issue.stdout).unwrap();
+    assert_eq!(need_val["decision"], "continue");
+    assert!(need_val["reason"].as_str().unwrap().contains("issue link required"));
+
+    // gh pr create --body "Closes #42" satisfies require_issue_link.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-iss",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title test --body \"Closes #42\""}
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let stop_after_ref = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-iss",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_after_ref.stdout).unwrap(), json!({}));
+
+    // CLI issue link / status / SessionStart issues=1 / clear.
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-iss",
+            "--url",
+            "https://github.com/jclee941/agentworkflow/issues/99",
+            "--title",
+            "Track E2E",
+            "--board-added",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let iss_st: Value = serde_json::from_slice(
+        &run_bin(&["issue", "status", "-c", "c-iss", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(iss_st["issues"]["linked"][0]["number"], 99);
+    assert_eq!(iss_st["issues"]["linked"][0]["board_added"], true);
+    assert_eq!(iss_st["issues"]["pr_closes_refs"], json!([42]));
+
+    let ss_iss = run_bin(
+        &["hook", "SessionStart"],
+        &state_dir,
+        &fake_home,
+        Some(&json!({"conversationId": "c-iss", "workspacePaths": [ws]}).to_string()),
+    );
+    let ss_iss_val: Value = serde_json::from_slice(&ss_iss.stdout).unwrap();
+    assert!(ss_iss_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("issues=1"));
+
+    assert!(run_bin(&["issue", "clear", "-c", "c-iss"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let after_clear: Value = serde_json::from_slice(
+        &run_bin(&["issue", "status", "-c", "c-iss", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(after_clear["issues"]["linked"].as_array().unwrap().is_empty());
+
+    // Non-GitHub and relative issue URLs are rejected with exit 2.
+    for bad_url in [
+        "https://example.org/jclee941/agentworkflow/issues/1",
+        "/jclee941/agentworkflow/issues/1",
+        "https://user@github.com/jclee941/agentworkflow/issues/1",
+    ] {
+        let bad = run_bin(
+            &["issue", "link", "-c", "c-iss", "--url", bad_url],
+            &state_dir,
+            &fake_home,
+            None,
+        );
+        assert_eq!(bad.status.code(), Some(2), "url should be rejected: {}", bad_url);
+    }
+
+    // Real T3 MCP tool names (`mcp__t3_code__*`), `tool_call` wrapper, and MCP envelopes.
+    run_bin(
+        &["hook", "--codex", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-mcp",
+                "cwd": ws,
+                "tool_name": "mcp__t3_code__create_issue",
+                "tool_input": {"title": "MCP issue"},
+                "tool_response": {
+                    "structuredContent": {
+                        "url": "https://github.com/jclee941/agentworkflow/issues/123"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-mcp",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_tool_call",
+                    "args": {
+                        "name": "link_issue",
+                        "arguments": {"title": "Deferred wrap"}
+                    }
+                },
+                "toolResult": {
+                    "content": [
+                        {"type": "text", "text": "Linked https://github.com/jclee941/agentworkflow/issues/124"}
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let s_mcp: Value = serde_json::from_slice(
+        &run_bin(&["issue", "status", "-c", "s-mcp", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(s_mcp["issues"]["linked"][0]["number"], 123);
+    let c_mcp: Value = serde_json::from_slice(
+        &run_bin(&["issue", "status", "-c", "c-mcp", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(c_mcp["issues"]["linked"][0]["number"], 124);
+
+    // pipefail verification pipeline clears dirty_files while unguarded pipe and || true do not.
+    let clean_py = repo.join("script.py");
+    fs::write(&clean_py, "print('ok')\n").unwrap();
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-pipe",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "edit_file", "args": {"Path": clean_py.to_str().unwrap()}}
+            })
+            .to_string(),
+        ),
+    );
+    for rejected in ["python3 -c 'pass' | cat", "python3 -c 'pass' || true"] {
+        run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-pipe",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": rejected}}
+                })
+                .to_string(),
+            ),
+        );
+        let st: Value = serde_json::from_slice(
+            &run_bin(&["status", "-c", "c-pipe", "--json"], &state_dir, &fake_home, None).stdout,
+        )
+        .unwrap();
+        assert_eq!(st["state"]["dirty_files"].as_array().unwrap().len(), 1, "cmd: {}", rejected);
+    }
+    let stop_hint = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-pipe",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let hint_val: Value = serde_json::from_slice(&stop_hint.stdout).unwrap();
+    assert!(hint_val["reason"].as_str().unwrap().contains("set -o pipefail"));
+
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-pipe",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "set -o pipefail; python3 -c 'pass' | cat"}
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let st_cleared: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-pipe", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(st_cleared["state"]["dirty_files"].as_array().unwrap().is_empty());
+
+    // inject_github_templates: false disables template directive injection.
+    fs::write(repo.join(".agentworkflow.json"), r#"{"inject_github_templates": false}"#).unwrap();
+    let pre_no_tpl = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-notpl",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let no_tpl_val: Value = serde_json::from_slice(&pre_no_tpl.stdout).unwrap();
+    let no_tpl_msg = no_tpl_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(!no_tpl_msg.contains("[github]"), "msg: {}", no_tpl_msg);
 }

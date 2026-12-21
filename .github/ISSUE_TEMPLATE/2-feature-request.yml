@@ -1,0 +1,25 @@
+name: 기능 제안
+description: agentworkflow 신규 기능 또는 구조 개선을 제안합니다.
+labels: ["enhancement", "P2"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: 배경/목적
+      description: 해결하려는 문제와 필요한 이유를 설명해 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: 제안 설계
+      description: CLI/훅/상태 스키마 변경안과 대안이 있다면 함께 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 검증 기준
+      description: 완료 판정을 위한 테스트·지연시간(<5ms/<15ms)·안전 조건을 적어 주세요.
+    validations:
+      required: true

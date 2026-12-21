@@ -5,9 +5,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::codex::{is_valid_codex_event, run_codex_hook_from_stdio};
-use crate::hooks::run_hook_from_stdio;
+use crate::github::{discover_github_templates, parse_issue_url, IssueToolEvent};
+use crate::hooks::{resolve_workspace_path, run_hook_from_stdio};
 use crate::install::{detect_repo_root, run_install, InstallMode, InstallOptions, InstallTarget};
 use crate::metrics::MetricsStore;
+use crate::plan::load_plan_summary;
 use crate::pr::{parse_pr_number, parse_pr_repo, parse_pr_state, parse_review_status, PrTracking};
 use crate::state::{
     now_secs, truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
@@ -61,11 +63,18 @@ fn print_usage() {
         "Usage: agentwf [--state-dir DIR] <command> [options]\n\
          Commands:\n  \
            status   [-c ID] [--json]\n  \
-           init     -c ID -g GOAL [-i ITEM]... [--mode boulder|ultrawork|auto_swarm] [--max-continuations N] [-w PATH]...\n  \
+           init     -c ID -g GOAL [-i ITEM]... [--plan PATH] [--mode boulder|ultrawork|auto_swarm] [--max-continuations N] [-w PATH]...\n  \
            pause    -c ID\n  \
            resume   -c ID\n  \
            done     -c ID -i SELECTOR\n  \
            clear    (-c ID | --all)\n  \
+           plan     status -c ID [--cwd DIR] [--json]\n  \
+           plan     bind -c ID PATH\n  \
+           plan     clear -c ID\n  \
+           issue    status -c ID [--json]\n  \
+           issue    link -c ID --url URL [--title TITLE] [--board-added]\n  \
+           issue    clear -c ID\n  \
+           issue    templates [--cwd DIR] [--json]\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
            pr       review -c ID --provider NAME --status none|pending|approved|changes_requested\n  \
@@ -131,6 +140,16 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             state.checklist.len(),
             state.last_verification_ok
         );
+        if !state.plan_file.trim().is_empty() {
+            println!("Plan: {}", state.plan_file);
+        }
+        if !state.issues.linked.is_empty() || !state.issues.pr_closes_refs.is_empty() {
+            println!(
+                "Issues: linked={} pr_closes_refs={:?}",
+                state.issues.linked.len(),
+                state.issues.pr_closes_refs
+            );
+        }
         if !state.pr.url.is_empty()
             || !state.pr.state.is_empty()
             || !state.pr.review_status.is_empty()
@@ -214,6 +233,7 @@ fn cmd_init(args: &[String], state_dir: Option<&Path>) -> i32 {
     let mut mode = "boulder".to_string();
     let mut max_c = DEFAULT_MAX_CONTINUATIONS;
     let mut workspaces: Vec<String> = Vec::new();
+    let mut plan_file: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -314,6 +334,21 @@ fn cmd_init(args: &[String], state_dir: Option<&Path>) -> i32 {
                 }
             }
         };
+        let matched = if matched {
+            true
+        } else {
+            match match_flag(tok, args, &mut i, &["--plan"]) {
+                Ok(Some(v)) => {
+                    plan_file = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        };
         if !matched {
             eprintln!("Unknown argument for init: {}", tok);
             return 2;
@@ -326,7 +361,15 @@ fn cmd_init(args: &[String], state_dir: Option<&Path>) -> i32 {
         return 2;
     };
     let store = BoulderStore::new(state_dir);
-    match store.init_boulder(&id, &g, &items, &mode, max_c, &workspaces) {
+    match store.init_boulder_with_plan(
+        &id,
+        &g,
+        &items,
+        &mode,
+        max_c,
+        &workspaces,
+        plan_file.as_deref(),
+    ) {
         Ok(state) => {
             println!("{}", serde_json::to_string_pretty(&state).unwrap());
             0
@@ -1121,6 +1164,9 @@ fn cmd_install(args: &[String]) -> i32 {
         if let Some(ref b) = report.backup {
             println!("Backup verified={}: {}", b.verified, b.archive_path);
         }
+        for note in &report.notes {
+            println!("Note: {}", note);
+        }
         for err in &report.errors {
             println!("  ERROR: {}", err);
         }
@@ -1132,6 +1178,431 @@ fn cmd_install(args: &[String]) -> i32 {
         }
     }
     if report.ok { 0 } else { 1 }
+}
+
+fn cmd_plan(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if args.is_empty() {
+        eprintln!("plan requires subcommand: status | bind | clear");
+        return 2;
+    }
+    let sub = args[0].as_str();
+    let sub_args = &args[1..];
+    match sub {
+        "status" => cmd_plan_status(sub_args, state_dir),
+        "bind" => cmd_plan_bind(sub_args, state_dir),
+        "clear" => cmd_plan_clear(sub_args, state_dir),
+        other => {
+            eprintln!("Unknown plan subcommand: {} (expected status|bind|clear)", other);
+            2
+        }
+    }
+}
+
+fn cmd_plan_status(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    cid = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for plan status: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(id) = cid else {
+        eprintln!("plan status requires --conversation-id");
+        return 2;
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.load(&id);
+    let summary = if state.plan_file.trim().is_empty() {
+        None
+    } else {
+        let resolved =
+            resolve_workspace_path(&state.plan_file, &state.workspace_paths, cwd.as_deref());
+        load_plan_summary(&resolved)
+    };
+    if as_json {
+        let out = json!({
+            "status": status,
+            "conversation_id": state.conversation_id,
+            "plan_file": state.plan_file,
+            "summary": summary,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+    if state.plan_file.trim().is_empty() {
+        println!("Plan [{}] ({:?}): unbound", state.conversation_id, status);
+    } else if let Some(s) = summary {
+        println!(
+            "Plan [{}] ({:?}): {} ({}/{} done, {} pending)",
+            state.conversation_id, status, state.plan_file, s.done, s.total, s.pending
+        );
+        for item in s.pending_items.iter().take(5) {
+            println!("  - [ ] L{}: {}", item.line, item.text);
+        }
+    } else {
+        println!(
+            "Plan [{}] ({:?}): {} (unreadable/missing)",
+            state.conversation_id, status, state.plan_file
+        );
+    }
+    0
+}
+
+fn cmd_plan_bind(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut plan_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+            Ok(Some(v)) => cid = Some(v),
+            Ok(None) => {
+                if tok.starts_with('-') {
+                    eprintln!("Unknown argument for plan bind: {}", tok);
+                    return 2;
+                }
+                if plan_path.is_some() {
+                    eprintln!("plan bind accepts exactly one plan path");
+                    return 2;
+                }
+                plan_path = Some(tok.clone());
+            }
+            Err(err) => {
+                eprintln!("Error: {}", err);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (Some(id), Some(path)) = (cid, plan_path) else {
+        eprintln!("plan bind requires --conversation-id and <path>");
+        return 2;
+    };
+    let clean = path.trim();
+    if clean.is_empty() {
+        eprintln!("plan bind path must be non-empty");
+        return 2;
+    }
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.set_plan_file(&id, clean);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+        return 1;
+    }
+    println!("Bound plan {} to {}", state.plan_file, state.conversation_id);
+    0
+}
+
+fn cmd_plan_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let cid = match require_single_cid(args, "plan clear") {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.set_plan_file(&cid, "");
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", cid);
+        return 1;
+    }
+    println!("Cleared plan binding in {}", state.conversation_id);
+    0
+}
+
+fn cmd_issue(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if args.is_empty() {
+        eprintln!("issue requires subcommand: status | link | clear | templates");
+        return 2;
+    }
+    let sub = args[0].as_str();
+    let sub_args = &args[1..];
+    match sub {
+        "status" => cmd_issue_status(sub_args, state_dir),
+        "link" => cmd_issue_link(sub_args, state_dir),
+        "clear" => cmd_issue_clear(sub_args, state_dir),
+        "templates" => cmd_issue_templates(sub_args),
+        other => {
+            eprintln!(
+                "Unknown issue subcommand: {} (expected status|link|clear|templates)",
+                other
+            );
+            2
+        }
+    }
+}
+
+fn cmd_issue_status(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => cid = Some(v),
+                Ok(None) => {
+                    eprintln!("Unknown argument for issue status: {}", tok);
+                    return 2;
+                }
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(id) = cid else {
+        eprintln!("issue status requires --conversation-id");
+        return 2;
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.load(&id);
+    if as_json {
+        let out = json!({
+            "status": status,
+            "conversation_id": state.conversation_id,
+            "issues": state.issues,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+    println!(
+        "Issues [{}] ({:?}): linked={} pr_closes_refs={:?}",
+        state.conversation_id,
+        status,
+        state.issues.linked.len(),
+        state.issues.pr_closes_refs
+    );
+    for item in &state.issues.linked {
+        println!(
+            "  - {}#{} board_added={} {} {}",
+            if item.repo.is_empty() { "-" } else { &item.repo },
+            item.number,
+            item.board_added,
+            item.url,
+            item.title
+        );
+    }
+    0
+}
+
+fn cmd_issue_link(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut board_added = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--board-added" {
+            board_added = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    cid = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--url"]) {
+                    Ok(Some(v)) => {
+                        url = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--title"]) {
+                    Ok(Some(v)) => {
+                        title = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for issue link: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (Some(id), Some(raw_url)) = (cid, url) else {
+        eprintln!("issue link requires --conversation-id and --url");
+        return 2;
+    };
+    let trimmed_url = raw_url.trim();
+    let Some((repo, number)) = parse_issue_url(trimmed_url) else {
+        eprintln!(
+            "Invalid issue --url: {} (expected https://github.com/<owner>/<repo>/issues/<n>)",
+            trimmed_url
+        );
+        return 2;
+    };
+    let store = BoulderStore::new(state_dir);
+    let (_, status) = store.apply_issue_event(
+        &id,
+        IssueToolEvent::IssueFiledOrLinked {
+            number: Some(number),
+            repo: Some(repo.clone()),
+            url: Some(trimmed_url.to_string()),
+            title,
+        },
+    );
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+        return 1;
+    }
+    let (state, status) = if board_added {
+        store.apply_issue_event(
+            &id,
+            IssueToolEvent::BoardItemAdded {
+                number: Some(number),
+                repo: Some(repo),
+                url: Some(trimmed_url.to_string()),
+            },
+        )
+    } else {
+        store.load(&id)
+    };
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: failed to update issue state for {}.", id);
+        return 1;
+    }
+    println!("{}", serde_json::to_string_pretty(&state.issues).unwrap());
+    0
+}
+
+fn cmd_issue_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let cid = match require_single_cid(args, "issue clear") {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.clear_issues(&cid);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", cid);
+        return 1;
+    }
+    if status == LoadStatus::Missing {
+        println!("No state file for {}", cid);
+        return 0;
+    }
+    println!("Cleared issue state in {}", state.conversation_id);
+    0
+}
+
+fn cmd_issue_templates(args: &[String]) -> i32 {
+    let mut cwd: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            match match_flag(tok, args, &mut i, &["--cwd"]) {
+                Ok(Some(v)) => cwd = Some(v),
+                Ok(None) => {
+                    eprintln!("Unknown argument for issue templates: {}", tok);
+                    return 2;
+                }
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let dir = cwd.unwrap_or_else(|| {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    });
+    let templates = discover_github_templates(&[dir]);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&templates).unwrap());
+        return 0;
+    }
+    if templates.is_empty() {
+        println!("No .github templates found.");
+        return 0;
+    }
+    if !templates.pr_template_path.is_empty() {
+        println!(
+            "PR template: {} (headings: {})",
+            templates.pr_template_path,
+            templates.pr_headings.join(", ")
+        );
+    }
+    for t in &templates.issue_templates {
+        println!(
+            "Issue template: {} | name={} | labels=[{}]",
+            t.file,
+            t.name,
+            t.labels.join(", ")
+        );
+    }
+    if let Some(hint) = templates.format_directive_hint() {
+        println!("Directive: {}", hint);
+    }
+    0
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -1180,6 +1651,8 @@ pub fn run(args: &[String]) -> i32 {
         "resume" => cmd_pause_resume(sub_args, sd, false),
         "done" => cmd_done(sub_args, sd),
         "clear" => cmd_clear(sub_args, sd),
+        "plan" => cmd_plan(sub_args, sd),
+        "issue" => cmd_issue(sub_args, sd),
         "pr" => cmd_pr(sub_args, sd),
         "stats" => cmd_stats(sub_args, sd),
         "hook" => cmd_hook(sub_args, sd),

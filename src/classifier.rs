@@ -7,6 +7,7 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Classification {
     pub intent: String,
+    pub category: String,
     pub read_only: bool,
     pub should_swarm: bool,
     pub should_boulder: bool,
@@ -19,6 +20,7 @@ pub struct Classification {
 fn read_only_result(signals: Vec<String>, confidence: f64) -> Classification {
     Classification {
         intent: "read_only".to_string(),
+        category: "research".to_string(),
         read_only: true,
         should_swarm: false,
         should_boulder: false,
@@ -500,6 +502,114 @@ fn is_diagnostic_question(compact: &str, lower: &str) -> bool {
     false
 }
 
+fn classify_category(
+    compact: &str,
+    lower: &str,
+    should_swarm: bool,
+    ultrawork: bool,
+    should_boulder: bool,
+    estimated_slices: usize,
+) -> &'static str {
+    const VISUAL_KO: &[&str] = &[
+        "디자인",
+        "화면",
+        "스타일",
+        "레이아웃",
+        "차트",
+        "스크린샷",
+        "컴포넌트",
+        "버튼",
+        "모달",
+    ];
+    const VISUAL_EN: &[&str] = &[
+        "ui",
+        "ux",
+        "css",
+        "layout",
+        "animation",
+        "animations",
+        "chart",
+        "charts",
+        "screenshot",
+        "screenshots",
+        "component",
+        "components",
+    ];
+    if contains_any_compact(compact, VISUAL_KO) || contains_any_en(lower, VISUAL_EN) {
+        return "visual";
+    }
+
+    const OPS_KO: &[&str] = &[
+        "배포",
+        "설치",
+        "도커",
+        "쿠버네티스",
+        "인프라",
+        "백업",
+        "릴리즈",
+        "머지",
+        "훅",
+        "파이프라인",
+        "환경변수",
+    ];
+    const OPS_EN: &[&str] = &[
+        "deploy",
+        "install",
+        "docker",
+        "k8s",
+        "kubernetes",
+        "terraform",
+        "ci/cd",
+        "ci",
+        "cd",
+        "github actions",
+        "github action",
+        "systemd",
+        "hook",
+        "hooks",
+        "backup",
+        "release",
+        "merge",
+        "pr",
+    ];
+    if contains_any_compact(compact, OPS_KO) || contains_any_en(lower, OPS_EN) {
+        return "ops";
+    }
+
+    const DEEP_KO: &[&str] = &[
+        "아키텍처",
+        "리팩터",
+        "리팩토링",
+        "마이그레이션",
+        "근본원인",
+        "전체설계",
+    ];
+    const DEEP_EN: &[&str] = &[
+        "architecture",
+        "refactor",
+        "migration",
+        "root-cause",
+        "root cause",
+    ];
+    if should_swarm
+        || ultrawork
+        || should_boulder
+        || estimated_slices >= 2
+        || contains_any_compact(compact, DEEP_KO)
+        || contains_any_en(lower, DEEP_EN)
+    {
+        return "deep";
+    }
+
+    const RESEARCH_KO: &[&str] = &["조사", "분석", "점검", "찾아봐", "리뷰"];
+    const RESEARCH_EN: &[&str] = &["research", "investigate", "audit", "analyze", "survey"];
+    if contains_any_compact(compact, RESEARCH_KO) || contains_any_en(lower, RESEARCH_EN) {
+        return "research";
+    }
+
+    "quick"
+}
+
 /// Classify Korean/English prompt intent, auto-swarm eligibility, and Boulder/Ultrawork mode.
 pub fn classify_prompt(text: &str) -> Classification {
     let trimmed = text.trim();
@@ -608,6 +718,15 @@ pub fn classify_prompt(text: &str) -> Classification {
 
     Classification {
         intent: intent.to_string(),
+        category: classify_category(
+            &compact,
+            &lower,
+            should_swarm,
+            ultrawork,
+            should_boulder,
+            estimated_slices,
+        )
+        .to_string(),
         read_only: false,
         should_swarm,
         should_boulder,
@@ -761,5 +880,64 @@ mod tests {
         }
         assert_eq!(classify_prompt("프론트와 백엔드 빌드해줘").intent, "auto_swarm");
         assert_eq!(classify_prompt("Fix frontend and backend").intent, "auto_swarm");
+    }
+
+    #[test]
+    fn category_routing_ko_and_en() {
+        // research (read-only + action-with-analysis)
+        assert_eq!(classify_prompt("아키텍처 설명해줘").category, "research");
+        assert_eq!(
+            classify_prompt("Investigate how hooks are registered").category,
+            "research"
+        );
+        assert_eq!(
+            classify_prompt("Analyze logs and update report").category,
+            "research"
+        );
+        assert_eq!(
+            classify_prompt("보안 점검 결과 문서 작성해줘").category,
+            "research"
+        );
+
+        // visual
+        assert_eq!(
+            classify_prompt("버튼 레이아웃 CSS 스타일 수정해줘").category,
+            "visual"
+        );
+        assert_eq!(
+            classify_prompt("Update chart component animation").category,
+            "visual"
+        );
+
+        // ops
+        assert_eq!(
+            classify_prompt("배포 파이프라인과 도커 설정 수정해줘").category,
+            "ops"
+        );
+        assert_eq!(
+            classify_prompt("Update github actions workflow and deploy hook").category,
+            "ops"
+        );
+
+        // deep
+        assert_eq!(
+            classify_prompt("전체 설계 아키텍처 리팩토링 진행해줘").category,
+            "deep"
+        );
+        assert_eq!(
+            classify_prompt("Fix root-cause migration bug").category,
+            "deep"
+        );
+        assert_eq!(
+            classify_prompt("다음을 구현해줘:\n1. src/a.rs\n2. src/b.rs").category,
+            "deep"
+        );
+
+        // quick
+        assert_eq!(classify_prompt("Fix typo in README.md").category, "quick");
+        assert_eq!(
+            classify_prompt("src/state.rs의 오타 하나 수정해줘").category,
+            "quick"
+        );
     }
 }

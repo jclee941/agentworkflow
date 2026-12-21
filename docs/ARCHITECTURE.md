@@ -53,15 +53,18 @@ agentworkflow/
 ├── src/
 │   ├── lib.rs                         # 크레이트 공개 모듈 및 버전
 │   ├── main.rs                        # agentwf 진입점 (hook 고속 경로 포함)
-│   ├── state.rs                       # 원자적 Boulder 상태 저장소 및 턴 디바운스
-│   ├── classifier.rs                  # 한국어/영어 의도·복잡도·울트라워크 분류기 (외부 크레이트 0개)
-│   ├── hooks.rs                       # 엄격 protojson SessionStart/PreInvocation/PostToolUse/Stop 핸들러
+│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, edited_this_turn, active_blockers) 및 턴 디바운스
+│   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크 분류기 (외부 크레이트 0개)
+│   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
+│   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
+│   ├── github.rs                      # GitHub 이슈·프로젝트 보드 추적, Closes #<n> 추출, .github/ 템플릿 탐색
+│   ├── hooks.rs                       # 엄격 protojson 핸들러 및 set -o pipefail 검증 파서(final_clause_verification_segments)
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
-│   ├── install.rs                     # 검증된 tar.zst 백업 및 비파괴 Codex 병합 설치/제거 엔진
+│   ├── install.rs                     # 검증된 tar.zst 백업·비파괴 Codex 병합·notes 안내 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적
 │   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
-│   └── cli.rs                         # status/init/pause/resume/done/clear/pr/stats/hook/install CLI
+│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
@@ -74,3 +77,9 @@ agentworkflow/
 - **Phase 2 (Antigravity Plugin & Codex Hook Parity, 완료)**: `agentwf install (--dry-run|--apply|--uninstall) --target antigravity|codex|all` (자동 `tar.zst` 백업·`zstd -t` 검증·기존 Codex 훅 보존) 및 `agentwf hook --codex` 연동.
 - **Phase 3 (T3 Code & PR Gate Integration, 완료)**: `PrTracking` (`state.pr` 하위호환 확장), `agentwf pr status|set|review|clear`, 도구 호출 감지(`gh pr`, `pull_request_create`, `delegate_task`, `task_status`), `require_peer_review`/`require_pr_merged` 게이트.
 - **Phase 4 (Observability & Tuning, 완료)**: `agentwf stats [--json] [--reset]` (`_metrics.json`), `.agentworkflow.json` 프로젝트별 오버라이드(`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`).
+- **Phase 5 (OmO Core Flows & GitHub Sync, 완료)**:
+  - `plan.rs` / `agentwf plan` / `init --plan`: `PLAN.md`, `.agentworkflow/plan.md`, `docs/plans/*.md`, `.sisyphus/plans/*.md` 자동 바인딩 및 미체크 항목 `Stop` 차단 (코드 펜스 무시).
+  - `quality.rs`: `edited_this_turn` 기반 병합 충돌 마커·미완성 스텁(`todo!()`, `unimplemented!()`, `NotImplementedError`, `debugger;`, `TODO/FIXME/TBD: implement`) 및 선택적 `comment_slop` 차단 (`disable_quality_guard`, `check_comment_slop`).
+  - `classifier.rs` `category` 라우팅: Antigravity(`swarm`) 및 Codex(`delegate_task`) 전용 `category=<cat> route=<target>` 힌트.
+  - `github.rs` / `agentwf issue` / `.github/`: 이슈·프로젝트 보드 추적(`create_issue`, `link_issue`, `gh issue create|edit`, `gh project item-add`, `Closes #<n>`), `require_issue_link`, `inject_github_templates`(기본 `true`).
+  - 검증 파서·설치 안내: `final_clause_verification_segments`로 `set -o pipefail` 파이프라인만 허용(`final_clause_safe_and_segments`는 PR/이슈에서 엄격 유지), `InstallReport.notes`로 Codex `.hook-trust` 1회 승인 및 Antigravity/T3 Code 새 세션 재시작 안내 출력.

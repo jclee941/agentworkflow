@@ -1,0 +1,30 @@
+name: 버그 리포트
+description: agentwf 훅·CLI·설치기 버그 또는 회귀 문제를 제보합니다.
+labels: ["bug", "P2"]
+body:
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 현상
+      description: 발생한 문제와 영향 범위를 요약해 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 재현 단계
+      description: 문제를 재현할 수 있는 명령이나 훅 입력 페이로드를 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 기대 동작
+      description: 정상적으로 동작했을 때 예상되는 결과를 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 관련 로그/환경
+      description: 오류 로그, OS/Rust 버전, 사용 중인 런타임(Antigravity/Codex/T3 Code) 정보를 붙여 넣어 주세요.

@@ -18,7 +18,7 @@ use crate::state::atomic_write_json;
 
 const FLAT_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
 const GROUPED_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
-const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|delegate_task|mcp_t3-code_delegate_task|task_status|mcp_t3-code_task_status";
+pub const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|mcp__t3_code__pull_request_create|delegate_task|mcp_t3-code_delegate_task|mcp__t3_code__delegate_task|task_status|mcp_t3-code_task_status|mcp__t3_code__task_status|tool_call|mcp_t3-code_tool_call|mcp__t3_code__tool_call|create_issue|mcp_t3-code_create_issue|mcp__t3_code__create_issue|link_issue|mcp_t3-code_link_issue|mcp__t3_code__link_issue";
 const BUNDLE_FILES: &[&str] = &[
     "plugin.json",
     "hooks.json",
@@ -155,7 +155,44 @@ pub struct InstallReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupRecord>,
     pub actions: Vec<InstallAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub errors: Vec<String>,
+}
+
+fn build_install_notes(mode: InstallMode, target: InstallTarget) -> Vec<String> {
+    let mut notes = Vec::new();
+    match mode {
+        InstallMode::DryRun | InstallMode::Apply => {
+            if target.includes_codex() {
+                notes.push(
+                    "Codex CLI: modified ~/.codex/hooks.json requires one-time interactive .hook-trust approval inside Codex before hooks execute."
+                        .to_string(),
+                );
+            }
+            if target.includes_antigravity() {
+                notes.push(
+                    "Antigravity / T3 Code: already-running sessions keep previously loaded hooks; start a new session to load the installed agentworkflow plugin."
+                        .to_string(),
+                );
+            }
+        }
+        InstallMode::Uninstall => {
+            if target.includes_antigravity() {
+                notes.push(
+                    "Antigravity / T3 Code: start a new session to unload previously active agentworkflow hooks."
+                        .to_string(),
+                );
+            }
+            if target.includes_codex() {
+                notes.push(
+                    "Codex CLI: restart active Codex sessions to stop executing removed hook entries."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    notes
 }
 
 pub fn detect_repo_root() -> PathBuf {
@@ -1073,6 +1110,7 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                 bundle,
                 backup: None,
                 actions,
+                notes: build_install_notes(opts.mode, opts.target),
                 errors,
             }
         }
@@ -1103,6 +1141,7 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                     bundle,
                     backup: None,
                     actions,
+                    notes: Vec::new(),
                     errors,
                 };
             }
@@ -1129,6 +1168,7 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                             bundle,
                             backup: None,
                             actions,
+                            notes: Vec::new(),
                             errors,
                         };
                     }
@@ -1216,6 +1256,11 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                 bundle,
                 backup,
                 actions,
+                notes: if errors.is_empty() {
+                    build_install_notes(opts.mode, opts.target)
+                } else {
+                    Vec::new()
+                },
                 errors,
             }
         }
@@ -1230,6 +1275,7 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                     bundle,
                     backup: None,
                     actions,
+                    notes: Vec::new(),
                     errors,
                 };
             }
@@ -1266,6 +1312,7 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                             bundle,
                             backup: None,
                             actions,
+                            notes: Vec::new(),
                             errors,
                         };
                     }
@@ -1371,6 +1418,11 @@ pub fn run_install(opts: &InstallOptions) -> InstallReport {
                 bundle,
                 backup,
                 actions,
+                notes: if errors.is_empty() {
+                    build_install_notes(opts.mode, opts.target)
+                } else {
+                    Vec::new()
+                },
                 errors,
             }
         }
