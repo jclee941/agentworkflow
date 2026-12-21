@@ -7,12 +7,12 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 - Call `swarm{action:"title"}` + add members in one turn (Full Gemini Lineup, Gemini-only; never `codex`/`claude-*`):
   - Coordinator: `gemini-pro-orchestrator-neon` or `gemini-pro-orchestrator`.
   - Writers (`workspace:"share"`, non-overlapping `ONLY touch`/`Do NOT touch`): `quick` `gemini-4-hydrogen-medium`, `research` `gemini-4-hydrogen-high`, `ops` `gemini-helium-medium`, `visual`/ordinary `gemini-helium-high`, `deep` `gemini-4-neon-high` (xhigh debug `gemini-4-neon-xhigh`).
-  - `@verifier` (`workspace:"inherit"`, read-only): `gemini-4-carbon-high` (`deep`/Neon) or `gemini-4-neon-high` (Hydrogen/Helium); posts `VERDICT: PASS|FAIL`.
+  - `@verifier` (`workspace:"inherit"`, read-only): `model:"gemini-4-neon-xhigh"`; posts `VERDICT: PASS|FAIL`.
   - Optional `@monitor`/`@narrator` only if in `<skills>` (omit `model`, default Flash).
 - Park with `swarm_wait{since:N}`. On quota limits: `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`). Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
 
 ## 2. Independent Verification (Gemini-Only)
-- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`gemini-4-carbon-high` for `deep`/Neon, `gemini-4-neon-high` otherwise; or Gemini reviewer subagent outside `swarm`) and fix valid P0/P1/P2 findings. Never use `codex`/`claude-*`.
+- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` (or an Antigravity Gemini read-only reviewer subagent with `model:"gemini-4-neon-xhigh"` outside `swarm`) and fix valid P0/P1/P2 findings. Never use `codex`/`claude-*`.
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).

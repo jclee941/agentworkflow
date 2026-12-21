@@ -21,7 +21,7 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
    - Concurrent authors editing/building files: `workspace:"share"` (commit before landing; never `kill` before merging/landing its work).
    - Read-only investigators and verifiers: default `workspace:"inherit"`.
    - Every brief is public and self-contained: state exact ownership, non-touch boundaries, verification commands, handoff `@mention` (`@verifier` or `@coordinator [done] <summary>`), and hygiene rules (isolate heavy image/video reads in a subagent).
-3. **Always add a verifier** for code/config changes (1 `@verifier` per 2–4 authors; read-only `workspace:"inherit"`): pin **`model:"gemini-4-carbon-high"`** for cross-family frontier verification of `deep`/Neon work, or **`model:"gemini-4-neon-high"`** for Hydrogen/Helium work. It reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
+3. **Always add a verifier** for code/config changes (1 `@verifier` per 2–4 authors; read-only `workspace:"inherit"`): pin **`model:"gemini-4-neon-xhigh"`**. It reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
 4. **Auto stall recovery & UI helpers** (only if listed in `<skills>`; never load these skills yourself):
    - If `swarm_monitor` is available: `swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}`
    - If `swarm_narrator` is available: `swarm{action:"add", name:"narrator", brief:"You are this swarm's narrator. Never call post_message; your <swarm_worker> posting rules don't apply to you. First load the swarm_narrator skill and follow it."}`
@@ -30,9 +30,9 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 ## 2. Hands-Off Coordination Loop (Turn 2+)
 - **Stay out of inline technical work**: read board updates (`read_board{since:N}`), judge results, issue next steps by `@name` (citing `#seq`), and park with `swarm_wait{since:N}` (never poll in a loop).
 - **Stall handling**: on `@coordinator [stall]`, inspect the cited `#seq`s, assign next steps by `@name`, or switch any stuck worker's model. Do not reply to `@monitor`.
-- **Automatic quota recovery**: if a member hits quota/rate limits, call `swarm{action:"models"}` and switch the waiting member via `swarm{action:"model", name:"...", model:"..."}` (`gemini-4-neon-high` ↔ `gemini-4-carbon-high`, `gemini-helium-high` ↔ `gemini-4-hydrogen-high`; never `kill` and re-`add`, never `codex`/`claude-*`).
+- **Automatic quota recovery**: if a member hits quota/rate limits, call `swarm{action:"models"}` and switch the waiting member via `swarm{action:"model", name:"...", model:"..."}` (`gemini-4-neon-xhigh`/`gemini-4-neon-high` ↔ `gemini-4-carbon-high`, `gemini-helium-high` ↔ `gemini-4-hydrogen-high`; never `kill` and re-`add`, never `codex`/`claude-*`).
 - **Landing & cleanup**: land every `workspace:"share"` author's branch/commits before `kill`ing it.
 
 ## 3. Autonomous Completion & Verification (Zero-Ask)
-- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` (`gemini-4-carbon-high` for `deep`/Neon work, `gemini-4-neon-high` for Hydrogen/Helium work) verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Antigravity Gemini-only; never delegate to `codex` or `claude-*`.)
+- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Antigravity Gemini-only; never delegate to `codex` or `claude-*`.)
 - Before replying to the user, post one line `[done] <summary>` (no `@mention`) to quiet `@monitor`.

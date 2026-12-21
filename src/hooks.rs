@@ -1264,34 +1264,34 @@ pub(crate) fn recommend_gemini_models(category: &str) -> GeminiModelRecommendati
     match category {
         "quick" => GeminiModelRecommendation {
             worker: "gemini-4-hydrogen-medium",
-            verifier: "gemini-4-neon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
         "research" => GeminiModelRecommendation {
             worker: "gemini-4-hydrogen-high",
-            verifier: "gemini-4-neon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
         "ops" => GeminiModelRecommendation {
             worker: "gemini-helium-medium",
-            verifier: "gemini-4-neon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
         "visual" => GeminiModelRecommendation {
             worker: "gemini-helium-high",
-            verifier: "gemini-4-neon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
         "deep" => GeminiModelRecommendation {
             worker: "gemini-4-neon-high",
-            verifier: "gemini-4-carbon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
         _ => GeminiModelRecommendation {
             worker: "gemini-helium-high",
-            verifier: "gemini-4-neon-high",
+            verifier: "gemini-4-neon-xhigh",
         },
     }
 }
 
 fn format_gemini_swarm_models(category: &str) -> String {
     if category == "deep" {
-        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium', research:'gemini-4-hydrogen-high'] + workspace:'inherit' @verifier [model:'gemini-4-carbon-high']".to_string()
+        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium', research:'gemini-4-hydrogen-high'] + workspace:'inherit' @verifier [model:'gemini-4-neon-xhigh']".to_string()
     } else {
         let rec = recommend_gemini_models(category);
         format!(
@@ -1328,14 +1328,9 @@ fn build_pre_invocation_directive(c: &Classification) -> String {
         ),
         _ => {
             let rec = recommend_gemini_models(&c.category);
-            let verifier_hint = if c.category == "deep" {
-                "model:'gemini-4-carbon-high' / 'gemini-4-neon-high'".to_string()
-            } else {
-                format!("model:'{}'", rec.verifier)
-            };
             format!(
-                "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with {} on multi-file changes; Gemini-only) before stopping.",
-                cat, verifier_hint
+                "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with model:'{}' on multi-file changes; Gemini-only) before stopping.",
+                cat, rec.verifier
             )
         }
     }
@@ -2575,12 +2570,12 @@ mod tests {
     #[test]
     fn gemini_lineup_model_routing_all_categories() {
         let cases = [
-            ("quick", "gemini-4-hydrogen-medium", "gemini-4-neon-high"),
-            ("research", "gemini-4-hydrogen-high", "gemini-4-neon-high"),
-            ("ops", "gemini-helium-medium", "gemini-4-neon-high"),
-            ("visual", "gemini-helium-high", "gemini-4-neon-high"),
-            ("deep", "gemini-4-neon-high", "gemini-4-carbon-high"),
-            ("unknown", "gemini-helium-high", "gemini-4-neon-high"),
+            ("quick", "gemini-4-hydrogen-medium", "gemini-4-neon-xhigh"),
+            ("research", "gemini-4-hydrogen-high", "gemini-4-neon-xhigh"),
+            ("ops", "gemini-helium-medium", "gemini-4-neon-xhigh"),
+            ("visual", "gemini-helium-high", "gemini-4-neon-xhigh"),
+            ("deep", "gemini-4-neon-high", "gemini-4-neon-xhigh"),
+            ("unknown", "gemini-helium-high", "gemini-4-neon-xhigh"),
         ];
         for (cat, worker, verifier) in cases {
             let rec = recommend_gemini_models(cat);
@@ -2615,19 +2610,22 @@ mod tests {
                         "gemini-4-neon-xhigh",
                         "gemini-4-hydrogen-medium",
                         "gemini-4-hydrogen-high",
-                        "gemini-4-carbon-high",
                     ] {
                         assert!(msg.contains(expected), "{}/{}: {}", cat, intent, msg);
                     }
                 }
                 if cat == "deep" && intent == "boulder" {
-                    assert!(
-                        msg.contains("gemini-4-carbon-high") && msg.contains("gemini-4-neon-high"),
-                        "msg: {}",
-                        msg
-                    );
+                    assert!(msg.contains("gemini-4-neon-xhigh"), "msg: {}", msg);
                 }
-                for forbidden in ["Codex", "codex", "Claude", "claude", "delegate_task", "agy-fast"] {
+                for forbidden in [
+                    "gemini-4-carbon-high",
+                    "Codex",
+                    "codex",
+                    "Claude",
+                    "claude",
+                    "delegate_task",
+                    "agy-fast",
+                ] {
                     assert!(
                         !msg.contains(forbidden),
                         "{}/{} leaked '{}': {}",
