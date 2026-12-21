@@ -1260,23 +1260,23 @@ fn build_pre_invocation_directive(c: &Classification) -> String {
         "ultrawork" => {
             let swarm_hint = if c.should_swarm {
                 format!(
-                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill).",
+                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' writers [default Flash; model:'gemini-4-neon-high' for complex slices] + workspace:'inherit' @verifier [model:'gemini-4-neon-high'], park via swarm_wait, cherry-pick/merge commits before kill).",
                     c.estimated_slices
                 )
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier / tests before stopping.",
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier (model:'gemini-4-neon-high') / tests before stopping (Gemini-only).",
                 cat, swarm_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill; verify edits before stopping.",
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers (default Flash; model:'gemini-4-neon-high' for complex slices) + workspace:'inherit' @verifier (model:'gemini-4-neon-high'), park via swarm_wait, cherry-pick/merge commits before kill; Gemini-only; verify edits before stopping.",
             cat, c.estimated_slices
         ),
         _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with model:'gemini-4-neon-high' on multi-file changes; Gemini-only) before stopping.",
             cat
         ),
     }
