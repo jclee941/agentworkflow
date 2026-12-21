@@ -18,10 +18,11 @@ use crate::state::atomic_write_json;
 
 const FLAT_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
 const GROUPED_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
-pub const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|mcp__t3_code__pull_request_create|delegate_task|mcp_t3-code_delegate_task|mcp__t3_code__delegate_task|task_status|mcp_t3-code_task_status|mcp__t3_code__task_status|tool_call|mcp_t3-code_tool_call|mcp__t3_code__tool_call|create_issue|mcp_t3-code_create_issue|mcp__t3_code__create_issue|link_issue|mcp_t3-code_link_issue|mcp__t3_code__link_issue";
+pub const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|mcp__t3_code__pull_request_create|delegate_task|mcp_t3-code_delegate_task|mcp__t3_code__delegate_task|task_status|mcp_t3-code_task_status|mcp__t3_code__task_status|tool_call|mcp_t3-code_tool_call|mcp__t3_code__tool_call|create_issue|mcp_t3-code_create_issue|mcp__t3_code__create_issue|link_issue|mcp_t3-code_link_issue|mcp__t3_code__link_issue|swarm|post_message|read_board|task_cancel|mcp_t3-code_task_cancel|mcp__t3_code__task_cancel";
 const BUNDLE_FILES: &[&str] = &[
     "plugin.json",
     "hooks.json",
+    "rules/AGENTS.md",
     "skills/auto-swarm/SKILL.md",
 ];
 
@@ -112,6 +113,7 @@ pub struct BundleValidation {
     pub plugin_dir: String,
     pub manifest: String,
     pub hooks_json: String,
+    pub rules_md: String,
     pub skill_md: String,
     pub bin_agentwf: String,
     pub events: Vec<String>,
@@ -280,6 +282,7 @@ fn validate_plugin_dir_contents(plugin_dir: &Path, bin_path: PathBuf) -> BundleV
     let mut errors = Vec::new();
     let manifest_path = plugin_dir.join("plugin.json");
     let hooks_path = plugin_dir.join("hooks.json");
+    let rules_path = plugin_dir.join("rules").join("AGENTS.md");
     let skill_path = plugin_dir.join("skills").join("auto-swarm").join("SKILL.md");
 
     if manifest_path.is_file() {
@@ -416,6 +419,15 @@ fn validate_plugin_dir_contents(plugin_dir: &Path, bin_path: PathBuf) -> BundleV
         errors.push("missing plugin/hooks.json".to_string());
     }
 
+    if rules_path.is_file() {
+        match fs::read_to_string(&rules_path) {
+            Ok(content) if !content.trim().is_empty() => {}
+            _ => errors.push("plugin/rules/AGENTS.md must be non-empty UTF-8".to_string()),
+        }
+    } else {
+        errors.push("missing plugin/rules/AGENTS.md".to_string());
+    }
+
     if skill_path.is_file() {
         match fs::read_to_string(&skill_path) {
             Ok(content)
@@ -433,6 +445,7 @@ fn validate_plugin_dir_contents(plugin_dir: &Path, bin_path: PathBuf) -> BundleV
         plugin_dir: plugin_dir.to_string_lossy().into_owned(),
         manifest: manifest_path.to_string_lossy().into_owned(),
         hooks_json: hooks_path.to_string_lossy().into_owned(),
+        rules_md: rules_path.to_string_lossy().into_owned(),
         skill_md: skill_path.to_string_lossy().into_owned(),
         bin_agentwf: bin_path.to_string_lossy().into_owned(),
         events: events.into_iter().collect(),
@@ -1453,7 +1466,9 @@ mod tests {
 
     fn setup_fake_repo(root: &Path) -> PathBuf {
         let plugin = root.join("plugin");
+        let rules_dir = plugin.join("rules");
         let skill_dir = plugin.join("skills").join("auto-swarm");
+        fs::create_dir_all(&rules_dir).unwrap();
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             plugin.join("plugin.json"),
@@ -1465,6 +1480,7 @@ mod tests {
             r#"{"agentworkflow":{"SessionStart":[{"type":"command","command":"agentwf hook SessionStart"}]}}"#,
         )
         .unwrap();
+        fs::write(rules_dir.join("AGENTS.md"), "# Auto-swarm rules\n").unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
             "---\nname: auto-swarm\ndescription: test\n---\nbody\n",
@@ -1553,6 +1569,7 @@ mod tests {
         // Installed plugin files & binary exist.
         assert!(opts.plugin_dir.join("plugin.json").is_file());
         assert!(opts.plugin_dir.join("hooks.json").is_file());
+        assert!(opts.plugin_dir.join("rules/AGENTS.md").is_file());
         assert!(opts.plugin_dir.join("skills/auto-swarm/SKILL.md").is_file());
         assert!(opts.bin_dir.join("agentwf").is_file());
 

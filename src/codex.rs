@@ -21,6 +21,10 @@ use crate::state::{
     fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
     truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
 };
+use crate::swarm::{
+    apply_swarm_event_with_workspaces, clear_stop_blocker_progress, detect_swarm_tool_call,
+    record_stop_blocker_progress,
+};
 
 pub const CODEX_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
@@ -413,23 +417,23 @@ fn build_prompt_directive(c: &Classification) -> String {
         "ultrawork" => {
             let parallel_hint = if c.should_swarm {
                 format!(
-                    " (parallel delegate_task recommended: ~{} slices).",
+                    " (parallel split recommended: ~{} slices — spawn_agent or T3 delegate_task(isolation:'worktree', mode:'async')).",
                     c.estimated_slices
                 )
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits before stopping.",
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Run Antigravity delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
                 cat, parallel_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Use delegate_task for independent parallel slices and verify edits before stopping.",
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Split independent slices via spawn_agent or T3 delegate_task(isolation:'worktree', mode:'async'); run Antigravity delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
             cat, c.estimated_slices
         ),
         _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones, run Antigravity delegate_task(role:'review') after non-trivial multi-file edits, and verify edits before stopping.",
             cat
         ),
     }
@@ -531,6 +535,28 @@ fn detect_codex_issue_event(
     }
 }
 
+fn detect_codex_swarm_event(
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    tool_response: Option<&Value>,
+    has_error: bool,
+) -> Option<crate::swarm::SwarmToolEvent> {
+    if has_error {
+        return None;
+    }
+    if is_codex_shell_tool(tool_name) {
+        let normalized = extract_shell_command_args(tool_input)?;
+        return detect_swarm_tool_call("shell", Some(&normalized), tool_response, false);
+    }
+    match tool_input {
+        Some(Value::String(raw)) => {
+            let parsed = serde_json::from_str::<Value>(raw).ok()?;
+            detect_swarm_tool_call(tool_name, Some(&parsed), tool_response, false)
+        }
+        other => detect_swarm_tool_call(tool_name, other, tool_response, false),
+    }
+}
+
 pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> Value {
     let Some(sid) = extract_session_id(payload) else {
         return json!({});
@@ -552,7 +578,8 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
     let has_pending = state.checklist.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
-    if !(state.active || has_dirty || has_pending || has_plan || has_issues) {
+    let has_swarm = state.swarm.has_activity();
+    if !(state.active || has_dirty || has_pending || has_plan || has_issues || has_swarm) {
         return json!({});
     }
     context_output(
@@ -608,6 +635,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
+        clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(prompt);
         state.last_user_input_hash = fingerprint_turn_input(prompt);
         state.turn_intent = classification.intent.clone();
@@ -745,7 +773,8 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         .or_else(|| payload.get("response"));
     let pr_event = detect_codex_pr_event(tool_name, tool_input, tool_response, has_error);
     let issue_event = detect_codex_issue_event(tool_name, tool_input, tool_response, has_error);
-    if pr_event.is_some() || issue_event.is_some() {
+    let swarm_event = detect_codex_swarm_event(tool_name, tool_input, tool_response, has_error);
+    if pr_event.is_some() || issue_event.is_some() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(sid) {
             let (mut state, status) = store.load(sid);
             if status != LoadStatus::Corrupt {
@@ -754,6 +783,10 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                 }
                 if let Some(ev) = issue_event {
                     apply_issue_event(&mut state.issues, ev);
+                }
+                if let Some(ev) = swarm_event {
+                    let eff_ws = effective_workspace_list(&state.workspace_paths, cwd);
+                    apply_swarm_event_with_workspaces(&mut state.swarm, ev, &eff_ws, cwd);
                 }
                 if let Some(dir) = cwd {
                     state.workspace_paths = vec![dir.to_string()];
@@ -897,6 +930,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         &cfg,
         &state.workspace_paths,
         cwd,
+        false,
     ));
     if cfg.require_peer_review || cfg.require_pr_merged {
         let pr_cfg = PrGateConfig {
@@ -907,8 +941,12 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     }
 
     if reasons.is_empty() {
-        if !state.active_blockers.is_empty() {
+        let had_blockers = !state.active_blockers.is_empty()
+            || !state.swarm.last_blocker_fingerprint.is_empty()
+            || state.swarm.blocker_repeat_count > 0;
+        if had_blockers {
             state.active_blockers.clear();
+            clear_stop_blocker_progress(&mut state.swarm);
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -916,10 +954,20 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
+    if !state.swarm.overlap_warnings.is_empty() {
+        reasons.push(format!(
+            "ownership overlap warning: {}",
+            truncate_chars(&state.swarm.overlap_warnings.join(", "), 160)
+        ));
+    }
+    let escalation_hint = record_stop_blocker_progress(&mut state.swarm, &reasons);
     let next_count = state.continuation_count + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
     state.active_blockers = reasons.clone();
+    if let Some(esc) = escalation_hint {
+        reasons.push(esc);
+    }
     if store.save(&mut state).is_err() {
         drop(_lock);
         metrics.record_many(&[

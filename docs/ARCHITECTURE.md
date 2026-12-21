@@ -53,22 +53,24 @@ agentworkflow/
 ├── src/
 │   ├── lib.rs                         # 크레이트 공개 모듈 및 버전
 │   ├── main.rs                        # agentwf 진입점 (hook 고속 경로 포함)
-│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, edited_this_turn, active_blockers) 및 턴 디바운스
+│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, swarm, edited_this_turn, active_blockers) 및 턴 디바운스
 │   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크 분류기 (외부 크레이트 0개)
 │   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
 │   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
 │   ├── github.rs                      # GitHub 이슈·프로젝트 보드 추적, Closes #<n> 추출, .github/ 템플릿 탐색
+│   ├── swarm.rs                       # Swarm/Worktree 원장, 착지·검증 게이트, 소유권 충돌 감지, 반복 차단 에스컬레이션
 │   ├── hooks.rs                       # 엄격 protojson 핸들러 및 set -o pipefail 검증 파서(final_clause_verification_segments)
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
-│   ├── install.rs                     # 검증된 tar.zst 백업·비파괴 Codex 병합·notes 안내 설치/제거 엔진
+│   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적
 │   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
-│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/pr/stats/hook/install CLI
+│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/swarm/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
-│   └── skills/auto-swarm/SKILL.md     # 네이티브 swarm 자동 기동 스킬
+│   ├── rules/AGENTS.md                # 스킬 호출 없이 항상 로드되는 Zero-Skill 자동 스웜·리뷰 규칙
+│   └── skills/auto-swarm/SKILL.md     # 참고용 네이티브 swarm 절차 문서
 └── tests/
     └── integration.rs                 # 무LLM 격리 CLI·Codex·설치·PR·설정·메트릭·지연 통합 테스트
 ```
@@ -83,3 +85,6 @@ agentworkflow/
   - `classifier.rs` `category` 라우팅: Antigravity(`swarm`) 및 Codex(`delegate_task`) 전용 `category=<cat> route=<target>` 힌트.
   - `github.rs` / `agentwf issue` / `.github/`: 이슈·프로젝트 보드 추적(`create_issue`, `link_issue`, `gh issue create|edit`, `gh project item-add`, `Closes #<n>`), `require_issue_link`, `inject_github_templates`(기본 `true`).
   - 검증 파서·설치 안내: `final_clause_verification_segments`로 `set -o pipefail` 파이프라인만 허용(`final_clause_safe_and_segments`는 PR/이슈에서 엄격 유지), `InstallReport.notes`로 Codex `.hook-trust` 1회 승인 및 Antigravity/T3 Code 새 세션 재시작 안내 출력.
+- **Phase 6 (Zero-Skill Swarm Ledger & Rules, 완료)**:
+  - `plugin/rules/AGENTS.md`: Antigravity 플러그인 공식 자동 로드 규칙으로 스킬 호출 없이 Turn 1 네이티브 `swarm`·크로스 프로바이더 리뷰·완주 프로토콜 활성화.
+  - `swarm.rs` / `agentwf swarm status|clear`: `share`/`branch` 미착지 워커 차단, `VERDICT: FAIL` 차단 및 `require_swarm_verifier`, 소유권 경로 충돌 경고, Turn 1 `fullyIdle=false` 비동기 대기 허용, 동일 차단 `>=2x` 에스컬레이션(`monitor`/`narrator` 헬퍼 제외).

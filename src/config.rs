@@ -27,6 +27,7 @@ pub struct ProjectConfig {
     pub inject_github_templates: bool,
     pub check_comment_slop: bool,
     pub disable_quality_guard: bool,
+    pub require_swarm_verifier: bool,
 }
 
 impl Default for ProjectConfig {
@@ -42,6 +43,7 @@ impl Default for ProjectConfig {
             inject_github_templates: true,
             check_comment_slop: false,
             disable_quality_guard: false,
+            require_swarm_verifier: false,
         }
     }
 }
@@ -733,18 +735,21 @@ mod tests {
         assert!(def.inject_github_templates);
         assert!(!def.check_comment_slop);
         assert!(!def.disable_quality_guard);
+        assert!(!def.require_swarm_verifier);
 
         let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
         assert!(omitted.require_issue_link);
         assert!(omitted.inject_github_templates);
         assert!(!omitted.check_comment_slop);
         assert!(!omitted.disable_quality_guard);
+        assert!(!omitted.require_swarm_verifier);
 
         let overridden = parse_config_str(
-            r#"{"inject_github_templates": false, "check_comment_slop": true, "disable_quality_guard": true}"#,
+            r#"{"inject_github_templates": false, "check_comment_slop": true, "disable_quality_guard": true, "require_swarm_verifier": true}"#,
         );
         assert!(!overridden.inject_github_templates);
         assert!(overridden.check_comment_slop);
         assert!(overridden.disable_quality_guard);
+        assert!(overridden.require_swarm_verifier);
     }
 }

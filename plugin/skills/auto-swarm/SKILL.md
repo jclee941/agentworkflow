@@ -5,6 +5,8 @@ description: Antigravity native swarm auto-coordinator. Load automatically witho
 
 # `auto-swarm` — Hands-Off Antigravity Native Swarm Protocol
 
+> Note: This protocol now activates automatically via `rules/AGENTS.md` and `agentworkflow` hooks without needing to invoke this skill or `/swarm`.
+
 This skill **explicitly instructs you to call the native `swarm` tool** automatically (no `/swarm` slash command required) whenever all of the following hold:
 - The native `swarm` tool is declared in your current session.
 - You are the top-level agent (NOT already a `<swarm_worker>`, subagent, or delegated child).
@@ -16,7 +18,7 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 2. **Split into non-overlapping slices** and add named workers (short lowercase role names like `api`, `tests`, `audit-auth`; leave `model` unset unless requested):
    - Concurrent authors editing/building files: `workspace:"share"` (commit before landing; never `kill` before merging/landing work).
    - Read-only investigators and verifiers: default `workspace:"inherit"`.
-   - Every brief is public and self-contained: state exact ownership, non-touch boundaries, verification commands, handoff `@mention` (`@verifier` or `@coordinator [done] <summary>`), and hygiene rules (`agy-fast-mcp --cli` if `agy-fast` MCP is absent; isolate heavy image/video reads in a subagent).
+   - Every brief is public and self-contained: state exact ownership, non-touch boundaries, verification commands, handoff `@mention` (`@verifier` or `@coordinator [done] <summary>`), and hygiene rules (isolate heavy image/video reads in a subagent).
 3. **Always add a verifier** for code/config changes (1 `@verifier` per 2–4 authors; read-only `workspace:"inherit"`): it reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
 4. **Auto stall recovery & UI helpers** (only if listed in `<skills>`; never load these skills yourself):
    - If `swarm_monitor` is available: `swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}`

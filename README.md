@@ -6,20 +6,22 @@ OmO(`oh-my-opencode`)의 핵심 자율 제어 루프에서 영감을 받아, **�
 
 ## 핵심 축
 
-1. **무명령어 자동 오케스트레이션**: `PreInvocation` / `UserPromptSubmit` 의도·복잡도·카테고리(`research`/`quick`/`deep`/`visual`/`ops`) 분류기가 입력을 판별하고, ≥2개 독립 슬라이스면 `auto-swarm` 스킬을 통해 Antigravity 네이티브 `swarm` 또는 Codex/T3 Code `delegate_task`를 자동 안내합니다.
-2. **영속 Boulder & Plan 체크박스 루프**: `conversationId`별 목표·체크리스트·`plan_file`(자동 바인딩/CLI)·`edited_this_turn`·`active_blockers`·수정 파일(`dirty_files`)·검증 기록·PR·GitHub 이슈 상태를 원자적으로 저장합니다.
-3. **프로그래매틱 계속 실행, 품질 가드 & 검증 게이트**: `PostToolUse`가 편집(단일 턴 `lastUserInput` 백필 포함)·검증(직접 실행 또는 `set -o pipefail` 파이프라인)·PR/이슈 이벤트를 추적하고, `Stop` 훅이 미완료 Plan 체크박스·품질 이슈(`todo!()`, `unimplemented!()`, `NotImplementedError`, `debugger;`, 병합 충돌 마커)·미검증 파일·PR/이슈 게이트를 루프 브레이커 안에서만 차단합니다.
-4. **GitHub 이슈·템플릿 & 크로스 프로바이더 검증**: `.github/PULL_REQUEST_TEMPLATE.md` 및 `.github/ISSUE_TEMPLATE/*`를 자동 탐색해 턴 시작 시 주입하고, `create_issue`/`link_issue`/`gh issue create`/`gh pr create --body "Closes #<n>"`/`pull_request_create` 및 PR 리뷰/머지 상태를 `.agentworkflow.json` 정책으로 추적합니다 (`agentwf issue`, `agentwf pr`).
-5. **경량 `agentwf` 단일 바이너리 & 안전 설치**: `status`, `init [--plan]`, `pause`, `resume`, `done`, `clear`, `plan`, `issue`, `pr`, `stats`, `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall)` (검증된 `tar.zst` 백업·기존 Codex 훅 보존·`.hook-trust`/새 세션 안내 `notes`) 및 격리 통합 테스트.
+1. **무스킬(Zero-Skill) 자동 오케스트레이션**: 공식 플러그인 규칙(`plugin/rules/AGENTS.md`)이 스킬 호출 없이 항상 로드되며, `PreInvocation` / `UserPromptSubmit` 분류기(`research`/`quick`/`deep`/`visual`/`ops`)가 ≥2개 독립 슬라이스에 대해 Antigravity 네이티브 `swarm` 또는 Codex/T3 Code `delegate_task` 실행 프로토콜을 직접 주입합니다.
+2. **Swarm/Worktree 원장 & 착지·검증 게이트**: `src/swarm.rs`가 `swarm`, `post_message`, `read_board`, `delegate_task`, `task_status`, `task_cancel`, `git cherry-pick`/`merge`를 추적해 Turn 1 `fullyIdle=false` 비동기 대기를 허용하면서도, 미착지(`share`/`branch`) 워커·`VERDICT: FAIL`·`require_swarm_verifier`·소유권 경로 충돌·반복 차단 에스컬레이션(`>=2x`)을 루프 브레이커 안에서 관리합니다 (`agentwf swarm status|clear`).
+3. **영속 Boulder & Plan 체크박스 루프**: `conversationId`별 목표·체크리스트·`plan_file`(자동 바인딩/CLI)·`edited_this_turn`·`active_blockers`·수정 파일(`dirty_files`)·검증 기록·PR·GitHub 이슈·Swarm 상태를 원자적으로 저장합니다.
+4. **프로그래매틱 계속 실행, 품질 가드 & 검증 게이트**: `PostToolUse`가 편집(단일 턴 `lastUserInput` 백필 포함)·검증(직접 실행 또는 `set -o pipefail` 파이프라인)·PR/이슈/Swarm 이벤트를 추적하고, `Stop` 훅이 미완료 Plan 체크박스·품질 이슈(`todo!()`, `unimplemented!()`, `NotImplementedError`, `debugger;`, 병합 충돌 마커)·미검증 파일·PR/이슈/Swarm 게이트를 루프 브레이커 안에서만 차단합니다.
+5. **GitHub 이슈·템플릿 & 크로스 프로바이더 검증**: `.github/PULL_REQUEST_TEMPLATE.md` 및 `.github/ISSUE_TEMPLATE/*`를 자동 탐색해 턴 시작 시 주입하고, `create_issue`/`link_issue`/`gh issue create`/`gh pr create --body "Closes #<n>"`/`pull_request_create` 및 PR 리뷰/머지 상태를 `.agentworkflow.json` 정책으로 추적합니다 (`agentwf issue`, `agentwf pr`).
+6. **경량 `agentwf` 단일 바이너리 & 안전 설치**: `status`, `init [--plan]`, `pause`, `resume`, `done`, `clear`, `plan`, `issue`, `swarm`, `pr`, `stats`, `hook [--codex] <Event>`, `install (--dry-run|--apply|--uninstall)` (검증된 `tar.zst` 백업·`rules/AGENTS.md` 번들 검증·기존 Codex 훅 보존·`.hook-trust`/새 세션 안내 `notes`) 및 격리 통합 테스트.
 
 ## CLI 요약
 
 - 상태 제어: `agentwf status [-c ID] [--json]`, `init [--plan PATH]`, `pause`, `resume`, `done`, `clear`
 - Plan 루프: `agentwf plan status|bind|clear`
+- Swarm 원장: `agentwf swarm status|clear`
 - GitHub 이슈·템플릿: `agentwf issue status|link|clear|templates`
 - PR/리뷰 게이트: `agentwf pr status|set|review|clear`
 - 관측성 메트릭: `agentwf stats [--json] [--reset]` (`_metrics.json`)
-- 프로젝트 오버라이드: `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`, `require_issue_link`, `inject_github_templates`, `check_comment_slop`, `disable_quality_guard`)
+- 프로젝트 오버라이드: `.agentworkflow.json` (`disabled`, `max_continuations`, `extra_verify_commands`, `ignore_dirty_paths`, `require_peer_review`, `require_pr_merged`, `require_issue_link`, `inject_github_templates`, `check_comment_slop`, `disable_quality_guard`, `require_swarm_verifier`)
 - 훅 실행: `agentwf hook <Event>` (Antigravity), `agentwf hook --codex <Event>` (Codex)
 - 설치/제거: `agentwf install (--dry-run|--apply|--uninstall) [--target antigravity|codex|all] [--plugin-dir PATH] [--hooks-file PATH] [--codex-hooks-file PATH] [--bin-dir PATH] [--backup-dir PATH] [--json]`
 

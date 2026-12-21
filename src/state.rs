@@ -135,6 +135,7 @@ pub struct BoulderState {
     pub turn_read_only: bool,
     pub pr: PrTracking,
     pub issues: crate::github::IssueTracking,
+    pub swarm: crate::swarm::SwarmTracking,
     pub plan_file: String,
     pub edited_this_turn: Vec<String>,
     pub active_blockers: Vec<String>,
@@ -181,6 +182,7 @@ impl Default for BoulderState {
             turn_read_only: false,
             pr: PrTracking::default(),
             issues: crate::github::IssueTracking::default(),
+            swarm: crate::swarm::SwarmTracking::default(),
             plan_file: String::new(),
             edited_this_turn: Vec::new(),
             active_blockers: Vec::new(),
@@ -663,6 +665,45 @@ impl BoulderStore {
             return (state, LoadStatus::Missing);
         }
         state.issues = crate::github::IssueTracking::default();
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Apply a swarm/delegate/board event atomically under `FileLock`. Refuses to overwrite corrupt state.
+    pub fn apply_swarm_event(
+        &self,
+        conversation_id: &str,
+        event: crate::swarm::SwarmToolEvent,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        crate::swarm::apply_swarm_event(&mut state.swarm, event);
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Clear `state.swarm` atomically under `FileLock`. Refuses to overwrite corrupt state.
+    pub fn clear_swarm(&self, conversation_id: &str) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        if status == LoadStatus::Missing {
+            return (state, LoadStatus::Missing);
+        }
+        state.swarm = crate::swarm::SwarmTracking::default();
         if self.save(&mut state).is_err() {
             return (state, LoadStatus::Corrupt);
         }

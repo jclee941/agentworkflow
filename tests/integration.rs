@@ -5,6 +5,7 @@ use agentworkflow::github::ISSUE_TOOL_NAMES;
 use agentworkflow::hooks::{validate_hook_output, EDIT_TOOL_NAMES, VERIFY_TOOL_NAMES};
 use agentworkflow::install::CODEX_POST_TOOL_MATCHER;
 use agentworkflow::pr::PR_TOOL_NAMES;
+use agentworkflow::swarm::SWARM_TOOL_NAMES;
 use std::collections::BTreeSet;
 use serde_json::{json, Value};
 use std::env;
@@ -251,6 +252,7 @@ fn install_apply_backup_idempotent_and_uninstall_preserve_codex_entries() {
     let zstd_check = Command::new("zstd").args(["-t", archive_path]).output().unwrap();
     assert!(zstd_check.status.success(), "zstd -t failed on {}", archive_path);
     assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(plugin_dir.join("rules/AGENTS.md").is_file());
     assert!(bin_dir.join("agentwf").is_file());
     assert!(!agy_hooks.exists(), "global Antigravity hooks.json must stay untouched");
 
@@ -831,6 +833,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
         .chain(VERIFY_TOOL_NAMES.iter())
         .chain(PR_TOOL_NAMES.iter())
         .chain(ISSUE_TOOL_NAMES.iter())
+        .chain(SWARM_TOOL_NAMES.iter())
         .copied()
         .collect();
     assert_eq!(matcher_set, expected_set, "PostToolUse matcher must exactly match handler tool lists");
@@ -1573,4 +1576,492 @@ fn issue_cli_templates_injection_and_gate() {
         .as_str()
         .unwrap();
     assert!(!no_tpl_msg.contains("[github]"), "msg: {}", no_tpl_msg);
+}
+
+#[test]
+fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
+    let td = TempDir::new("swarm-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // 1. Zero-skill directives contain native protocol and never require auto-swarm skill.
+    let agy_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-zero",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let agy_msg = serde_json::from_slice::<Value>(&agy_pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(agy_msg.contains("swarm(title)"), "msg: {}", agy_msg);
+    assert!(agy_msg.contains("workspace:'share'"), "msg: {}", agy_msg);
+    assert!(agy_msg.contains("delegate_task(role:'review')"), "msg: {}", agy_msg);
+    assert!(!agy_msg.contains("auto-swarm skill"), "msg: {}", agy_msg);
+    assert!(!agy_msg.contains("agy-fast"), "msg: {}", agy_msg);
+
+    let codex_up = run_bin(
+        &["hook", "--codex", "UserPromptSubmit"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "session_id": "s-zero",
+                "cwd": ws,
+                "prompt": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let codex_msg = serde_json::from_slice::<Value>(&codex_up.stdout).unwrap()["hookSpecificOutput"]
+        ["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(codex_msg.contains("spawn_agent"), "msg: {}", codex_msg);
+    assert!(codex_msg.contains("delegate_task(role:'review')"), "msg: {}", codex_msg);
+    assert!(!codex_msg.contains("auto-swarm skill"), "msg: {}", codex_msg);
+
+    // 2. Full swarm lifecycle: add share writer + monitor helper -> Turn 1 Stop(fullyIdle=false) allowed!
+    let cid = "c-sw";
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {
+                        "action": "add",
+                        "name": "worker-a",
+                        "workspace": "share",
+                        "brief": "Own src/core.rs"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {
+                        "action": "add",
+                        "name": "monitor",
+                        "workspace": "inherit",
+                        "brief": "Watch stalls"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    // Async-wait Turn 1 Stop with fullyIdle=false passes cleanly while worker-a is active.
+    let park = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&park.stdout).unwrap(), json!({}));
+
+    // Overlap warning detected when second share writer overlaps src/core.rs.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {
+                        "action": "add",
+                        "name": "worker-b",
+                        "workspace": "share",
+                        "brief": "Edit src/core.rs"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let sw_st: Value = serde_json::from_slice(
+        &run_bin(&["swarm", "status", "-c", cid, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(!sw_st["swarm"]["overlap_warnings"].as_array().unwrap().is_empty());
+
+    // read_board marks worker-a & worker-b done and verifier FAIL.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "read_board"},
+                "toolResult": {
+                    "messages": [
+                        {"agent": "worker-a", "text": "@coordinator [done] abc1234"},
+                        {"agent": "worker-b", "text": "@coordinator [done] def5678"},
+                        {"agent": "verifier", "text": "@coordinator [done] VERDICT: FAIL missing test"}
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    );
+    // First Stop blocks on unlanded workers + VERDICT: FAIL.
+    let blk1: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(blk1["decision"], "continue");
+    let r1 = blk1["reason"].as_str().unwrap();
+    assert!(r1.contains("unlanded"), "r1: {}", r1);
+    assert!(r1.contains("VERDICT: FAIL"), "r1: {}", r1);
+    assert!(!r1.contains("escalation"), "first repeat should not escalate: {}", r1);
+
+    // Second identical Stop blocker triggers progressive escalation hint (2/3).
+    let blk2: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    let r2 = blk2["reason"].as_str().unwrap();
+    assert!(r2.contains("2/3"), "r2: {}", r2);
+    assert!(r2.contains("escalation"), "second identical blocker should escalate: {}", r2);
+
+    // Third identical Stop hits 3/3; fourth allows stop (loop-breaker invariant!).
+    let _ = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let breaker = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&breaker.stdout).unwrap(), json!({}));
+
+    // Resume resets continuation_count. Enable require_swarm_verifier and verify:
+    // - cherry-picking abc1234 lands ONLY worker-a (worker-b still blocks Stop).
+    // - killing worker-b without landing still blocks Stop (was_done == true).
+    // - cherry-picking def5678 lands worker-b.
+    // - require_swarm_verifier PASS + monitor helper active -> Stop allowed.
+    assert!(run_bin(&["resume", "-c", cid], &state_dir, &fake_home, None).status.success());
+    fs::write(repo.join(".agentworkflow.json"), r#"{"require_swarm_verifier": true}"#).unwrap();
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git cherry-pick --no-commit abc1234"}}
+            })
+            .to_string(),
+        ),
+    );
+    let blk_b_only: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    let rb = blk_b_only["reason"].as_str().unwrap();
+    assert!(!rb.contains("worker-a"), "worker-a should be landed: {}", rb);
+    assert!(rb.contains("worker-b"), "worker-b must remain unlanded: {}", rb);
+
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "worker-a"}}
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "worker-b"}}
+            })
+            .to_string(),
+        ),
+    );
+    // worker-b killed without cherry-pick still blocks!
+    let blk_killed_unlanded: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(blk_killed_unlanded["reason"]
+        .as_str()
+        .unwrap()
+        .contains("worker-b"));
+
+    // Land worker-b and reset continuation count before final pass check.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git cherry-pick --no-commit def5678"}}
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "read_board"},
+                "toolResult": {
+                    "messages": [
+                        {"seq": 10, "agent": "verifier", "text": "@coordinator [done] VERDICT: PASS"}
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert!(run_bin(&["resume", "-c", cid], &state_dir, &fake_home, None).status.success());
+    // SessionStart reflects swarm summary cleanly (even with monitor helper still active).
+    let ss_val: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "SessionStart"],
+            &state_dir,
+            &fake_home,
+            Some(&json!({"conversationId": cid, "workspacePaths": [ws]}).to_string()),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(ss_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("verifier=PASS"));
+
+    // Active monitor helper alone does NOT block Stop!
+    let stop_ok = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_ok.stdout).unwrap(), json!({}));
+
+    // require_swarm_verifier with active isolated worker: Turn 1 fullyIdle=false parks, final fullyIdle=true blocks.
+    let cid_v = "c-sw-ver";
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid_v,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {"action": "add", "name": "impl", "workspace": "share", "brief": "Edit src/x.rs"}
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let park_v = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": cid_v,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&park_v.stdout).unwrap(), json!({}));
+    let final_v: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": cid_v,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(final_v["decision"], "continue");
+    assert!(final_v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("require_swarm_verifier"));
+
+    // swarm clear resets ledger cleanly; invalid subcommand/flags/duplicate/blank cid exit 2.
+    assert!(run_bin(&["swarm", "clear", "-c", cid], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let after_clear: Value = serde_json::from_slice(
+        &run_bin(&["swarm", "status", "-c", cid, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(after_clear["swarm"]["workers"].as_array().unwrap().is_empty());
+    for bad in [
+        vec!["swarm", "bogus"],
+        vec!["swarm", "status"],
+        vec!["swarm", "clear", "-c", "A", "-c", "B"],
+        vec!["swarm", "status", "-c", "A", "-c", "B"],
+        vec!["swarm", "clear", "-c", "   "],
+    ] {
+        assert_eq!(
+            run_bin(&bad, &state_dir, &fake_home, None).status.code(),
+            Some(2),
+            "expected exit 2 for {:?}",
+            bad
+        );
+    }
 }

@@ -13,5 +13,6 @@ pub mod plan;
 pub mod pr;
 pub mod quality;
 pub mod state;
+pub mod swarm;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -20,6 +20,10 @@ use crate::state::{
     fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
     truncate_chars, BoulderState, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
 };
+use crate::swarm::{
+    apply_swarm_event_with_workspaces, clear_stop_blocker_progress, detect_swarm_tool_call,
+    evaluate_swarm_gate, record_stop_blocker_progress,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -1128,6 +1132,9 @@ pub(crate) fn format_session_summary(
     if !state.issues.linked.is_empty() {
         parts.push(format!("issues={}", state.issues.linked.len()));
     }
+    if let Some(swarm_part) = state.swarm.format_summary_part() {
+        parts.push(swarm_part);
+    }
     let dirty = state
         .dirty_files
         .iter()
@@ -1147,6 +1154,7 @@ pub(crate) fn collect_extra_stop_reasons(
     cfg: &ProjectConfig,
     workspace_paths: &[String],
     cwd: Option<&str>,
+    allow_async_wait: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if !state.plan_file.trim().is_empty() {
@@ -1201,6 +1209,11 @@ pub(crate) fn collect_extra_stop_reasons(
     if let Some(issue_reason) = evaluate_issue_gate(&state.issues, cfg.require_issue_link) {
         reasons.push(issue_reason);
     }
+    reasons.extend(evaluate_swarm_gate(
+        &state.swarm,
+        cfg.require_swarm_verifier,
+        allow_async_wait,
+    ));
     reasons
 }
 
@@ -1242,21 +1255,24 @@ fn build_pre_invocation_directive(c: &Classification) -> String {
     match c.intent.as_str() {
         "ultrawork" => {
             let swarm_hint = if c.should_swarm {
-                format!(" (auto-swarm via swarm recommended: ~{} slices).", c.estimated_slices)
+                format!(
+                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill).",
+                    c.estimated_slices
+                )
             } else {
                 ".".to_string()
             };
             format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits before stopping.",
+                "[agentworkflow:ultrawork] {} Autonomous completion active{} Run Codex delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
                 cat, swarm_hint
             )
         }
         "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Use native swarm via auto-swarm skill when available; verify edits before stopping.",
+            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' writers + workspace:'inherit' @verifier, park via swarm_wait, cherry-pick/merge commits before kill; run Codex delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
             cat, c.estimated_slices
         ),
         _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits before stopping.",
+            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones, run Codex delegate_task(role:'review') after non-trivial multi-file edits, and verify edits before stopping.",
             cat
         ),
     }
@@ -1327,7 +1343,8 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
     let has_pending = state.checklist.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
-    if !(state.active || has_dirty || has_pending || has_plan || has_issues) {
+    let has_swarm = state.swarm.has_activity();
+    if !(state.active || has_dirty || has_pending || has_plan || has_issues || has_swarm) {
         return json!({});
     }
     let payload_ws = extract_workspace_paths(payload);
@@ -1413,6 +1430,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
+        clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(last_user_input);
         state.last_user_input_hash = fingerprint_turn_input(last_user_input);
         state.turn_intent = classification.intent.clone();
@@ -1565,9 +1583,11 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         .or_else(|| payload.get("tool_response"))
         .or_else(|| payload.get("result"))
         .or_else(|| payload.get("response"));
+    let raw_args = tool_call.get("args");
     let pr_event = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error);
-    let issue_event = detect_issue_tool_call(tool_name, Some(args), tool_response, has_error);
-    if pr_event.is_some() || issue_event.is_some() {
+    let issue_event = detect_issue_tool_call(tool_name, raw_args, tool_response, has_error);
+    let swarm_event = detect_swarm_tool_call(tool_name, raw_args, tool_response, has_error);
+    if pr_event.is_some() || issue_event.is_some() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(cid) {
             let (mut state, status) = store.load(cid);
             if status != LoadStatus::Corrupt {
@@ -1576,6 +1596,14 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                 }
                 if let Some(ev) = issue_event {
                     apply_issue_event(&mut state.issues, ev);
+                }
+                if let Some(ev) = swarm_event {
+                    let eff_ws = if payload_ws.is_empty() {
+                        state.workspace_paths.as_slice()
+                    } else {
+                        payload_ws.as_slice()
+                    };
+                    apply_swarm_event_with_workspaces(&mut state.swarm, ev, eff_ws, payload_cwd);
                 }
                 if !payload_ws.is_empty() {
                     state.workspace_paths = payload_ws;
@@ -1691,9 +1719,6 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         state.checklist.iter().filter(|i| !i.done).collect();
 
     let mut reasons = Vec::new();
-    if background_running {
-        reasons.push("background task is still running (fullyIdle=false)".to_string());
-    }
     if !dirty_files.is_empty() {
         reasons.push(format_dirty_files_reason(
             &dirty_files,
@@ -1724,6 +1749,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         &cfg,
         effective_ws,
         payload_cwd,
+        background_running,
     ));
     if cfg.require_peer_review || cfg.require_pr_merged {
         let pr_cfg = PrGateConfig {
@@ -1732,10 +1758,19 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         };
         reasons.extend(evaluate_pr_gate(&state.pr, &pr_cfg));
     }
+    // Async-wait awareness: allow Turn 1 to park on swarm_wait / async delegates
+    // when no local edits, pending items, or gate blockers remain.
+    if background_running && !(state.swarm.has_in_flight_async() && reasons.is_empty()) {
+        reasons.insert(0, "background task is still running (fullyIdle=false)".to_string());
+    }
 
     if reasons.is_empty() {
-        if !state.active_blockers.is_empty() {
+        let had_blockers = !state.active_blockers.is_empty()
+            || !state.swarm.last_blocker_fingerprint.is_empty()
+            || state.swarm.blocker_repeat_count > 0;
+        if had_blockers {
             state.active_blockers.clear();
+            clear_stop_blocker_progress(&mut state.swarm);
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -1743,10 +1778,20 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
+    if !state.swarm.overlap_warnings.is_empty() {
+        reasons.push(format!(
+            "ownership overlap warning: {}",
+            truncate_chars(&state.swarm.overlap_warnings.join(", "), 160)
+        ));
+    }
+    let escalation_hint = record_stop_blocker_progress(&mut state.swarm, &reasons);
     let next_count = effective + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
     state.active_blockers = reasons.clone();
+    if let Some(esc) = escalation_hint {
+        reasons.push(esc);
+    }
     // Fail-open if persistence fails so we never enter an unbounded continuation loop.
     if store.save(&mut state).is_err() {
         drop(_lock);

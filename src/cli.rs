@@ -41,6 +41,17 @@ fn parse_flag_val(tok: &str, args: &[String], i: &mut usize, name: &str) -> Resu
     }
 }
 
+fn set_single_cid(slot: &mut Option<String>, val: String) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("duplicate --conversation-id flag".to_string());
+    }
+    if val.trim().is_empty() {
+        return Err("--conversation-id must be non-empty".to_string());
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
 fn match_flag(tok: &str, args: &[String], i: &mut usize, names: &[&str]) -> Result<Option<String>, String> {
     for name in names {
         if let Some(val) = parse_flag_val(tok, args, i, name)? {
@@ -75,6 +86,8 @@ fn print_usage() {
            issue    link -c ID --url URL [--title TITLE] [--board-added]\n  \
            issue    clear -c ID\n  \
            issue    templates [--cwd DIR] [--json]\n  \
+           swarm    status -c ID [--json]\n  \
+           swarm    clear -c ID\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
            pr       review -c ID --provider NAME --status none|pending|approved|changes_requested\n  \
@@ -97,7 +110,12 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             as_json = true;
         } else {
             match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-                Ok(Some(v)) => cid = Some(v),
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
                 Ok(None) => {
                     eprintln!("Unknown argument for status: {}", tok);
                     return 2;
@@ -149,6 +167,9 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
                 state.issues.linked.len(),
                 state.issues.pr_closes_refs
             );
+        }
+        if let Some(swarm_part) = state.swarm.format_summary_part() {
+            println!("Swarm: {}", swarm_part);
         }
         if !state.pr.url.is_empty()
             || !state.pr.state.is_empty()
@@ -240,7 +261,10 @@ fn cmd_init(args: &[String], state_dir: Option<&Path>) -> i32 {
         let tok = &args[i];
         let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
             Ok(Some(v)) => {
-                cid = Some(v);
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
                 true
             }
             Ok(None) => false,
@@ -387,7 +411,12 @@ fn require_single_cid(args: &[String], cmd: &str) -> Result<String, i32> {
     while i < args.len() {
         let tok = &args[i];
         match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-            Ok(Some(v)) => cid = Some(v),
+            Ok(Some(v)) => {
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return Err(2);
+                }
+            }
             Ok(None) => {
                 eprintln!("Unknown argument for {}: {}", cmd, tok);
                 return Err(2);
@@ -433,7 +462,10 @@ fn cmd_done(args: &[String], state_dir: Option<&Path>) -> i32 {
         let tok = &args[i];
         let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
             Ok(Some(v)) => {
-                cid = Some(v);
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
                 true
             }
             Ok(None) => false,
@@ -487,7 +519,12 @@ fn cmd_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
             all = true;
         } else {
             match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-                Ok(Some(v)) => cid = Some(v),
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
                 Ok(None) => {
                     eprintln!("Unknown argument for clear: {}", tok);
                     return 2;
@@ -564,7 +601,12 @@ fn cmd_pr_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             as_json = true;
         } else {
             match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-                Ok(Some(v)) => cid = Some(v),
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
                 Ok(None) => {
                     eprintln!("Unknown argument for pr status: {}", tok);
                     return 2;
@@ -633,7 +675,10 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
         let tok = &args[i];
         let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
             Ok(Some(v)) => {
-                cid = Some(v);
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
                 true
             }
             Ok(None) => false,
@@ -774,7 +819,10 @@ fn cmd_pr_review(args: &[String], state_dir: Option<&Path>) -> i32 {
         let tok = &args[i];
         let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
             Ok(Some(v)) => {
-                cid = Some(v);
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
                 true
             }
             Ok(None) => false,
@@ -1210,7 +1258,10 @@ fn cmd_plan_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         } else {
             let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
                 Ok(Some(v)) => {
-                    cid = Some(v);
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
                     true
                 }
                 Ok(None) => false,
@@ -1290,7 +1341,12 @@ fn cmd_plan_bind(args: &[String], state_dir: Option<&Path>) -> i32 {
     while i < args.len() {
         let tok = &args[i];
         match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-            Ok(Some(v)) => cid = Some(v),
+            Ok(Some(v)) => {
+                if let Err(err) = set_single_cid(&mut cid, v) {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
             Ok(None) => {
                 if tok.starts_with('-') {
                     eprintln!("Unknown argument for plan bind: {}", tok);
@@ -1375,7 +1431,12 @@ fn cmd_issue_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             as_json = true;
         } else {
             match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
-                Ok(Some(v)) => cid = Some(v),
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
                 Ok(None) => {
                     eprintln!("Unknown argument for issue status: {}", tok);
                     return 2;
@@ -1436,7 +1497,10 @@ fn cmd_issue_link(args: &[String], state_dir: Option<&Path>) -> i32 {
         } else {
             let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
                 Ok(Some(v)) => {
-                    cid = Some(v);
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
                     true
                 }
                 Ok(None) => false,
@@ -1605,6 +1669,106 @@ fn cmd_issue_templates(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_swarm(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if args.is_empty() {
+        eprintln!("swarm requires subcommand: status | clear");
+        return 2;
+    }
+    match args[0].as_str() {
+        "status" => cmd_swarm_status(&args[1..], state_dir),
+        "clear" => cmd_swarm_clear(&args[1..], state_dir),
+        other => {
+            eprintln!("Unknown swarm subcommand: {} (expected status|clear)", other);
+            2
+        }
+    }
+}
+
+fn cmd_swarm_status(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+                Ok(None) => {
+                    eprintln!("Unknown argument for swarm status: {}", tok);
+                    return 2;
+                }
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(id) = cid else {
+        eprintln!("swarm status requires --conversation-id");
+        return 2;
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.load(&id);
+    if as_json {
+        let out = json!({
+            "status": status,
+            "conversation_id": state.conversation_id,
+            "swarm": state.swarm,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+    let summary = state
+        .swarm
+        .format_summary_part()
+        .unwrap_or_else(|| "idle".to_string());
+    println!("Swarm [{}] ({:?}): {}", state.conversation_id, status, summary);
+    for w in &state.swarm.workers {
+        println!(
+            "  - worker={} ws={} status={} landed={} verifier={} paths={:?}",
+            w.name, w.workspace, w.status, w.landed, w.is_verifier, w.owned_paths
+        );
+    }
+    for d in &state.swarm.delegates {
+        println!(
+            "  - delegate={} role={} isolation={} status={} paths={:?}",
+            d.task_id, d.role, d.isolation, d.status, d.owned_paths
+        );
+    }
+    for warn in &state.swarm.overlap_warnings {
+        println!("  WARNING: {}", warn);
+    }
+    0
+}
+
+fn cmd_swarm_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let cid = match require_single_cid(args, "swarm clear") {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.clear_swarm(&cid);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", cid);
+        return 1;
+    }
+    if status == LoadStatus::Missing {
+        println!("No state file for {}", cid);
+        return 0;
+    }
+    println!("Cleared swarm state in {}", state.conversation_id);
+    0
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         print_usage();
@@ -1653,6 +1817,7 @@ pub fn run(args: &[String]) -> i32 {
         "clear" => cmd_clear(sub_args, sd),
         "plan" => cmd_plan(sub_args, sd),
         "issue" => cmd_issue(sub_args, sd),
+        "swarm" => cmd_swarm(sub_args, sd),
         "pr" => cmd_pr(sub_args, sd),
         "stats" => cmd_stats(sub_args, sd),
         "hook" => cmd_hook(sub_args, sd),
