@@ -12,7 +12,7 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 - Park with `swarm_wait{since:N}`. On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`) or fail over Gemini ↔ OpenCode DeepSeek. Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
 
 ## 2. Independent Verification (Gemini + DeepSeek Hybrid)
-- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` and/or cross-family DeepSeek `delegate_task(role:"review", target:{"driverKind":"opencode", "model":"<dynamic deepseek deep>"})` (or Gemini read-only reviewer subagent outside `swarm` when in `gemini` mode; optional read-only `web2api/*` PR/code reviewer when registered in OpenCode, e.g. `target:{"driverKind":"opencode", "model":"web2api/gemini-4-neon"}`). Fix valid P0/P1/P2 findings. Never use `codex`/`claude-*` from Antigravity.
+- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` and/or cross-family DeepSeek `delegate_task(role:"review", target:{"driverKind":"opencode", "model":"<dynamic deepseek deep>"})` (or Gemini read-only reviewer subagent outside `swarm` when in `gemini` mode; optional read-only `web2api/*` PR/code reviewer when registered in OpenCode, e.g. `target:{"driverKind":"opencode", "model":"web2api/gemini-helium-thinking"}`). Fix valid P0/P1/P2 findings. Never use `codex`/`claude-*` from Antigravity.
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
