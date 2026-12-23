@@ -1461,16 +1461,19 @@ mod tests {
 
         let prompt = "다음을 병렬로 구현해줘:\n1. src/a.rs\n2. src/b.rs";
         let cls = classify_effective_prompt(prompt);
+        let mut hybrid_ov = crate::routing::RoutingOverride::default();
+        hybrid_ov.mode = Some("hybrid".to_string());
         let plan = crate::routing::resolve_routing_with_options(
             &cls.category,
             prompt,
-            &crate::routing::RoutingOverride::default(),
+            &hybrid_ov,
             Some(&td.0),
             None,
             false,
         );
         let ctx = build_prompt_directive(&cls, &plan);
         assert!(ctx.contains("opencode-go/deepseek-v4-pro"), "ctx: {}", ctx);
+        assert!(!ctx.to_ascii_lowercase().contains("web2api"), "ctx: {}", ctx);
         assert!(
             !ctx.contains("DeepSeek delegate_task(role:'review'"),
             "DeepSeek must never be recommended for review: {}",
@@ -1484,8 +1487,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_user_prompt_submit_prefers_web2api_neon_for_review() {
-        let td = TestDir::new("codex-web2api");
+    fn codex_user_prompt_submit_defaults_native_and_never_uses_web2api_review() {
+        let td = TestDir::new("codex-native-def");
         let store = crate::routing::CatalogStore::new(Some(&td.0));
         let mut cat = crate::routing::ModelCatalog::default();
         crate::routing::merge_catalog_providers(
@@ -1515,9 +1518,11 @@ mod tests {
         );
         let ctx = build_prompt_directive(&cls, &plan);
         assert!(
-            ctx.contains("OpenCode web2api delegate_task(role:'review', target:{driverKind:'opencode', model:'web2api/gemini-4-neon-thinking'})"),
+            ctx.contains("Run Antigravity delegate_task(role:'review')"),
             "ctx: {}",
             ctx
         );
+        assert!(!ctx.to_ascii_lowercase().contains("web2api"), "ctx: {}", ctx);
+        assert!(!ctx.to_ascii_lowercase().contains("deepseek"), "ctx: {}", ctx);
     }
 }
