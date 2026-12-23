@@ -1123,7 +1123,10 @@ pub fn detect_prompt_provider_preference(effective_prompt: &str) -> PromptProvid
     const DEEPSEEK_KO: &[&str] = &[
         "딥시크로",
         "딥시크써서",
-        "딥시크사용",
+        "딥시크사용해서",
+        "딥시크사용해",
+        "딥시크사용하여",
+        "딥시크사용하고",
         "딥시크만",
         "딥시크위임",
         "오픈코드로",
@@ -1440,6 +1443,38 @@ pub fn format_antigravity_directive(c: &Classification, plan: &ResolvedRouting) 
             }
         }
         EffectiveMode::DeepSeek => {
+            let cat_prov = plan.category_provider.as_str();
+            if cat_prov == "gemini" {
+                let label = if plan.cross_review == "gemini" {
+                    "Gemini-only"
+                } else {
+                    "Gemini category / DeepSeek-first"
+                };
+                return match c.intent.as_str() {
+                    "ultrawork" => {
+                        let parallel_hint = if c.should_swarm {
+                            format!(
+                                " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill).",
+                                c.estimated_slices, gemini_models
+                            )
+                        } else {
+                            ".".to_string()
+                        };
+                        format!(
+                            "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with {} / tests before stopping ({}).",
+                            cat_hint, parallel_hint, review_clause, label
+                        )
+                    }
+                    "auto_swarm" => format!(
+                        "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill; verify edits with {} before stopping.",
+                        cat_hint, c.estimated_slices, gemini_models, review_clause
+                    ),
+                    _ => format!(
+                        "[agentworkflow:boulder] {} Structured multi-step task detected ({}). Track milestones and verify edits ({} on multi-file changes) before stopping.",
+                        cat_hint, label, review_clause
+                    ),
+                };
+            }
             let ds_worker = plan.format_deepseek_worker_target();
             match c.intent.as_str() {
                 "ultrawork" => {
@@ -2025,6 +2060,22 @@ mod tests {
             PromptProviderPref::Auto
         );
         assert_eq!(
+            detect_prompt_provider_preference("딥시크 사용 설정 추가해줘"),
+            PromptProviderPref::Auto
+        );
+        assert_eq!(
+            detect_prompt_provider_preference("딥시크 사용법 문서화해줘"),
+            PromptProviderPref::Auto
+        );
+        assert_eq!(
+            detect_prompt_provider_preference("딥시크 사용해서 리팩터링해줘"),
+            PromptProviderPref::PreferDeepSeek
+        );
+        assert_eq!(
+            detect_prompt_provider_preference("딥시크 사용해줘"),
+            PromptProviderPref::PreferDeepSeek
+        );
+        assert_eq!(
             detect_prompt_provider_preference("딥시크로 병렬 구현해줘"),
             PromptProviderPref::PreferDeepSeek
         );
@@ -2247,5 +2298,93 @@ mod tests {
         );
         let empty = parse_opencode_models_output("opencode/other-model\n");
         assert!(!empty.available);
+    }
+
+    #[test]
+    fn deepseek_mode_visual_category_aligns_route_and_directive() {
+        let td = TestDir::new("ds-visual");
+        let mut ov = RoutingOverride::default();
+        ov.mode = Some("deepseek".to_string());
+        let plan = resolve_routing_with_options(
+            "visual",
+            "UI 컴포넌트 두 개 만들어줘",
+            &ov,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(plan.mode, EffectiveMode::DeepSeek);
+        assert_eq!(plan.category_provider, "gemini");
+        assert_eq!(plan.category_route_label(false), "swarm");
+
+        let auto_cls = Classification {
+            intent: "auto_swarm".to_string(),
+            category: "visual".to_string(),
+            read_only: false,
+            should_swarm: true,
+            should_boulder: true,
+            ultrawork: false,
+            estimated_slices: 2,
+            signals: vec![],
+            confidence: 0.9,
+        };
+        let auto_msg = format_antigravity_directive(&auto_cls, &plan);
+        assert!(auto_msg.contains("route=swarm"), "{}", auto_msg);
+        assert!(auto_msg.contains("swarm(title)"), "{}", auto_msg);
+        assert!(
+            !auto_msg.contains("DeepSeek-first routing: split independent slices"),
+            "{}",
+            auto_msg
+        );
+        assert!(!auto_msg.contains("isolation:'worktree'"), "{}", auto_msg);
+
+        let uw_cls = Classification {
+            intent: "ultrawork".to_string(),
+            ultrawork: true,
+            ..auto_cls.clone()
+        };
+        let uw_msg = format_antigravity_directive(&uw_cls, &plan);
+        assert!(uw_msg.contains("route=swarm"), "{}", uw_msg);
+        assert!(uw_msg.contains("swarm(title)"), "{}", uw_msg);
+        assert!(
+            !uw_msg.contains("DeepSeek-first routing: split independent slices"),
+            "{}",
+            uw_msg
+        );
+        assert!(!uw_msg.contains("isolation:'worktree'"), "{}", uw_msg);
+
+        let boulder_cls = Classification {
+            intent: "boulder".to_string(),
+            should_swarm: false,
+            ..auto_cls.clone()
+        };
+        let boulder_msg = format_antigravity_directive(&boulder_cls, &plan);
+        assert!(boulder_msg.contains("route=swarm"), "{}", boulder_msg);
+        assert!(
+            !boulder_msg.contains("DeepSeek-first routing: split independent slices"),
+            "{}",
+            boulder_msg
+        );
+        assert!(!boulder_msg.contains("isolation:'worktree'"), "{}", boulder_msg);
+
+        ov.cross_review = Some("gemini".to_string());
+        let gem_rev_plan = resolve_routing_with_options(
+            "visual",
+            "UI 컴포넌트 두 개 만들어줘",
+            &ov,
+            Some(&td.0),
+            None,
+            false,
+        );
+        for cls in [&auto_cls, &uw_cls, &boulder_cls] {
+            let msg = format_antigravity_directive(cls, &gem_rev_plan);
+            assert!(msg.contains("route=swarm"), "{}", msg);
+            assert!(
+                !msg.contains("role:'review'"),
+                "cross_review=gemini must omit DeepSeek review: {}",
+                msg
+            );
+            assert!(!msg.contains("isolation:'worktree'"), "{}", msg);
+        }
     }
 }
