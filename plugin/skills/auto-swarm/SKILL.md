@@ -26,7 +26,7 @@ This skill **explicitly instructs you to call the native `swarm` tool** (and/or 
    - Read-only investigators and verifiers: default `workspace:"inherit"`.
    - Every brief is public and self-contained: state exact ownership, non-touch boundaries, verification commands, handoff `@mention` (`@verifier` or `@coordinator [done] <summary>`), and hygiene rules (isolate heavy image/video reads in a subagent).
 4. **Always add verification** for code/config changes:
-   - Read-only `@verifier` inside `swarm` (`workspace:"inherit"`, `model:"gemini-4-neon-xhigh"`) and/or cross-family DeepSeek `delegate_task(role:"review", target:{"driverKind":"opencode", "model":"<dynamic deepseek deep>"})` (optional read-only `web2api/*` PR/code review subagent when registered in OpenCode, e.g. `target:{"driverKind":"opencode", "model":"web2api/gemini-helium-thinking"}`).
+   - Read-only `@verifier` inside `swarm` (`workspace:"inherit"`, `model:"gemini-4-neon-xhigh"`) and/or cross-family DeepSeek `delegate_task(role:"review", target:{"driverKind":"opencode", "model":"<dynamic deepseek deep>"})` (optional read-only `web2api/*` PR/code review subagent when registered in OpenCode, e.g. `target:{"driverKind":"opencode", "model":"web2api/gemini-4-neon-thinking"}`).
    - It reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
 5. **Auto stall recovery & UI helpers** (only if listed in `<skills>`; never load these skills yourself):
    - If `swarm_monitor` is available: `swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}`
