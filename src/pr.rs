@@ -689,10 +689,7 @@ fn extract_model(args: &Value) -> String {
 
 fn infer_provider_from_model(model: &str) -> &'static str {
     let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("opencode-go/")
-        || lower.starts_with("opencode/")
-        || lower.starts_with("web2api/")
-    {
+    if lower.starts_with("opencode-go/") || lower.starts_with("opencode/") {
         "opencode"
     } else if lower.starts_with("deepseek/") {
         "deepseek"
@@ -2147,25 +2144,5 @@ mod tests {
             },
         );
         assert_eq!(pr.review_model, "");
-
-        // web2api/* prefix infers opencode provider for subagent PR reviews.
-        let web2api_ev = detect_pr_or_review_tool_call(
-            "delegate_task",
-            &json!({
-                "role": "review",
-                "target": {"model": "web2api/gemini-4-neon"}
-            }),
-            Some(&json!({"taskId": "rev-w2a-1"})),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            web2api_ev,
-            PrToolEvent::PeerReviewStarted {
-                provider: "opencode".to_string(),
-                model: Some("web2api/gemini-4-neon".to_string()),
-                task_id: Some("rev-w2a-1".to_string()),
-            }
-        );
     }
 }
