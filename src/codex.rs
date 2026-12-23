@@ -13,7 +13,7 @@ use crate::classifier::{
 use crate::config::{load_project_config, ProjectConfig};
 use crate::github::{apply_issue_event, detect_issue_tool_call, discover_github_templates};
 use crate::hooks::{
-    build_category_hint, collect_extra_stop_reasons, effective_workspace_list,
+    collect_extra_stop_reasons, effective_workspace_list,
     extract_edited_paths, extract_shell_command_str, format_dirty_files_reason,
     format_session_summary, is_edit_tool, is_verification_tool_call,
 };
@@ -413,32 +413,8 @@ fn detect_codex_verification(tool_name: &str, tool_input: Option<&Value>) -> Opt
     None
 }
 
-fn build_prompt_directive(c: &Classification) -> String {
-    let cat = build_category_hint(c, true);
-    match c.intent.as_str() {
-        "ultrawork" => {
-            let parallel_hint = if c.should_swarm {
-                format!(
-                    " (parallel split recommended: ~{} slices — spawn_agent or T3 delegate_task(isolation:'worktree', mode:'async')).",
-                    c.estimated_slices
-                )
-            } else {
-                ".".to_string()
-            };
-            format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Run Antigravity delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
-                cat, parallel_hint
-            )
-        }
-        "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Split independent slices via spawn_agent or T3 delegate_task(isolation:'worktree', mode:'async'); run Antigravity delegate_task(role:'review') after non-trivial multi-file edits; verify edits before stopping.",
-            cat, c.estimated_slices
-        ),
-        _ => format!(
-            "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones, run Antigravity delegate_task(role:'review') after non-trivial multi-file edits, and verify edits before stopping.",
-            cat
-        ),
-    }
+fn build_prompt_directive(c: &Classification, plan: &crate::routing::ResolvedRouting) -> String {
+    crate::routing::format_codex_directive(c, plan)
 }
 
 fn make_codex_turn_key(payload: &Value, prompt: &str) -> String {
@@ -683,7 +659,13 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     let directive = if classification.intent == "single" {
         template_hint
     } else {
-        let mut text = build_prompt_directive(&classification);
+        let routing_plan = crate::routing::resolve_routing(
+            &classification.category,
+            &effective_prompt,
+            &cfg.routing,
+            state_dir,
+        );
+        let mut text = build_prompt_directive(&classification, &routing_plan);
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
@@ -777,6 +759,13 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         .or_else(|| payload.get("tool_response"))
         .or_else(|| payload.get("result"))
         .or_else(|| payload.get("response"));
+    let _ = crate::routing::maybe_update_catalog_from_tool_call(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        state_dir,
+    );
     let pr_event = detect_codex_pr_event(tool_name, tool_input, tool_response, has_error);
     let issue_event = detect_codex_issue_event(tool_name, tool_input, tool_response, has_error);
     let swarm_event = detect_codex_swarm_event(tool_name, tool_input, tool_response, has_error);
@@ -1451,5 +1440,36 @@ mod tests {
         }
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!(samples[18] < 15.0, "PostToolUse p95 {:.3}ms >= 15ms", samples[18]);
+    }
+
+    #[test]
+    fn codex_user_prompt_submit_includes_dynamic_deepseek_hint() {
+        let td = TestDir::new("codex-ds");
+        let store = crate::routing::CatalogStore::new(Some(&td.0));
+        let mut cat = crate::routing::ModelCatalog::default();
+        crate::routing::merge_catalog_providers(
+            &mut cat,
+            vec![crate::routing::DiscoveredProvider {
+                driver_kind: "opencode".to_string(),
+                available: true,
+                models: vec!["opencode-go/deepseek-v4-pro".to_string()],
+                updated_at: crate::state::now_secs(),
+            }],
+            false,
+        );
+        store.save(&cat).unwrap();
+
+        let prompt = "다음을 병렬로 구현해줘:\n1. src/a.rs\n2. src/b.rs";
+        let cls = classify_effective_prompt(prompt);
+        let plan = crate::routing::resolve_routing_with_options(
+            &cls.category,
+            prompt,
+            &crate::routing::RoutingOverride::default(),
+            Some(&td.0),
+            None,
+            false,
+        );
+        let ctx = build_prompt_directive(&cls, &plan);
+        assert!(ctx.contains("opencode-go/deepseek-v4-pro"), "ctx: {}", ctx);
     }
 }

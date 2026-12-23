@@ -28,6 +28,7 @@ pub struct ProjectConfig {
     pub check_comment_slop: bool,
     pub disable_quality_guard: bool,
     pub require_swarm_verifier: bool,
+    pub routing: crate::routing::RoutingOverride,
 }
 
 impl Default for ProjectConfig {
@@ -44,6 +45,7 @@ impl Default for ProjectConfig {
             check_comment_slop: false,
             disable_quality_guard: false,
             require_swarm_verifier: false,
+            routing: crate::routing::RoutingOverride::default(),
         }
     }
 }
@@ -76,6 +78,7 @@ fn parse_config_str(raw: &str) -> ProjectConfig {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    cfg.routing.normalize();
     cfg
 }
 
@@ -751,5 +754,40 @@ mod tests {
         assert!(overridden.check_comment_slop);
         assert!(overridden.disable_quality_guard);
         assert!(overridden.require_swarm_verifier);
+    }
+
+    #[test]
+    fn project_config_routing_override_and_backward_compat() {
+        let omitted = parse_config_str(r#"{"require_peer_review": true}"#);
+        assert!(omitted.routing.is_empty());
+
+        let configured = parse_config_str(
+            r#"{
+                "routing": {
+                    "mode": " DeepSeek ",
+                    "deepseek_enabled": true,
+                    "deepseek_driver": " OpenCode ",
+                    "deepseek_models": { "deep": "  opencode-go/deepseek-v4-pro  " },
+                    "category_providers": { "visual": "gemini", "ops": "invalid" },
+                    "cache_ttl_secs": 0
+                }
+            }"#,
+        );
+        assert_eq!(configured.routing.mode.as_deref(), Some("deepseek"));
+        assert_eq!(configured.routing.deepseek_enabled, Some(true));
+        assert_eq!(
+            configured.routing.deepseek_driver.as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            configured.routing.deepseek_models.deep.as_deref(),
+            Some("opencode-go/deepseek-v4-pro")
+        );
+        assert_eq!(
+            configured.routing.category_providers.visual.as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(configured.routing.category_providers.ops, None);
+        assert_eq!(configured.routing.cache_ttl_secs, None);
     }
 }

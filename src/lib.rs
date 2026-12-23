@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod plan;
 pub mod pr;
 pub mod quality;
+pub mod routing;
 pub mod state;
 pub mod swarm;
 

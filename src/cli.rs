@@ -5,12 +5,18 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::codex::{is_valid_codex_event, run_codex_hook_from_stdio};
+use crate::config::load_project_config;
 use crate::github::{discover_github_templates, parse_issue_url, IssueToolEvent};
 use crate::hooks::{resolve_workspace_path, run_hook_from_stdio};
 use crate::install::{detect_repo_root, run_install, InstallMode, InstallOptions, InstallTarget};
 use crate::metrics::MetricsStore;
 use crate::plan::load_plan_summary;
 use crate::pr::{parse_pr_number, parse_pr_repo, parse_pr_state, parse_review_status, PrTracking};
+use crate::routing::{
+    merge_catalog_providers, normalize_mode_str, parse_orchestrator_capabilities_detailed,
+    refresh_catalog_from_opencode, resolve_global_routing_config_path, resolve_routing,
+    save_global_routing_override, CatalogStore,
+};
 use crate::state::{
     now_secs, truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
 };
@@ -88,9 +94,13 @@ fn print_usage() {
            issue    templates [--cwd DIR] [--json]\n  \
            swarm    status -c ID [--json]\n  \
            swarm    clear -c ID\n  \
+           routing  status [--cwd DIR] [--category CAT] [--prompt TEXT] [--json]\n  \
+           routing  refresh [--from-capabilities FILE|-] [--opencode-bin PATH] [--json]\n  \
+           routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--deepseek-verifier MODEL] [--gemini-verifier MODEL] [--clear-pins] [--config PATH]\n  \
+           routing  clear-cache\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
-           pr       review -c ID --provider NAME --status none|pending|approved|changes_requested\n  \
+           pr       review -c ID --provider NAME --status none|pending|approved|changes_requested [--model MODEL]\n  \
            pr       clear -c ID\n  \
            stats    [--json] [--reset]\n  \
            hook     [--codex] <Event>\n  \
@@ -177,7 +187,7 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             || state.pr.auto_merge_enabled
         {
             println!(
-                "PR: state={} number={:?} auto_merge={} review={} ({}) url={}",
+                "PR: state={} number={:?} auto_merge={} review={} ({}{}) url={}",
                 if state.pr.state.is_empty() {
                     "-"
                 } else {
@@ -194,6 +204,11 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
                     "-"
                 } else {
                     state.pr.review_provider.as_str()
+                },
+                if state.pr.review_model.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", state.pr.review_model)
                 },
                 if state.pr.url.is_empty() {
                     "-"
@@ -635,7 +650,7 @@ fn cmd_pr_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         return 0;
     }
     println!(
-        "PR [{}] ({:?}): state={} number={:?} auto_merge={} review={} provider={} url={}",
+        "PR [{}] ({:?}): state={} number={:?} auto_merge={} review={} provider={}{} url={}",
         state.conversation_id,
         status,
         if state.pr.state.is_empty() {
@@ -654,6 +669,11 @@ fn cmd_pr_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             "-"
         } else {
             state.pr.review_provider.as_str()
+        },
+        if state.pr.review_model.is_empty() {
+            String::new()
+        } else {
+            format!(" model={}", state.pr.review_model)
         },
         if state.pr.url.is_empty() {
             "-"
@@ -786,6 +806,7 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
             state.pr.state = "OPEN".to_string();
             state.pr.review_status.clear();
             state.pr.review_provider.clear();
+            state.pr.review_model.clear();
             state.pr.review_task_id.clear();
             state.pr.auto_merge_enabled = false;
         }
@@ -812,6 +833,7 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
 fn cmd_pr_review(args: &[String], state_dir: Option<&Path>) -> i32 {
     let mut cid: Option<String> = None;
     let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut review_status: Option<&'static str> = None;
 
     let mut i = 0;
@@ -837,6 +859,21 @@ fn cmd_pr_review(args: &[String], state_dir: Option<&Path>) -> i32 {
             match match_flag(tok, args, &mut i, &["--provider"]) {
                 Ok(Some(v)) => {
                     provider = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        };
+        let matched = if matched {
+            true
+        } else {
+            match match_flag(tok, args, &mut i, &["--model"]) {
+                Ok(Some(v)) => {
+                    model = Some(v);
                     true
                 }
                 Ok(None) => false,
@@ -886,6 +923,11 @@ fn cmd_pr_review(args: &[String], state_dir: Option<&Path>) -> i32 {
         eprintln!("pr review --provider must be non-empty");
         return 2;
     }
+    let clean_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 128));
 
     let store = BoulderStore::new(state_dir);
     let Some(_lock) = store.lock_for(&id) else {
@@ -898,12 +940,21 @@ fn cmd_pr_review(args: &[String], state_dir: Option<&Path>) -> i32 {
         return 1;
     }
 
+    let provider_changed = !state.pr.review_provider.is_empty()
+        && !state.pr.review_provider.eq_ignore_ascii_case(&clean_provider);
     state.pr.review_provider = clean_provider;
     state.pr.review_status = if status_norm == "none" {
         String::new()
     } else {
         status_norm.to_string()
     };
+    if status_norm == "none" {
+        state.pr.review_model.clear();
+    } else if let Some(m) = clean_model {
+        state.pr.review_model = m;
+    } else if provider_changed {
+        state.pr.review_model.clear();
+    }
     state.pr.updated_at = now_secs();
 
     if let Err(err) = store.save(&mut state) {
@@ -1740,8 +1791,22 @@ fn cmd_swarm_status(args: &[String], state_dir: Option<&Path>) -> i32 {
     }
     for d in &state.swarm.delegates {
         println!(
-            "  - delegate={} role={} isolation={} status={} paths={:?}",
-            d.task_id, d.role, d.isolation, d.status, d.owned_paths
+            "  - delegate={} role={} isolation={}{}{} status={} paths={:?}",
+            d.task_id,
+            d.role,
+            d.isolation,
+            if d.provider.is_empty() {
+                String::new()
+            } else {
+                format!(" provider={}", d.provider)
+            },
+            if d.model.is_empty() {
+                String::new()
+            } else {
+                format!(" model={}", d.model)
+            },
+            d.status,
+            d.owned_paths
         );
     }
     for warn in &state.swarm.overlap_warnings {
@@ -1767,6 +1832,577 @@ fn cmd_swarm_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
     }
     println!("Cleared swarm state in {}", state.conversation_id);
     0
+}
+
+fn cmd_routing(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if args.is_empty() {
+        eprintln!("routing requires subcommand: status | refresh | set | clear-cache");
+        return 2;
+    }
+    match args[0].as_str() {
+        "status" => cmd_routing_status(&args[1..], state_dir),
+        "refresh" => cmd_routing_refresh(&args[1..], state_dir),
+        "set" => cmd_routing_set(&args[1..]),
+        "clear-cache" => cmd_routing_clear_cache(&args[1..], state_dir),
+        other => {
+            eprintln!(
+                "Unknown routing subcommand: {} (expected status|refresh|set|clear-cache)",
+                other
+            );
+            2
+        }
+    }
+}
+
+fn cmd_routing_status(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cwd: Option<String> = None;
+    let mut category = "deep".to_string();
+    let mut prompt = String::new();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--cwd"]) {
+                Ok(Some(v)) => {
+                    cwd = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--category"]) {
+                    Ok(Some(v)) => {
+                        let norm = v.trim().to_ascii_lowercase();
+                        if !matches!(
+                            norm.as_str(),
+                            "quick" | "research" | "ops" | "visual" | "deep"
+                        ) {
+                            eprintln!(
+                                "Invalid --category: {} (expected quick|research|ops|visual|deep)",
+                                v
+                            );
+                            return 2;
+                        }
+                        category = norm;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--prompt"]) {
+                    Ok(Some(v)) => {
+                        prompt = v;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for routing status: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let eff_cwd = cwd.unwrap_or_else(|| {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    });
+    let proj_cfg = load_project_config(&[], Some(&eff_cwd));
+    let resolved = resolve_routing(&category, &prompt, &proj_cfg.routing, state_dir);
+    let catalog_store = CatalogStore::new(state_dir);
+    let catalog = catalog_store.load();
+    let config_path = resolve_global_routing_config_path();
+
+    if as_json {
+        let out = json!({
+            "config_path": config_path.to_string_lossy(),
+            "cache_path": catalog_store.path().to_string_lossy(),
+            "project_override": proj_cfg.routing,
+            "resolved": resolved,
+            "catalog": catalog,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!("Routing config: {}", config_path.display());
+    println!("Catalog cache: {}", catalog_store.path().display());
+    println!(
+        "Mode: {} (configured={}, prompt_pref={:?}, deepseek_enabled={})",
+        resolved.mode.as_str(),
+        resolved.configured_mode,
+        resolved.prompt_pref,
+        resolved.deepseek_enabled
+    );
+    println!(
+        "Category: {} | provider={} | route={} | cross_review={}",
+        resolved.category,
+        resolved.category_provider,
+        resolved.category_route_label(false),
+        resolved.cross_review
+    );
+    println!(
+        "Gemini: worker={} quick={} research={} ops={} visual={} deep={} xhigh={} verifier={}",
+        resolved.gemini.worker,
+        resolved.gemini.quick,
+        resolved.gemini.research,
+        resolved.gemini.ops,
+        resolved.gemini.visual,
+        resolved.gemini.deep,
+        resolved.gemini.xhigh,
+        resolved.gemini.verifier
+    );
+    println!(
+        "DeepSeek ({}): driver={} instance={} deep={} fast={} verifier={} available={:?} stale={}",
+        resolved.deepseek.source,
+        resolved.deepseek.driver_kind,
+        resolved
+            .deepseek
+            .provider_instance_id
+            .as_deref()
+            .unwrap_or("-"),
+        resolved.deepseek.deep_model.as_deref().unwrap_or("-"),
+        resolved.deepseek.fast_model.as_deref().unwrap_or("-"),
+        resolved.deepseek.verifier_model.as_deref().unwrap_or("-"),
+        resolved.deepseek.catalog_available,
+        resolved.deepseek.catalog_stale
+    );
+    0
+}
+
+fn cmd_routing_refresh(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut from_caps: Option<String> = None;
+    let mut opencode_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = if tok == "--from-capabilities" {
+                if i + 1 >= args.len() {
+                    eprintln!("Error: missing value for --from-capabilities");
+                    return 2;
+                }
+                let next = &args[i + 1];
+                if next == "-" {
+                    from_caps = Some("-".to_string());
+                    i += 1;
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--from-capabilities"]) {
+                        Ok(Some(v)) => {
+                            from_caps = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                match match_flag(tok, args, &mut i, &["--from-capabilities"]) {
+                    Ok(Some(v)) => {
+                        from_caps = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--opencode-bin"]) {
+                    Ok(Some(v)) => {
+                        opencode_bin = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for routing refresh: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    if from_caps.is_some() && opencode_bin.is_some() {
+        eprintln!("Error: --from-capabilities and --opencode-bin are mutually exclusive");
+        return 2;
+    }
+
+    let (incoming_providers, preserve_existing) = if let Some(src) = from_caps {
+        let raw = if src == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("Error reading capabilities from stdin: {}", err);
+                return 1;
+            }
+            buf
+        } else {
+            match std::fs::read_to_string(&src) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Error reading capabilities file '{}': {}", src, err);
+                    return 1;
+                }
+            }
+        };
+        let val: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("Error parsing capabilities JSON: {}", err);
+                return 1;
+            }
+        };
+        let (providers, has_omitted) = parse_orchestrator_capabilities_detailed(&val);
+        if providers.is_empty() {
+            eprintln!("Error: no providers found in capabilities payload");
+            return 1;
+        }
+        (providers, has_omitted)
+    } else {
+        match refresh_catalog_from_opencode(opencode_bin.as_deref()) {
+            Ok(provider) => (vec![provider], false),
+            Err(err) => {
+                eprintln!("Error refreshing routing catalog: {}", err);
+                return 1;
+            }
+        }
+    };
+
+    let store = CatalogStore::new(state_dir);
+    let catalog = match store.update(|cat| {
+        merge_catalog_providers(cat, incoming_providers, preserve_existing);
+    }) {
+        Ok(cat) => cat,
+        Err(err) => {
+            eprintln!("Error saving catalog cache: {}", err);
+            return 1;
+        }
+    };
+
+    let resolved = resolve_routing("deep", "", &Default::default(), state_dir);
+    if as_json {
+        let out = json!({
+            "cache_path": store.path().to_string_lossy(),
+            "catalog": catalog,
+            "resolved": resolved,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!("Updated catalog cache: {}", store.path().display());
+        for p in &catalog.providers {
+            println!(
+                "  - provider={} available={} models={}",
+                p.driver_kind,
+                p.available,
+                p.models.len()
+            );
+        }
+        println!(
+            "Resolved DeepSeek: deep={} fast={} verifier={}",
+            resolved.deepseek.deep_model.as_deref().unwrap_or("-"),
+            resolved.deepseek.fast_model.as_deref().unwrap_or("-"),
+            resolved.deepseek.verifier_model.as_deref().unwrap_or("-")
+        );
+    }
+    0
+}
+
+fn cmd_routing_set(args: &[String]) -> i32 {
+    let mut mode: Option<String> = None;
+    let mut deepseek_enabled: Option<bool> = None;
+    let mut deepseek_driver: Option<String> = None;
+    let mut deepseek_instance: Option<String> = None;
+    let mut deepseek_deep: Option<String> = None;
+    let mut deepseek_fast: Option<String> = None;
+    let mut deepseek_verifier: Option<String> = None;
+    let mut gemini_verifier: Option<String> = None;
+    let mut clear_pins = false;
+    let mut config_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--clear-pins" {
+            clear_pins = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--mode"]) {
+                Ok(Some(v)) => match normalize_mode_str(&v) {
+                    Some(norm) => {
+                        mode = Some(norm);
+                        true
+                    }
+                    None => {
+                        eprintln!("Invalid --mode: {} (expected hybrid|gemini|deepseek)", v);
+                        return 2;
+                    }
+                },
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek"]) {
+                    Ok(Some(v)) => match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "on" => {
+                            deepseek_enabled = Some(true);
+                            true
+                        }
+                        "false" | "0" | "off" => {
+                            deepseek_enabled = Some(false);
+                            true
+                        }
+                        _ => {
+                            eprintln!("Invalid --deepseek: {} (expected true|false)", v);
+                            return 2;
+                        }
+                    },
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek-driver"]) {
+                    Ok(Some(v)) => {
+                        deepseek_driver = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek-instance"]) {
+                    Ok(Some(v)) => {
+                        deepseek_instance = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek-deep"]) {
+                    Ok(Some(v)) => {
+                        deepseek_deep = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek-fast"]) {
+                    Ok(Some(v)) => {
+                        deepseek_fast = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--deepseek-verifier"]) {
+                    Ok(Some(v)) => {
+                        deepseek_verifier = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--gemini-verifier"]) {
+                    Ok(Some(v)) => {
+                        gemini_verifier = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--config"]) {
+                    Ok(Some(v)) => {
+                        config_path = Some(PathBuf::from(v));
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for routing set: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    if mode.is_none()
+        && deepseek_enabled.is_none()
+        && deepseek_driver.is_none()
+        && deepseek_instance.is_none()
+        && deepseek_deep.is_none()
+        && deepseek_fast.is_none()
+        && deepseek_verifier.is_none()
+        && gemini_verifier.is_none()
+        && !clear_pins
+    {
+        eprintln!("routing set requires at least one option");
+        return 2;
+    }
+
+    match save_global_routing_override(config_path.as_deref(), |ov| {
+        if clear_pins {
+            ov.deepseek_provider_instance = None;
+            ov.deepseek_models = Default::default();
+            ov.gemini_models = Default::default();
+        }
+        if let Some(m) = mode {
+            ov.mode = Some(m);
+        }
+        if let Some(en) = deepseek_enabled {
+            ov.deepseek_enabled = Some(en);
+        }
+        if let Some(drv) = deepseek_driver {
+            ov.deepseek_driver = Some(drv);
+        }
+        if let Some(inst) = deepseek_instance {
+            ov.deepseek_provider_instance = Some(inst);
+        }
+        if let Some(v) = deepseek_deep {
+            ov.deepseek_models.deep = Some(v);
+        }
+        if let Some(v) = deepseek_fast {
+            ov.deepseek_models.fast = Some(v);
+        }
+        if let Some(v) = deepseek_verifier {
+            ov.deepseek_models.verifier = Some(v);
+        }
+        if let Some(v) = gemini_verifier {
+            ov.gemini_models.verifier = Some(v);
+        }
+    }) {
+        Ok((path, ov)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_path": path.to_string_lossy(),
+                    "routing": ov,
+                }))
+                .unwrap()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("Error saving routing config: {}", err);
+            1
+        }
+    }
+}
+
+fn cmd_routing_clear_cache(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("Unknown argument for routing clear-cache: {}", args[0]);
+        return 2;
+    }
+    let store = CatalogStore::new(state_dir);
+    match store.clear() {
+        Ok(true) => {
+            println!("Cleared model cache at {}", store.path().display());
+            0
+        }
+        Ok(false) => {
+            println!("No model cache at {}", store.path().display());
+            0
+        }
+        Err(err) => {
+            eprintln!("Error clearing model cache: {}", err);
+            1
+        }
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -1818,6 +2454,7 @@ pub fn run(args: &[String]) -> i32 {
         "plan" => cmd_plan(sub_args, sd),
         "issue" => cmd_issue(sub_args, sd),
         "swarm" => cmd_swarm(sub_args, sd),
+        "routing" => cmd_routing(sub_args, sd),
         "pr" => cmd_pr(sub_args, sd),
         "stats" => cmd_stats(sub_args, sd),
         "hook" => cmd_hook(sub_args, sd),
