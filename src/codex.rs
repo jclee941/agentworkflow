@@ -1473,7 +1473,6 @@ mod tests {
         );
         let ctx = build_prompt_directive(&cls, &plan);
         assert!(ctx.contains("opencode-go/deepseek-v4-pro"), "ctx: {}", ctx);
-        assert!(!ctx.to_ascii_lowercase().contains("web2api"), "ctx: {}", ctx);
         assert!(
             !ctx.contains("DeepSeek delegate_task(role:'review'"),
             "DeepSeek must never be recommended for review: {}",
@@ -1487,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_user_prompt_submit_defaults_native_and_never_uses_web2api_review() {
+    fn codex_user_prompt_submit_defaults_native_review() {
         let td = TestDir::new("codex-native-def");
         let store = crate::routing::CatalogStore::new(Some(&td.0));
         let mut cat = crate::routing::ModelCatalog::default();
@@ -1497,7 +1496,7 @@ mod tests {
                 driver_kind: "opencode".to_string(),
                 available: true,
                 models: vec![
-                    "web2api/gemini-4-neon-thinking".to_string(),
+                    "opencode/other-gemini-model".to_string(),
                     "opencode-go/deepseek-v4-pro".to_string(),
                 ],
                 updated_at: crate::state::now_secs(),
@@ -1522,7 +1521,7 @@ mod tests {
             "ctx: {}",
             ctx
         );
-        assert!(!ctx.to_ascii_lowercase().contains("web2api"), "ctx: {}", ctx);
+        assert!(!ctx.to_ascii_lowercase().contains("opencode"), "ctx: {}", ctx);
         assert!(!ctx.to_ascii_lowercase().contains("deepseek"), "ctx: {}", ctx);
     }
 }

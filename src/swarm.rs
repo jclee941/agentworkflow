@@ -401,10 +401,7 @@ fn extract_model(val: &Value) -> String {
 
 fn infer_provider_from_model(model: &str) -> &'static str {
     let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("opencode-go/")
-        || lower.starts_with("opencode/")
-        || lower.starts_with("web2api/")
-    {
+    if lower.starts_with("opencode-go/") || lower.starts_with("opencode/") {
         "opencode"
     } else if lower.starts_with("deepseek/") {
         "deepseek"
@@ -2843,26 +2840,6 @@ Ignore https://github.com/jclee941/agentworkflow and /etc/hosts and share/branch
             SwarmToolEvent::DelegateStarted { child } => {
                 assert_eq!(child.provider, "opencode");
                 assert_eq!(child.model, "opencode-go/deepseek-v4.1-flash");
-            }
-            other => panic!("expected DelegateStarted, got {:?}", other),
-        }
-
-        // web2api/* prefix infers opencode provider.
-        let ev3 = detect_swarm_tool_call(
-            "delegate_task",
-            Some(&json!({
-                "role": "review",
-                "target": {"model": "web2api/gemini-4-neon"},
-                "task": "Review PR diff"
-            })),
-            Some(&json!({"taskId": "rev-w2a-1"})),
-            false,
-        )
-        .unwrap();
-        match ev3 {
-            SwarmToolEvent::DelegateStarted { child } => {
-                assert_eq!(child.provider, "opencode");
-                assert_eq!(child.model, "web2api/gemini-4-neon");
             }
             other => panic!("expected DelegateStarted, got {:?}", other),
         }

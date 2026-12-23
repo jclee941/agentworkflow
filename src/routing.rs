@@ -2244,9 +2244,8 @@ mod tests {
         let vis_msg = format_antigravity_directive(&vis_cls, &vis_plan);
         assert!(vis_msg.contains("DeepSeek-first routing"), "{}", vis_msg);
         assert!(!vis_msg.contains("role:'review'"), "review must stay native Gemini: {}", vis_msg);
-        assert!(!vis_msg.to_ascii_lowercase().contains("web2api"), "{}", vis_msg);
 
-        // Default visual (gemini) in hybrid mode emits zero DeepSeek/web2api/delegate_task references.
+        // Default visual (gemini) in hybrid mode emits zero DeepSeek/opencode/delegate_task references.
         let vis_gem_plan = resolve_routing_with_options(
             "visual",
             "구현해줘",
@@ -2257,7 +2256,7 @@ mod tests {
         );
         let vis_gem_msg = format_antigravity_directive(&vis_cls, &vis_gem_plan);
         assert!(!vis_gem_msg.to_ascii_lowercase().contains("deepseek"), "{}", vis_gem_msg);
-        assert!(!vis_gem_msg.to_ascii_lowercase().contains("web2api"), "{}", vis_gem_msg);
+        assert!(!vis_gem_msg.to_ascii_lowercase().contains("opencode"), "{}", vis_gem_msg);
         assert!(!vis_gem_msg.contains("delegate_task"), "{}", vis_gem_msg);
     }
 
@@ -2363,7 +2362,6 @@ mod tests {
                 "review must stay native Gemini: {}",
                 msg
             );
-            assert!(!msg.to_ascii_lowercase().contains("web2api"), "{}", msg);
             assert!(!msg.contains("isolation:'worktree'"), "{}", msg);
         }
     }
@@ -2437,7 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn native_swarm_default_ignores_web2api_and_keeps_opt_in_deepseek_workers() {
+    fn native_swarm_default_and_opt_in_deepseek_workers() {
         let td = TestDir::new("native-swarm-def");
         let store = CatalogStore::new(Some(&td.0));
         let mut cat = ModelCatalog::default();
@@ -2447,7 +2445,7 @@ mod tests {
                 driver_kind: "opencode".to_string(),
                 available: true,
                 models: vec![
-                    "web2api/gemini-4-neon-thinking".to_string(),
+                    "opencode/other-gemini-model".to_string(),
                     "opencode-go/deepseek-v5-pro".to_string(),
                     "opencode-go/deepseek-v5.1-flash".to_string(),
                 ],
@@ -2469,7 +2467,7 @@ mod tests {
             confidence: 0.9,
         };
 
-        // 1. Default config with warm web2api+DeepSeek catalog emits pure native swarm.
+        // 1. Default config with warm OpenCode/DeepSeek catalog emits pure native swarm.
         let default_plan = resolve_routing_with_options(
             "deep",
             "1. src/a.rs\n2. src/b.rs\n구현해줘",
@@ -2492,7 +2490,7 @@ mod tests {
         let default_msg = format_antigravity_directive(&deep_cls, &default_plan);
         assert!(default_msg.contains("Gemini-only"), "{}", default_msg);
         assert!(default_msg.contains("swarm(title)"), "{}", default_msg);
-        for forbidden in ["web2api", "deepseek", "opencode", "delegate_task"] {
+        for forbidden in ["deepseek", "opencode", "delegate_task", "role:'review'"] {
             assert!(
                 !default_msg.to_ascii_lowercase().contains(forbidden),
                 "default directive leaked '{}': {}",
@@ -2524,9 +2522,9 @@ mod tests {
             "{}",
             ds_prompt_msg
         );
-        assert!(!ds_prompt_msg.to_ascii_lowercase().contains("web2api"), "{}", ds_prompt_msg);
+        assert!(!ds_prompt_msg.contains("role:'review'"), "{}", ds_prompt_msg);
 
-        // 3. Explicit mode=hybrid and mode=deepseek never route reviews to web2api.
+        // 3. Explicit mode=hybrid and mode=deepseek always keep review native Gemini.
         for mode in ["hybrid", "deepseek"] {
             let mut ov = RoutingOverride::default();
             ov.mode = Some(mode.to_string());
@@ -2551,17 +2549,17 @@ mod tests {
                 "{}",
                 codex_msg
             );
-            assert!(!codex_msg.to_ascii_lowercase().contains("web2api"), "{}", codex_msg);
+            assert!(!codex_msg.contains("other-gemini-model"), "{}", codex_msg);
             let agy_msg = format_antigravity_directive(&deep_cls, &plan);
-            assert!(!agy_msg.to_ascii_lowercase().contains("web2api"), "{}", agy_msg);
+            assert!(!agy_msg.contains("other-gemini-model"), "{}", agy_msg);
         }
 
         // 4. Legacy JSON review fields deserialize fail-open and are ignored.
         let mut legacy_ov: RoutingOverride = serde_json::from_value(json!({
-            "cross_review": "web2api",
+            "cross_review": "legacy-review",
             "review_driver": "opencode",
             "review_provider_instance": "opencode",
-            "review_model": "web2api/gemini-4-neon-thinking"
+            "review_model": "opencode/legacy-review-model"
         }))
         .expect("legacy routing override must deserialize fail-open");
         legacy_ov.normalize();
@@ -2581,9 +2579,9 @@ mod tests {
             Some(DEFAULT_GEMINI_VERIFIER)
         );
 
-        // 5. web2api-only OpenCode models output reports available=false.
-        let web_only = parse_opencode_models_output("web2api/gemini-4-neon-thinking\n");
-        assert!(!web_only.available);
+        // 5. Non-DeepSeek OpenCode models output reports available=false.
+        let non_ds = parse_opencode_models_output("opencode/other-gemini-model\n");
+        assert!(!non_ds.available);
 
         // 6. gemini_models.verifier override propagates to review.model and format_review_clause.
         let mut ver_ov = RoutingOverride::default();

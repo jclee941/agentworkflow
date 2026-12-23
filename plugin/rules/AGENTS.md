@@ -13,7 +13,7 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 - Park with `swarm_wait{since:N}`. On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`). Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
 
 ## 2. Independent Verification (Native Gemini Only)
-- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` (or an Antigravity Gemini read-only reviewer subagent with `model:"gemini-4-neon-xhigh"` outside `swarm`) and fix valid P0/P1/P2 findings. Never use `web2api`, DeepSeek, `codex`, or `claude-*` for reviews.
+- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` (or an Antigravity Gemini read-only reviewer subagent with `model:"gemini-4-neon-xhigh"` outside `swarm`) and fix valid P0/P1/P2 findings. Never use DeepSeek, `codex`, or `claude-*` for reviews.
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).

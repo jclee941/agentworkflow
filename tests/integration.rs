@@ -1267,7 +1267,7 @@ fn issue_cli_templates_injection_and_gate() {
     assert_eq!(tpl_json["pr_headings"], json!(["요약", "검증"]));
     assert_eq!(tpl_json["issue_templates"][0]["labels"], json!(["bug", "P2"]));
 
-    // PreInvocation(0) includes category + native Gemini swarm routing + [github] template hint (no web2api/DeepSeek/Claude/Codex).
+    // PreInvocation(0) includes category + native Gemini swarm routing + [github] template hint (no DeepSeek/OpenCode/Claude/Codex).
     let pre_out = run_bin(
         &["hook", "PreInvocation"],
         &state_dir,
@@ -1293,7 +1293,6 @@ fn issue_cli_templates_injection_and_gate() {
     assert!(msg.contains("Gemini-only"), "msg: {}", msg);
     assert!(msg.contains("[github]"), "msg: {}", msg);
     assert!(!msg.to_ascii_lowercase().contains("opencode"));
-    assert!(!msg.to_ascii_lowercase().contains("web2api"));
     assert!(!msg.to_ascii_lowercase().contains("deepseek"));
     assert!(!msg.to_ascii_lowercase().contains("claude"));
     assert!(!msg.to_ascii_lowercase().contains("codex"));
@@ -1598,7 +1597,7 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     let ws = repo.to_string_lossy().into_owned();
 
-    // 1. Default config emits pure native Gemini swarm protocol with zero web2api/DeepSeek/delegate_task.
+    // 1. Default config emits pure native Gemini swarm protocol with zero DeepSeek/OpenCode/delegate_task.
     let agy_pre = run_bin(
         &["hook", "PreInvocation"],
         &state_dir,
@@ -1635,14 +1634,13 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
     assert!(!agy_msg.contains("delegate_task"), "msg: {}", agy_msg);
     assert!(!agy_msg.to_ascii_lowercase().contains("deepseek"), "msg: {}", agy_msg);
     assert!(!agy_msg.to_ascii_lowercase().contains("opencode"), "msg: {}", agy_msg);
-    assert!(!agy_msg.to_ascii_lowercase().contains("web2api"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("gemini-4-carbon-high"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("Codex"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("Claude"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("auto-swarm skill"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("agy-fast"), "msg: {}", agy_msg);
 
-    // 2. Explicit mode=hybrid enables DeepSeek worker discovery without web2api review.
+    // 2. Explicit mode=hybrid enables DeepSeek worker discovery while keeping native @verifier review.
     fs::write(
         repo.join(".agentworkflow.json"),
         r#"{"routing":{"mode":"hybrid"}}"#,
@@ -1676,7 +1674,7 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
     ] {
         assert!(hyb_msg.contains(expected), "missing {} in msg: {}", expected, hyb_msg);
     }
-    assert!(!hyb_msg.to_ascii_lowercase().contains("web2api"), "msg: {}", hyb_msg);
+    assert!(!hyb_msg.contains("role:'review'"), "msg: {}", hyb_msg);
     assert!(!hyb_msg.contains("Codex") && !hyb_msg.contains("Claude"), "msg: {}", hyb_msg);
     fs::remove_file(repo.join(".agentworkflow.json")).unwrap();
 
@@ -1722,7 +1720,7 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         assert!(msg.contains(expect_route), "{}: {}", cid_cat, msg);
         assert!(!msg.contains("delegate_task"), "{}: {}", cid_cat, msg);
         assert!(!msg.to_ascii_lowercase().contains("deepseek"), "{}: {}", cid_cat, msg);
-        assert!(!msg.to_ascii_lowercase().contains("web2api"), "{}: {}", cid_cat, msg);
+        assert!(!msg.to_ascii_lowercase().contains("opencode"), "{}: {}", cid_cat, msg);
         assert!(!msg.contains("gemini-4-carbon-high"), "{}: {}", cid_cat, msg);
         assert!(!msg.contains("Codex") && !msg.contains("Claude"), "{}: {}", cid_cat, msg);
     }
@@ -1748,7 +1746,6 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
     assert!(codex_msg.contains("spawn_agent"), "msg: {}", codex_msg);
     assert!(codex_msg.contains("Antigravity delegate_task(role:'review')"), "msg: {}", codex_msg);
     assert!(!codex_msg.to_ascii_lowercase().contains("opencode"), "msg: {}", codex_msg);
-    assert!(!codex_msg.to_ascii_lowercase().contains("web2api"), "msg: {}", codex_msg);
     assert!(!codex_msg.to_ascii_lowercase().contains("deepseek"), "msg: {}", codex_msg);
     assert!(!codex_msg.contains("auto-swarm skill"), "msg: {}", codex_msg);
 
@@ -2495,7 +2492,7 @@ fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     let ws = repo.to_string_lossy().into_owned();
 
-    // 1. Cold cache with explicit DeepSeek opt-in emits dynamic discovery hint (never hardcoded stale version or web2api).
+    // 1. Cold cache with explicit DeepSeek opt-in emits dynamic discovery hint (never hardcoded stale version).
     let cold_pre = run_bin(
         &["hook", "PreInvocation"],
         &state_dir,
@@ -2522,7 +2519,7 @@ fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
         cold_msg
     );
     assert!(!cold_msg.contains("deepseek-v4"), "cold_msg: {}", cold_msg);
-    assert!(!cold_msg.to_ascii_lowercase().contains("web2api"), "cold_msg: {}", cold_msg);
+    assert!(!cold_msg.contains("role:'review'"), "cold_msg: {}", cold_msg);
 
     // 2. PostToolUse observing orchestrator_capabilities auto-populates _models_cache.json
     //    and dynamically promotes future DeepSeek v5 models when opted in.
@@ -2576,7 +2573,7 @@ fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
         .unwrap()
         .to_string();
     assert!(warm_msg.contains("opencode-go/deepseek-v5-pro"), "warm_msg: {}", warm_msg);
-    assert!(!warm_msg.to_ascii_lowercase().contains("web2api"), "warm_msg: {}", warm_msg);
+    assert!(!warm_msg.contains("role:'review'"), "warm_msg: {}", warm_msg);
     assert!(!warm_msg.contains("Codex") && !warm_msg.contains("Claude"), "warm_msg: {}", warm_msg);
 
     // 3. `routing refresh --opencode-bin` probes fake opencode binary and updates status.
@@ -2886,7 +2883,7 @@ fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
 }
 
 #[test]
-fn native_swarm_default_and_no_web2api_review_e2e() {
+fn native_swarm_default_and_legacy_review_keys_e2e() {
     let td = TempDir::new("native-swarm-e2e");
     let state_dir = td.0.join("state");
     let fake_home = td.0.join("home");
@@ -2895,7 +2892,7 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     let ws = repo.to_string_lossy().into_owned();
 
-    // 1. Populate _models_cache.json with both web2api and DeepSeek models.
+    // 1. Populate _models_cache.json with non-DeepSeek and DeepSeek models.
     run_bin(
         &["hook", "PostToolUse"],
         &state_dir,
@@ -2914,7 +2911,7 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
                             "driverKind": "opencode",
                             "canRunChildTask": true,
                             "models": [
-                                {"id": "web2api/gemini-4-neon-thinking"},
+                                {"id": "opencode/other-gemini-model"},
                                 {"id": "opencode-go/deepseek-v5-pro"},
                                 {"id": "opencode-go/deepseek-v5.1-flash"}
                             ]
@@ -2926,7 +2923,7 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
         ),
     );
 
-    // 2. Default PreInvocation emits pure native swarm (zero web2api/deepseek/opencode/delegate_task).
+    // 2. Default PreInvocation emits pure native swarm (zero deepseek/opencode/delegate_task).
     let pre = run_bin(
         &["hook", "PreInvocation"],
         &state_dir,
@@ -2950,7 +2947,7 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
     assert!(msg.contains("Gemini-only"), "msg: {}", msg);
     assert!(msg.contains("swarm(title)"), "msg: {}", msg);
     assert!(msg.contains("gemini-4-neon-xhigh"), "msg: {}", msg);
-    for forbidden in ["web2api", "deepseek", "opencode", "delegate_task"] {
+    for forbidden in ["deepseek", "opencode", "delegate_task", "role:'review'"] {
         assert!(
             !msg.to_ascii_lowercase().contains(forbidden),
             "default directive leaked '{}': {}",
@@ -2986,7 +2983,7 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
         "ds_msg: {}",
         ds_msg
     );
-    assert!(!ds_msg.to_ascii_lowercase().contains("web2api"), "ds_msg: {}", ds_msg);
+    assert!(!ds_msg.contains("role:'review'"), "ds_msg: {}", ds_msg);
 
     // 4. `routing status --json` defaults to gemini mode and native Gemini review.
     let st_out = run_bin(
@@ -3008,10 +3005,10 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
     fs::write(
         cfg_dir.join("routing.json"),
         json!({
-            "cross_review": "web2api",
+            "cross_review": "legacy-review",
             "review_driver": "opencode",
             "review_provider_instance": "opencode",
-            "review_model": "web2api/gemini-4-neon-thinking"
+            "review_model": "opencode/legacy-review-model"
         })
         .to_string(),
     )
@@ -3028,11 +3025,11 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
 
     // 6. Removed review flags all exit 2.
     for bad in [
-        vec!["routing", "set", "--cross-review", "web2api"],
+        vec!["routing", "set", "--cross-review", "legacy-review"],
         vec!["routing", "set", "--cross-review", "gemini"],
         vec!["routing", "set", "--review-driver", "opencode"],
         vec!["routing", "set", "--review-instance", "opencode"],
-        vec!["routing", "set", "--review-model", "web2api/gemini-4-neon-thinking"],
+        vec!["routing", "set", "--review-model", "opencode/legacy-review-model"],
         vec!["routing", "set", "--deepseek-verifier", "opencode-go/deepseek-v4-pro"],
     ] {
         assert_eq!(
@@ -3070,11 +3067,11 @@ fn native_swarm_default_and_no_web2api_review_e2e() {
     assert_eq!(st_cleared["resolved"]["review"]["provider"], "gemini");
     assert_eq!(st_cleared["resolved"]["review"]["model"], "gemini-4-neon-xhigh");
 
-    // 8. `routing refresh --opencode-bin` with web2api-only binary marks available=false and stays gemini.
-    let fake_opencode = td.0.join("fake-opencode-web2api");
+    // 8. `routing refresh --opencode-bin` with non-DeepSeek binary marks available=false and stays gemini.
+    let fake_opencode = td.0.join("fake-opencode-non-deepseek");
     fs::write(
         &fake_opencode,
-        "#!/bin/sh\nprintf 'web2api/gemini-6-neon-thinking\\n'\n",
+        "#!/bin/sh\nprintf 'opencode/other-gemini-model\\n'\n",
     )
     .unwrap();
     #[cfg(unix)]

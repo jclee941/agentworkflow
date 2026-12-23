@@ -769,10 +769,10 @@ mod tests {
                     "deepseek_driver": " OpenCode ",
                     "deepseek_models": { "deep": "  opencode-go/deepseek-v4-pro  " },
                     "category_providers": { "visual": "gemini", "ops": "invalid" },
-                    "cross_review": " web2api-neon ",
+                    "cross_review": " legacy-review ",
                     "review_driver": " OpenCode ",
                     "review_provider_instance": " opencode-main ",
-                    "review_model": "  web2api/gemini-4-neon-thinking  ",
+                    "review_model": "  opencode/legacy-review-model  ",
                     "cache_ttl_secs": 0
                 }
             }"#,

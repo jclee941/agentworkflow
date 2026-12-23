@@ -24,7 +24,7 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 3. **Optional OpenCode DeepSeek workers (explicit opt-in only)**:
    - Only when explicitly requested via prompt (`"딥시크로"`) or configured via `agentwf routing set --mode hybrid|deepseek`, non-visual slices may run via `delegate_task(isolation:"worktree", mode:"async", target:{"driverKind":"opencode", "model":"<dynamic deepseek>"})` (discover models via `PreInvocation`, `agentwf routing status --json`, or `orchestrator_capabilities(search:"deepseek")`; run `agentwf routing refresh` if local `opencode models` updated). Keep `visual`/UI slices on Gemini unless explicitly requested.
 4. **Always add a verifier** for code/config changes (Native Gemini Only):
-   - Add read-only `@verifier` (`workspace:"inherit"`, `model:"gemini-4-neon-xhigh"`) inside `swarm` (1 `@verifier` per 2–4 authors), or run an Antigravity Gemini read-only reviewer subagent (`model:"gemini-4-neon-xhigh"`) outside `swarm`. Never use `web2api`, DeepSeek, `codex`, or `claude-*` for reviews.
+   - Add read-only `@verifier` (`workspace:"inherit"`, `model:"gemini-4-neon-xhigh"`) inside `swarm` (1 `@verifier` per 2–4 authors), or run an Antigravity Gemini read-only reviewer subagent (`model:"gemini-4-neon-xhigh"`) outside `swarm`. Never use DeepSeek, `codex`, or `claude-*` for reviews.
    - It reviews diffs, runs real tests/lints, sends issues directly to the `@author`, and posts `@coordinator [done] VERDICT: PASS` only when green.
 5. **Auto stall recovery & UI helpers** (only if listed in `<skills>`; never load these skills yourself):
    - If `swarm_monitor` is available: `swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}`
@@ -38,5 +38,5 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 - **Landing & cleanup**: land every `workspace:"share"` author's commits (and any opted-in delegated worktree branches) before `kill`ing it.
 
 ## 3. Autonomous Completion & Verification (Zero-Ask)
-- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` (or Antigravity Gemini read-only reviewer subagent) verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Never use `web2api`, DeepSeek, `codex`, or `claude-*` for reviews.)
+- Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` (or Antigravity Gemini read-only reviewer subagent) verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Never use DeepSeek, `codex`, or `claude-*` for reviews.)
 - Before replying to the user, post one line `[done] <summary>` (no `@mention`) to quiet `@monitor`.
