@@ -667,14 +667,14 @@ impl ResolvedRouting {
         if let Some(ref model) = self.review.model {
             fields.push(format!("model:'{}'", model));
             format!("target:{{{}}}", fields.join(", "))
+        } else if self.review.provider == "deepseek" || self.cross_review == "deepseek" {
+            format!(
+                "target:{{{}}} [discover via orchestrator_capabilities(search:'deepseek')]",
+                fields.join(", ")
+            )
         } else if self.cross_review == "web2api" {
             format!(
                 "target:{{{}}} [discover via orchestrator_capabilities(search:'web2api')]",
-                fields.join(", ")
-            )
-        } else if self.cross_review == "deepseek" {
-            format!(
-                "target:{{{}}} [discover via orchestrator_capabilities(search:'deepseek')]",
                 fields.join(", ")
             )
         } else {
@@ -1131,16 +1131,24 @@ pub fn select_best_deepseek_fast(
     candidates.first().map(|c| c.5.to_string())
 }
 
-/// Parse a version tuple from prefixed (`v4.1`, `r2`) or bare numeric tokens (`4`, `4.5`),
-/// requiring `major < 100` on bare tokens so date suffixes like `202612` never outrank versions.
+/// Parse a version tuple from prefixed (`v4.1`, `r2`) or bare numeric tokens immediately
+/// following `"gemini"`/`"neon"` (`4`, `4.5`), rejecting leading-zero tokens and `major >= 100`
+/// so compact or hyphenated date suffixes (`202612`, `2026-12-23`, `03-25`) never outrank versions.
 fn parse_gemini_or_model_version(model_id: &str) -> (u32, u32, u32) {
     let mut best = parse_model_version(model_id);
-    for token in slug_tokens(model_id) {
+    let tokens = slug_tokens(model_id);
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx == 0 || !matches!(tokens[idx - 1].as_str(), "gemini" | "neon") {
+            continue;
+        }
         let mut parts = token.split('.');
         let Some(major_str) = parts.next() else {
             continue;
         };
         if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if major_str.len() > 1 && major_str.starts_with('0') {
             continue;
         }
         let Ok(major) = major_str.parse::<u32>() else {
@@ -1190,7 +1198,9 @@ pub fn select_best_web2api_neon(models: &[String]) -> Option<String> {
             continue;
         }
         let tokens = slug_tokens(trimmed);
-        if EXCLUDED_TOKENS.iter().any(|t| has_token(&tokens, t)) {
+        if EXCLUDED_TOKENS.iter().any(|t| has_token(&tokens, t))
+            || tokens.iter().any(|t| t.starts_with("embed"))
+        {
             continue;
         }
         let is_neon = has_token(&tokens, "neon");
@@ -1446,8 +1456,20 @@ pub(crate) fn resolve_routing_with_options(
         catalog_available
     };
 
-    let auto_deep = select_best_deepseek_deep(effective_models, &cfg.deepseek_preferred_prefixes);
-    let auto_fast = select_best_deepseek_fast(effective_models, &cfg.deepseek_preferred_prefixes);
+    let auto_deep = if effective_available == Some(false) {
+        None
+    } else {
+        select_best_deepseek_deep(effective_models, &cfg.deepseek_preferred_prefixes)
+    };
+    let auto_fast = if effective_available == Some(false) {
+        None
+    } else {
+        select_best_deepseek_fast(effective_models, &cfg.deepseek_preferred_prefixes)
+    };
+    let deepseek_catalog_empty_for_workers = effective_available == Some(true)
+        && !effective_models.is_empty()
+        && auto_deep.is_none()
+        && auto_fast.is_none();
 
     let deep_model = cfg.deepseek_models.deep.clone().or_else(|| auto_deep.clone());
     let fast_model = cfg.deepseek_models.fast.clone().or_else(|| auto_fast.clone());
@@ -1476,9 +1498,14 @@ pub(crate) fn resolve_routing_with_options(
     }
     .to_string();
 
-    // Dynamic degrade only when fresh catalog explicitly marks driver unavailable
-    // AND the active category's worker model is not explicitly pinned.
-    let driver_unavailable = effective_available == Some(false) && !worker_pinned;
+    // Dynamic degrade when fresh catalog explicitly marks driver unavailable OR confirms zero
+    // DeepSeek models (e.g., web2api-only OpenCode setup) AND worker model is not pinned.
+    let driver_unavailable =
+        (effective_available == Some(false) || deepseek_catalog_empty_for_workers)
+            && !worker_pinned;
+    let user_opted_out_deepseek = !cfg.deepseek_enabled
+        || cfg.mode == "gemini"
+        || prompt_pref == PromptProviderPref::PreferGemini;
     let mode = if !cfg.deepseek_enabled || driver_unavailable {
         EffectiveMode::Gemini
     } else {
@@ -1523,24 +1550,57 @@ pub(crate) fn resolve_routing_with_options(
     } else {
         review_driver_entry.map(|p| p.available)
     };
-    let auto_web2api = select_best_web2api_neon(review_effective_models);
-    let review_pinned = cfg.review_model.is_some()
-        || (cfg.cross_review != "web2api" && cfg.deepseek_models.verifier.is_some());
-    let review_driver_unavailable = review_effective_available == Some(false) && !review_pinned;
+    let auto_web2api = if review_effective_available == Some(false) {
+        None
+    } else {
+        select_best_web2api_neon(review_effective_models)
+    };
+    let has_effective_legacy_pin = cfg
+        .deepseek_models
+        .verifier
+        .as_deref()
+        .map(|m| cfg.cross_review != "web2api" || m.to_ascii_lowercase().starts_with("web2api/"))
+        .unwrap_or(false);
+    let review_pinned = cfg.review_model.is_some() || has_effective_legacy_pin;
+    let web2api_driver_unavailable = review_effective_available == Some(false) && !review_pinned;
+    let deepseek_review_unavailable =
+        (effective_available == Some(false) || deepseek_catalog_empty_for_workers)
+            && !review_pinned
+            && cfg.deepseek_models.deep.is_none();
 
     let cross_review = if cfg.cross_review == "gemini" || prompt_forbids_opencode(effective_prompt)
     {
         "gemini".to_string()
-    } else if mode == EffectiveMode::Gemini {
-        if cfg.cross_review == "web2api" && !review_driver_unavailable {
+    } else if user_opted_out_deepseek {
+        if cfg.cross_review == "web2api" && !web2api_driver_unavailable {
             "web2api".to_string()
         } else {
             "gemini".to_string()
         }
-    } else if review_driver_unavailable {
-        "gemini".to_string()
     } else {
-        cfg.cross_review.clone()
+        match cfg.cross_review.as_str() {
+            "web2api" => {
+                if web2api_driver_unavailable {
+                    "gemini".to_string()
+                } else {
+                    "web2api".to_string()
+                }
+            }
+            "deepseek" => {
+                if deepseek_review_unavailable {
+                    "gemini".to_string()
+                } else {
+                    "deepseek".to_string()
+                }
+            }
+            _ => {
+                if web2api_driver_unavailable && deepseek_review_unavailable {
+                    "gemini".to_string()
+                } else {
+                    "hybrid".to_string()
+                }
+            }
+        }
     };
 
     let review = if cross_review == "gemini" {
@@ -1608,18 +1668,36 @@ pub(crate) fn resolve_routing_with_options(
             model: Some(w),
             source: "catalog".to_string(),
         }
-    } else if let Some(d) = deep_model.clone() {
-        ReviewResolvedModel {
-            provider: "deepseek".to_string(),
-            driver_kind: cfg.deepseek_driver.clone(),
-            provider_instance_id: cfg.deepseek_provider_instance.clone(),
-            model: Some(d),
-            source: if cfg.deepseek_models.deep.is_some() {
-                "pin"
-            } else {
-                "catalog"
+    } else if !deepseek_review_unavailable {
+        if let Some(d) = deep_model.clone() {
+            ReviewResolvedModel {
+                provider: "deepseek".to_string(),
+                driver_kind: cfg.deepseek_driver.clone(),
+                provider_instance_id: cfg.deepseek_provider_instance.clone(),
+                model: Some(d),
+                source: if cfg.deepseek_models.deep.is_some() {
+                    "pin"
+                } else {
+                    "catalog"
+                }
+                .to_string(),
             }
-            .to_string(),
+        } else if web2api_driver_unavailable {
+            ReviewResolvedModel {
+                provider: "deepseek".to_string(),
+                driver_kind: cfg.deepseek_driver.clone(),
+                provider_instance_id: cfg.deepseek_provider_instance.clone(),
+                model: None,
+                source: "discover".to_string(),
+            }
+        } else {
+            ReviewResolvedModel {
+                provider: "web2api".to_string(),
+                driver_kind: review_driver,
+                provider_instance_id: cfg.review_provider_instance.clone(),
+                model: None,
+                source: "discover".to_string(),
+            }
         }
     } else {
         ReviewResolvedModel {
@@ -1690,7 +1768,10 @@ pub fn resolve_routing(
 fn format_review_clause(plan: &ResolvedRouting) -> String {
     let rev_target = plan.format_review_target();
     match plan.review.provider.as_str() {
-        "gemini" => format!("read-only @verifier (model:'{}')", plan.gemini.verifier),
+        "gemini" => format!(
+            "read-only @verifier (model:'{}')",
+            plan.review.model.as_deref().unwrap_or(&plan.gemini.verifier)
+        ),
         "web2api" => format!(
             "OpenCode web2api delegate_task(role:'review', {}) (PR & read-only review subagents; or @verifier model:'{}')",
             rev_target, plan.gemini.verifier
@@ -3131,6 +3212,172 @@ mod tests {
         assert_eq!(
             fallback_plan.review.model.as_deref(),
             Some("opencode-go/deepseek-v5-pro")
+        );
+    }
+
+    #[test]
+    fn web2api_review_regression_fixes_dates_embed_split_driver_and_gemini_pin() {
+        // P2 #1: hyphenated date suffixes and leading-zero dates never outrank real versions.
+        assert_eq!(
+            select_best_web2api_neon(&[
+                "web2api/gemini-4-neon-thinking-2026-12-23".to_string(),
+                "web2api/gemini-5-neon-thinking".to_string(),
+            ])
+            .as_deref(),
+            Some("web2api/gemini-5-neon-thinking")
+        );
+        assert_eq!(
+            select_best_web2api_neon(&[
+                "web2api/gemini-4-neon-03-25".to_string(),
+                "web2api/gemini-4-neon-thinking".to_string(),
+            ])
+            .as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
+        );
+        assert_eq!(
+            select_best_web2api_neon(&[
+                "web2api/gemini-2.5-pro-exp-03-25".to_string(),
+                "web2api/gemini-4-carbon".to_string(),
+            ])
+            .as_deref(),
+            Some("web2api/gemini-4-carbon")
+        );
+
+        // P2 #2: embedding/embeddings models are excluded from review fallback.
+        assert_eq!(
+            select_best_web2api_neon(&[
+                "web2api/gemini-embedding-001".to_string(),
+                "web2api/gemini-embeddings-4".to_string(),
+            ]),
+            None
+        );
+
+        // P1 #1: split-driver unavailability degrades only the unavailable target, and
+        // legacy web2api/* verifier pin stays honored even when available=false.
+        let td = TestDir::new("split-drv");
+        let store = CatalogStore::new(Some(&td.0));
+        let mut split_cat = ModelCatalog::default();
+        merge_catalog_providers(
+            &mut split_cat,
+            vec![
+                DiscoveredProvider {
+                    driver_kind: "review-drv".to_string(),
+                    available: false,
+                    models: vec!["web2api/gemini-4-neon-thinking".to_string()],
+                    updated_at: now_secs(),
+                },
+                DiscoveredProvider {
+                    driver_kind: "opencode".to_string(),
+                    available: true,
+                    models: vec!["opencode-go/deepseek-v5-pro".to_string()],
+                    updated_at: now_secs(),
+                },
+            ],
+            false,
+        );
+        store.save(&split_cat).unwrap();
+
+        let mut split_ds = RoutingOverride::default();
+        split_ds.review_driver = Some("review-drv".to_string());
+        split_ds.cross_review = Some("deepseek".to_string());
+        let split_ds_plan =
+            resolve_routing_with_options("deep", "구현해줘", &split_ds, Some(&td.0), None, false);
+        assert_eq!(split_ds_plan.cross_review, "deepseek");
+        assert_eq!(split_ds_plan.review.provider, "deepseek");
+        assert_eq!(
+            split_ds_plan.review.model.as_deref(),
+            Some("opencode-go/deepseek-v5-pro")
+        );
+
+        let mut split_hybrid = RoutingOverride::default();
+        split_hybrid.review_driver = Some("review-drv".to_string());
+        let split_hybrid_plan = resolve_routing_with_options(
+            "deep",
+            "구현해줘",
+            &split_hybrid,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(split_hybrid_plan.cross_review, "hybrid");
+        assert_eq!(split_hybrid_plan.review.provider, "deepseek");
+        assert_eq!(
+            split_hybrid_plan.review.model.as_deref(),
+            Some("opencode-go/deepseek-v5-pro")
+        );
+
+        let mut split_w2a = RoutingOverride::default();
+        split_w2a.review_driver = Some("review-drv".to_string());
+        split_w2a.cross_review = Some("web2api".to_string());
+        let split_w2a_plan =
+            resolve_routing_with_options("deep", "구현해줘", &split_w2a, Some(&td.0), None, false);
+        assert_eq!(split_w2a_plan.cross_review, "gemini");
+        assert_eq!(split_w2a_plan.review.provider, "gemini");
+
+        split_w2a.deepseek_models.verifier = Some("web2api/gemini-4-neon-thinking".to_string());
+        let split_legacy_pin_plan =
+            resolve_routing_with_options("deep", "구현해줘", &split_w2a, Some(&td.0), None, false);
+        assert_eq!(split_legacy_pin_plan.cross_review, "web2api");
+        assert_eq!(split_legacy_pin_plan.review.provider, "web2api");
+        assert_eq!(split_legacy_pin_plan.review.source, "pin");
+        assert_eq!(
+            split_legacy_pin_plan.review.model.as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
+        );
+
+        // P2 #3: web2api-only OpenCode catalog uses Gemini workers (no search:'deepseek' spam)
+        // while keeping web2api review active.
+        let mut w2a_only_cat = ModelCatalog::default();
+        merge_catalog_providers(
+            &mut w2a_only_cat,
+            vec![DiscoveredProvider {
+                driver_kind: "opencode".to_string(),
+                available: true,
+                models: vec!["web2api/gemini-4-neon-thinking".to_string()],
+                updated_at: now_secs(),
+            }],
+            false,
+        );
+        store.save(&w2a_only_cat).unwrap();
+        let w2a_only_plan = resolve_routing_with_options(
+            "deep",
+            "1. src/a.rs\n2. src/b.rs\n구현해줘",
+            &RoutingOverride::default(),
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(w2a_only_plan.mode, EffectiveMode::Gemini);
+        assert_eq!(w2a_only_plan.review.provider, "web2api");
+        assert_eq!(
+            w2a_only_plan.review.model.as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
+        );
+        let deep_cls = Classification {
+            intent: "auto_swarm".to_string(),
+            category: "deep".to_string(),
+            read_only: false,
+            should_swarm: true,
+            should_boulder: true,
+            ultrawork: false,
+            estimated_slices: 2,
+            signals: vec![],
+            confidence: 0.9,
+        };
+        let w2a_msg = format_antigravity_directive(&deep_cls, &w2a_only_plan);
+        assert!(w2a_msg.contains("Gemini workers + web2api review"), "{}", w2a_msg);
+        assert!(!w2a_msg.contains("search:'deepseek'"), "{}", w2a_msg);
+
+        // P2 #4: review_model pinned to a gemini-* model is rendered by format_review_clause.
+        let mut gem_pin_ov = RoutingOverride::default();
+        gem_pin_ov.review_model = Some("gemini-4-neon-high".to_string());
+        let gem_pin_plan =
+            resolve_routing_with_options("deep", "구현해줘", &gem_pin_ov, Some(&td.0), None, false);
+        assert_eq!(gem_pin_plan.review.provider, "gemini");
+        assert_eq!(gem_pin_plan.review.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            format_review_clause(&gem_pin_plan),
+            "read-only @verifier (model:'gemini-4-neon-high')"
         );
     }
 }

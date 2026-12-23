@@ -3045,6 +3045,7 @@ fn dynamic_web2api_neon_review_routing_and_cli() {
     );
     assert!(ref_out.status.success());
     let ref_val: Value = serde_json::from_slice(&ref_out.stdout).unwrap();
+    assert_eq!(ref_val["resolved"]["mode"], "gemini");
     assert_eq!(ref_val["resolved"]["review"]["provider"], "web2api");
     assert_eq!(
         ref_val["resolved"]["review"]["model"],
