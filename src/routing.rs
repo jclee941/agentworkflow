@@ -624,7 +624,11 @@ impl ResolvedRouting {
         if is_codex {
             return match self.category.as_str() {
                 "deep" | "visual" | "ops" => "delegate_task",
-                _ if self.mode == EffectiveMode::DeepSeek => "delegate_task",
+                _ if self.mode == EffectiveMode::DeepSeek
+                    && self.category_provider != "gemini" =>
+                {
+                    "delegate_task"
+                }
                 _ => "single",
             };
         }
@@ -633,11 +637,16 @@ impl ResolvedRouting {
                 "deep" | "visual" | "ops" => "swarm",
                 _ => "single",
             },
-            EffectiveMode::DeepSeek => match self.category.as_str() {
-                "visual" if self.category_provider == "gemini" => "swarm",
-                "deep" | "ops" | "visual" => "delegate_task",
-                _ => "delegate_task",
-            },
+            EffectiveMode::DeepSeek => {
+                if self.category_provider == "gemini" {
+                    match self.category.as_str() {
+                        "deep" | "visual" | "ops" => "swarm",
+                        _ => "single",
+                    }
+                } else {
+                    "delegate_task"
+                }
+            }
             EffectiveMode::Hybrid => match self.category.as_str() {
                 "deep" | "ops" | "visual" => match self.category_provider.as_str() {
                     "deepseek" => "delegate_task",
@@ -2386,5 +2395,73 @@ mod tests {
             );
             assert!(!msg.contains("isolation:'worktree'"), "{}", msg);
         }
+    }
+
+    #[test]
+    fn deepseek_mode_gemini_category_overrides_align_route_label() {
+        let td = TestDir::new("ds-gem-cat");
+        let mut ov = RoutingOverride::default();
+        ov.mode = Some("deepseek".to_string());
+        ov.category_providers.ops = Some("gemini".to_string());
+        ov.category_providers.quick = Some("gemini".to_string());
+
+        let ops_plan = resolve_routing_with_options(
+            "ops",
+            "배포 파이프라인과 훅 설정 정리해줘",
+            &ov,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(ops_plan.mode, EffectiveMode::DeepSeek);
+        assert_eq!(ops_plan.category_provider, "gemini");
+        assert_eq!(ops_plan.category_route_label(false), "swarm");
+        let ops_cls = Classification {
+            intent: "auto_swarm".to_string(),
+            category: "ops".to_string(),
+            read_only: false,
+            should_swarm: true,
+            should_boulder: true,
+            ultrawork: false,
+            estimated_slices: 2,
+            signals: vec![],
+            confidence: 0.9,
+        };
+        let ops_msg = format_antigravity_directive(&ops_cls, &ops_plan);
+        assert!(ops_msg.contains("category=ops route=swarm"), "{}", ops_msg);
+        assert!(ops_msg.contains("swarm(title)"), "{}", ops_msg);
+        assert!(!ops_msg.contains("route=delegate_task"), "{}", ops_msg);
+        assert!(!ops_msg.contains("isolation:'worktree'"), "{}", ops_msg);
+
+        let quick_plan = resolve_routing_with_options(
+            "quick",
+            "오타 정리해줘",
+            &ov,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(quick_plan.mode, EffectiveMode::DeepSeek);
+        assert_eq!(quick_plan.category_provider, "gemini");
+        assert_eq!(quick_plan.category_route_label(false), "single");
+        assert_eq!(quick_plan.category_route_label(true), "single");
+        let quick_cls = Classification {
+            intent: "boulder".to_string(),
+            category: "quick".to_string(),
+            read_only: false,
+            should_swarm: false,
+            should_boulder: true,
+            ultrawork: false,
+            estimated_slices: 1,
+            signals: vec![],
+            confidence: 0.8,
+        };
+        let quick_msg = format_antigravity_directive(&quick_cls, &quick_plan);
+        assert!(
+            quick_msg.contains("category=quick route=single"),
+            "{}",
+            quick_msg
+        );
+        assert!(!quick_msg.contains("isolation:'worktree'"), "{}", quick_msg);
     }
 }
