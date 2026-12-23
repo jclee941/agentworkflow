@@ -1244,96 +1244,8 @@ pub(crate) fn format_dirty_files_reason(dirty_files: &[&str], last_verification_
     }
 }
 
-pub(crate) fn build_category_hint(c: &Classification, is_codex: bool) -> String {
-    let route = match (c.category.as_str(), is_codex) {
-        ("deep" | "visual" | "ops", false) => "swarm",
-        ("deep" | "visual" | "ops", true) => "delegate_task",
-        ("research", _) => "read-only",
-        _ => "single",
-    };
-    format!("category={} route={}", c.category, route)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GeminiModelRecommendation {
-    pub worker: &'static str,
-    pub verifier: &'static str,
-}
-
-pub(crate) fn recommend_gemini_models(category: &str) -> GeminiModelRecommendation {
-    match category {
-        "quick" => GeminiModelRecommendation {
-            worker: "gemini-4-hydrogen-medium",
-            verifier: "gemini-4-neon-xhigh",
-        },
-        "research" => GeminiModelRecommendation {
-            worker: "gemini-4-hydrogen-high",
-            verifier: "gemini-4-neon-xhigh",
-        },
-        "ops" => GeminiModelRecommendation {
-            worker: "gemini-helium-medium",
-            verifier: "gemini-4-neon-xhigh",
-        },
-        "visual" => GeminiModelRecommendation {
-            worker: "gemini-helium-high",
-            verifier: "gemini-4-neon-xhigh",
-        },
-        "deep" => GeminiModelRecommendation {
-            worker: "gemini-4-neon-high",
-            verifier: "gemini-4-neon-xhigh",
-        },
-        _ => GeminiModelRecommendation {
-            worker: "gemini-helium-high",
-            verifier: "gemini-4-neon-xhigh",
-        },
-    }
-}
-
-fn format_gemini_swarm_models(category: &str) -> String {
-    if category == "deep" {
-        "writers [ordinary:'gemini-helium-high', deep:'gemini-4-neon-high', xhigh debug:'gemini-4-neon-xhigh', quick:'gemini-4-hydrogen-medium', research:'gemini-4-hydrogen-high'] + workspace:'inherit' @verifier [model:'gemini-4-neon-xhigh']".to_string()
-    } else {
-        let rec = recommend_gemini_models(category);
-        format!(
-            "writers [model:'{}'; complex:'gemini-4-neon-high'] + workspace:'inherit' @verifier [model:'{}']",
-            rec.worker, rec.verifier
-        )
-    }
-}
-
-fn build_pre_invocation_directive(c: &Classification) -> String {
-    let cat = build_category_hint(c, false);
-    match c.intent.as_str() {
-        "ultrawork" => {
-            let rec = recommend_gemini_models(&c.category);
-            let swarm_hint = if c.should_swarm {
-                format!(
-                    " (native swarm recommended: ~{} slices — swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill).",
-                    c.estimated_slices,
-                    format_gemini_swarm_models(&c.category)
-                )
-            } else {
-                ".".to_string()
-            };
-            format!(
-                "[agentworkflow:ultrawork] {} Autonomous completion active{} Verify edits with read-only @verifier (model:'{}') / tests before stopping (Gemini-only).",
-                cat, swarm_hint, rec.verifier
-            )
-        }
-        "auto_swarm" => format!(
-            "[agentworkflow:auto-swarm] {} Multi-slice task detected (~{} slices). Execute directly without /swarm: swarm(title) + non-overlapping workspace:'share' {}, park via swarm_wait, cherry-pick/merge commits before kill; Gemini-only; verify edits before stopping.",
-            cat,
-            c.estimated_slices,
-            format_gemini_swarm_models(&c.category)
-        ),
-        _ => {
-            let rec = recommend_gemini_models(&c.category);
-            format!(
-                "[agentworkflow:boulder] {} Structured multi-step task detected. Track milestones and verify edits (read-only @verifier with model:'{}' on multi-file changes; Gemini-only) before stopping.",
-                cat, rec.verifier
-            )
-        }
-    }
+fn build_pre_invocation_directive(c: &Classification, plan: &crate::routing::ResolvedRouting) -> String {
+    crate::routing::format_antigravity_directive(c, plan)
 }
 
 pub(crate) fn extract_shell_command_str<'a>(tool_name: &str, args: &'a Value) -> Option<&'a str> {
@@ -1534,7 +1446,13 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let directive = if classification.intent == "single" {
         template_hint
     } else {
-        let mut text = build_pre_invocation_directive(&classification);
+        let routing_plan = crate::routing::resolve_routing(
+            &classification.category,
+            &effective_input,
+            &cfg.routing,
+            state_dir,
+        );
+        let mut text = build_pre_invocation_directive(&classification, &routing_plan);
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
@@ -1649,6 +1567,13 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         .or_else(|| payload.get("result"))
         .or_else(|| payload.get("response"));
     let raw_args = tool_call.get("args");
+    let _ = crate::routing::maybe_update_catalog_from_tool_call(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        state_dir,
+    );
     let pr_event = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error);
     let issue_event = detect_issue_tool_call(tool_name, raw_args, tool_response, has_error);
     let swarm_event = detect_swarm_tool_call(tool_name, raw_args, tool_response, has_error);
@@ -2568,23 +2493,23 @@ mod tests {
     }
 
     #[test]
-    fn gemini_lineup_model_routing_all_categories() {
-        let cases = [
-            ("quick", "gemini-4-hydrogen-medium", "gemini-4-neon-xhigh"),
-            ("research", "gemini-4-hydrogen-high", "gemini-4-neon-xhigh"),
-            ("ops", "gemini-helium-medium", "gemini-4-neon-xhigh"),
-            ("visual", "gemini-helium-high", "gemini-4-neon-xhigh"),
-            ("deep", "gemini-4-neon-high", "gemini-4-neon-xhigh"),
-            ("unknown", "gemini-helium-high", "gemini-4-neon-xhigh"),
-        ];
-        for (cat, worker, verifier) in cases {
-            let rec = recommend_gemini_models(cat);
-            assert_eq!(rec.worker, worker, "category: {}", cat);
-            assert_eq!(rec.verifier, verifier, "category: {}", cat);
-        }
+    fn dynamic_routing_modes_catalog_and_overrides() {
+        let td = TestDir::new("dyn-routing");
+        let state_dir = td.0.join("state");
 
+        // 1. Explicit gemini mode preserves Gemini-only lineup with zero DeepSeek/delegate_task.
+        let mut gemini_ov = crate::routing::RoutingOverride::default();
+        gemini_ov.mode = Some("gemini".to_string());
         for cat in ["quick", "research", "ops", "visual", "deep"] {
-            let rec = recommend_gemini_models(cat);
+            let plan = crate::routing::resolve_routing_with_options(
+                cat,
+                "구현해줘",
+                &gemini_ov,
+                Some(&state_dir),
+                None,
+                false,
+            );
+            assert_eq!(plan.mode, crate::routing::EffectiveMode::Gemini);
             for intent in ["auto_swarm", "ultrawork", "boulder"] {
                 let c = Classification {
                     intent: intent.to_string(),
@@ -2597,26 +2522,9 @@ mod tests {
                     signals: vec![],
                     confidence: 0.9,
                 };
-                let msg = build_pre_invocation_directive(&c);
+                let msg = build_pre_invocation_directive(&c, &plan);
                 assert!(msg.contains("Gemini-only"), "{}/{}: {}", cat, intent, msg);
-                assert!(msg.contains(rec.verifier), "{}/{}: {}", cat, intent, msg);
-                if intent != "boulder" {
-                    assert!(msg.contains(rec.worker), "{}/{}: {}", cat, intent, msg);
-                }
-                if cat == "deep" && intent != "boulder" {
-                    for expected in [
-                        "gemini-helium-high",
-                        "gemini-4-neon-high",
-                        "gemini-4-neon-xhigh",
-                        "gemini-4-hydrogen-medium",
-                        "gemini-4-hydrogen-high",
-                    ] {
-                        assert!(msg.contains(expected), "{}/{}: {}", cat, intent, msg);
-                    }
-                }
-                if cat == "deep" && intent == "boulder" {
-                    assert!(msg.contains("gemini-4-neon-xhigh"), "msg: {}", msg);
-                }
+                assert!(msg.contains(&plan.gemini.verifier), "{}/{}: {}", cat, intent, msg);
                 for forbidden in [
                     "gemini-4-carbon-high",
                     "Codex",
@@ -2624,6 +2532,7 @@ mod tests {
                     "Claude",
                     "claude",
                     "delegate_task",
+                    "deepseek",
                     "agy-fast",
                 ] {
                     assert!(
@@ -2637,5 +2546,105 @@ mod tests {
                 }
             }
         }
+
+        // 2. Default hybrid with cold cache emits dynamic discovery hint (zero hardcoded DeepSeek version).
+        let cold_plan = crate::routing::resolve_routing_with_options(
+            "deep",
+            "1. src/a.rs\n2. src/b.rs\n구현해줘",
+            &crate::routing::RoutingOverride::default(),
+            Some(&state_dir),
+            None,
+            false,
+        );
+        assert_eq!(cold_plan.mode, crate::routing::EffectiveMode::Hybrid);
+        assert_eq!(cold_plan.deepseek.source, "discover");
+        let deep_cls = Classification {
+            intent: "auto_swarm".to_string(),
+            category: "deep".to_string(),
+            read_only: false,
+            should_swarm: true,
+            should_boulder: true,
+            ultrawork: false,
+            estimated_slices: 2,
+            signals: vec![],
+            confidence: 0.9,
+        };
+        let cold_msg = build_pre_invocation_directive(&deep_cls, &cold_plan);
+        assert!(cold_msg.contains("route=swarm+delegate_task"), "{}", cold_msg);
+        assert!(cold_msg.contains("orchestrator_capabilities(search:'deepseek')"), "{}", cold_msg);
+        assert!(!cold_msg.contains("deepseek-v4"), "must not hardcode stale version: {}", cold_msg);
+        assert!(!cold_msg.contains("Codex") && !cold_msg.contains("Claude"), "{}", cold_msg);
+
+        // 3. Cached catalog dynamically resolves newest versions without recompile.
+        let store = crate::routing::CatalogStore::new(Some(&state_dir));
+        let mut cat = crate::routing::ModelCatalog::default();
+        crate::routing::merge_catalog_providers(
+            &mut cat,
+            vec![crate::routing::DiscoveredProvider {
+                driver_kind: "opencode".to_string(),
+                available: true,
+                models: vec![
+                    "opencode-go/deepseek-v4-pro".to_string(),
+                    "opencode-go/deepseek-v5-pro".to_string(),
+                    "opencode-go/deepseek-v5.1-flash".to_string(),
+                ],
+                updated_at: crate::state::now_secs(),
+            }],
+            false,
+        );
+        store.save(&cat).unwrap();
+
+        let warm_plan = crate::routing::resolve_routing_with_options(
+            "deep",
+            "1. src/a.rs\n2. src/b.rs\n구현해줘",
+            &crate::routing::RoutingOverride::default(),
+            Some(&state_dir),
+            None,
+            false,
+        );
+        assert_eq!(warm_plan.deepseek.source, "catalog");
+        assert_eq!(
+            warm_plan.deepseek.deep_model.as_deref(),
+            Some("opencode-go/deepseek-v5-pro")
+        );
+        let warm_msg = build_pre_invocation_directive(&deep_cls, &warm_plan);
+        assert!(warm_msg.contains("opencode-go/deepseek-v5-pro"), "{}", warm_msg);
+        assert!(!warm_msg.contains("Codex") && !warm_msg.contains("Claude"), "{}", warm_msg);
+
+        // 4. Prompt overrides (DeepSeek-first & Gemini-only) and config disable switch.
+        let ds_plan = crate::routing::resolve_routing_with_options(
+            "deep",
+            "딥시크로 구현해줘",
+            &crate::routing::RoutingOverride::default(),
+            Some(&state_dir),
+            None,
+            false,
+        );
+        assert_eq!(ds_plan.mode, crate::routing::EffectiveMode::DeepSeek);
+        let ds_msg = build_pre_invocation_directive(&deep_cls, &ds_plan);
+        assert!(ds_msg.contains("DeepSeek-first"), "{}", ds_msg);
+        assert!(ds_msg.contains("route=delegate_task"), "{}", ds_msg);
+
+        let gem_override = crate::routing::resolve_routing_with_options(
+            "deep",
+            "제미나이만 써서 수정해줘",
+            &crate::routing::RoutingOverride::default(),
+            Some(&state_dir),
+            None,
+            false,
+        );
+        assert_eq!(gem_override.mode, crate::routing::EffectiveMode::Gemini);
+
+        let mut ds_off = crate::routing::RoutingOverride::default();
+        ds_off.deepseek_enabled = Some(false);
+        let off_plan = crate::routing::resolve_routing_with_options(
+            "deep",
+            "딥시크로 구현해줘",
+            &ds_off,
+            Some(&state_dir),
+            None,
+            false,
+        );
+        assert_eq!(off_plan.mode, crate::routing::EffectiveMode::Gemini);
     }
 }

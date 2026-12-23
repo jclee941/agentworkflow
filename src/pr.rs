@@ -8,6 +8,7 @@ use crate::state::{now_secs, truncate_chars};
 
 const MAX_URL_CHARS: usize = 512;
 const MAX_PROVIDER_CHARS: usize = 64;
+const MAX_MODEL_CHARS: usize = 128;
 const MAX_REPO_CHARS: usize = 160;
 const MAX_TASK_ID_CHARS: usize = 128;
 
@@ -38,6 +39,7 @@ pub struct PrTracking {
     /// `"" | "pending" | "approved" | "changes_requested"`
     pub review_status: String,
     pub review_provider: String,
+    pub review_model: String,
     pub review_task_id: String,
     pub auto_merge_enabled: bool,
     pub updated_at: f64,
@@ -69,10 +71,12 @@ pub enum PrToolEvent {
     },
     PeerReviewStarted {
         provider: String,
+        model: Option<String>,
         task_id: Option<String>,
     },
     PeerReviewCompleted {
         provider: String,
+        model: Option<String>,
         task_id: Option<String>,
         status: String,
     },
@@ -661,24 +665,80 @@ fn extract_optional_url(args: &Value) -> Option<String> {
         .map(|s| truncate_chars(s, MAX_URL_CHARS))
 }
 
-fn extract_provider(args: &Value) -> String {
+fn extract_model(args: &Value) -> String {
     let from_target = args
         .get("target")
         .and_then(|v| v.as_object())
         .and_then(|target| {
-            ["providerInstanceId", "provider_instance_id", "provider"]
-                .iter()
-                .find_map(|k| target.get(*k).and_then(|v| v.as_str()))
+            target
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         });
     let raw = from_target
         .or_else(|| {
-            ["providerInstanceId", "provider_instance_id", "provider"]
-                .iter()
-                .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+            args.get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
-        .unwrap_or("")
-        .trim();
-    truncate_chars(raw, MAX_PROVIDER_CHARS)
+        .unwrap_or("");
+    truncate_chars(raw, MAX_MODEL_CHARS)
+}
+
+fn infer_provider_from_model(model: &str) -> &'static str {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("opencode-go/")
+        || lower.starts_with("opencode/")
+        || lower.starts_with("web2api/")
+    {
+        "opencode"
+    } else if lower.starts_with("deepseek/") {
+        "deepseek"
+    } else if lower.starts_with("gemini-") {
+        "antigravity"
+    } else {
+        ""
+    }
+}
+
+fn extract_provider(args: &Value) -> String {
+    let keys = [
+        "providerInstanceId",
+        "provider_instance_id",
+        "driverKind",
+        "driver_kind",
+        "provider",
+    ];
+    let from_target = args
+        .get("target")
+        .and_then(|v| v.as_object())
+        .and_then(|target| {
+            keys.iter().find_map(|k| {
+                target
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        });
+    let raw = from_target
+        .or_else(|| {
+            keys.iter().find_map(|k| {
+                args.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .unwrap_or("");
+    if !raw.is_empty() {
+        return truncate_chars(raw, MAX_PROVIDER_CHARS);
+    }
+    let model = extract_model(args);
+    let inferred = infer_provider_from_model(&model);
+    truncate_chars(inferred, MAX_PROVIDER_CHARS)
 }
 
 /// Detect a PR lifecycle or cross-provider peer-review event from a completed tool call.
@@ -757,11 +817,21 @@ pub fn detect_pr_or_review_tool_call(
                     provider = extract_provider(r);
                 }
             }
+            let mut model = extract_model(args);
+            if model.is_empty() {
+                if let Some(ref r) = resp_obj {
+                    model = extract_model(r);
+                }
+            }
             let task_id = resp_obj
                 .as_ref()
                 .and_then(extract_task_id)
                 .or_else(|| extract_task_id(args));
-            Some(PrToolEvent::PeerReviewStarted { provider, task_id })
+            Some(PrToolEvent::PeerReviewStarted {
+                provider,
+                model: (!model.is_empty()).then_some(model),
+                task_id,
+            })
         }
         "task_status" => {
             let role = args
@@ -790,10 +860,18 @@ pub fn detect_pr_or_review_tool_call(
             if provider.is_empty() {
                 provider = extract_provider(args);
             }
+            let mut model = resp_obj
+                .as_ref()
+                .map(extract_model)
+                .unwrap_or_default();
+            if model.is_empty() {
+                model = extract_model(args);
+            }
             let task_id = extract_task_id(args)
                 .or_else(|| resp_obj.as_ref().and_then(extract_task_id));
             Some(PrToolEvent::PeerReviewCompleted {
                 provider,
+                model: (!model.is_empty()).then_some(model),
                 task_id,
                 status: status.to_string(),
             })
@@ -882,6 +960,7 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
             pr.auto_merge_enabled = false;
             pr.review_status.clear();
             pr.review_provider.clear();
+            pr.review_model.clear();
             pr.review_task_id.clear();
             if let Some(raw_url) = url {
                 let trimmed = raw_url.trim();
@@ -912,12 +991,20 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
             pr.state = "MERGED".to_string();
             pr.updated_at = now_secs();
         }
-        PrToolEvent::PeerReviewStarted { provider, task_id } => {
+        PrToolEvent::PeerReviewStarted {
+            provider,
+            model,
+            task_id,
+        } => {
             pr.review_status = "pending".to_string();
             let clean_provider = truncate_chars(provider.trim(), MAX_PROVIDER_CHARS);
             if !clean_provider.is_empty() {
                 pr.review_provider = clean_provider;
             }
+            pr.review_model = model
+                .as_deref()
+                .map(|s| truncate_chars(s.trim(), MAX_MODEL_CHARS))
+                .unwrap_or_default();
             pr.review_task_id = task_id
                 .as_deref()
                 .map(|s| truncate_chars(s.trim(), MAX_TASK_ID_CHARS))
@@ -926,6 +1013,7 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
         }
         PrToolEvent::PeerReviewCompleted {
             provider,
+            model,
             task_id,
             status,
         } => {
@@ -946,8 +1034,23 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
                 norm_status.to_string()
             };
             let clean_provider = truncate_chars(provider.trim(), MAX_PROVIDER_CHARS);
+            let provider_changed = !clean_provider.is_empty()
+                && !pr.review_provider.is_empty()
+                && !pr.review_provider.eq_ignore_ascii_case(&clean_provider);
             if !clean_provider.is_empty() {
                 pr.review_provider = clean_provider;
+            }
+            let incoming_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, MAX_MODEL_CHARS));
+            if norm_status == "none" {
+                pr.review_model.clear();
+            } else if let Some(clean_model) = incoming_model {
+                pr.review_model = clean_model;
+            } else if provider_changed {
+                pr.review_model.clear();
             }
             pr.updated_at = now_secs();
         }
@@ -1420,6 +1523,7 @@ mod tests {
             ),
             Some(PrToolEvent::PeerReviewStarted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("rev-42".to_string())
             })
         );
@@ -1435,6 +1539,7 @@ mod tests {
             ),
             Some(PrToolEvent::PeerReviewStarted {
                 provider: "antigravity".to_string(),
+                model: None,
                 task_id: None
             })
         );
@@ -1503,6 +1608,7 @@ mod tests {
             ),
             Some(PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("t1".to_string()),
                 status: "approved".to_string()
             })
@@ -1520,6 +1626,7 @@ mod tests {
             ),
             Some(PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("t1".to_string()),
                 status: "changes_requested".to_string()
             })
@@ -1559,6 +1666,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewStarted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("task-10".to_string()),
             },
         );
@@ -1571,6 +1679,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("task-other".to_string()),
                 status: "approved".to_string(),
             },
@@ -1580,6 +1689,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: None,
                 status: "approved".to_string(),
             },
@@ -1591,6 +1701,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "".to_string(),
+                model: None,
                 task_id: Some("task-10".to_string()),
                 status: "approved".to_string(),
             },
@@ -1701,6 +1812,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: None,
                 status: "pending".to_string(),
             },
@@ -1709,6 +1821,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: None,
                 status: "bogus".to_string(),
             },
@@ -1718,6 +1831,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: None,
                 status: "none".to_string(),
             },
@@ -1754,6 +1868,7 @@ mod tests {
             state: "OPEN".to_string(),
             review_status: "pending".to_string(),
             review_provider: "codex".to_string(),
+            review_model: String::new(),
             review_task_id: "t-7".to_string(),
             auto_merge_enabled: true,
             updated_at: 1.0,
@@ -1829,6 +1944,7 @@ mod tests {
             &mut pr,
             &PrToolEvent::PeerReviewStarted {
                 provider: long_provider,
+                model: None,
                 task_id: None,
             },
         );
@@ -1896,6 +2012,7 @@ mod tests {
             ),
             Some(PrToolEvent::PeerReviewCompleted {
                 provider: "codex".to_string(),
+                model: None,
                 task_id: Some("rev-9".to_string()),
                 status: "approved".to_string(),
             })
@@ -1910,6 +2027,145 @@ mod tests {
                 false,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn detect_deepseek_driver_kind_and_model_tracking() {
+        let started = detect_pr_or_review_tool_call(
+            "mcp_t3-code_delegate_task",
+            &json!({
+                "role": "review",
+                "target": {
+                    "driverKind": "opencode",
+                    "model": "opencode-go/deepseek-v4-pro"
+                }
+            }),
+            Some(&json!({"taskId": "rev-ds-1"})),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            started,
+            PrToolEvent::PeerReviewStarted {
+                provider: "opencode".to_string(),
+                model: Some("opencode-go/deepseek-v4-pro".to_string()),
+                task_id: Some("rev-ds-1".to_string()),
+            }
+        );
+
+        // Model-prefix inference when driverKind/providerInstanceId are omitted.
+        let inferred = detect_pr_or_review_tool_call(
+            "delegate_task",
+            &json!({
+                "role": "review",
+                "target": {"model": "opencode/deepseek-v4.1-flash"}
+            }),
+            Some(&json!({"taskId": "rev-ds-2"})),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            inferred,
+            PrToolEvent::PeerReviewStarted {
+                provider: "opencode".to_string(),
+                model: Some("opencode/deepseek-v4.1-flash".to_string()),
+                task_id: Some("rev-ds-2".to_string()),
+            }
+        );
+
+        let mut pr = PrTracking::default();
+        apply_pr_event(&mut pr, &started);
+        assert_eq!(pr.review_provider, "opencode");
+        assert_eq!(pr.review_model, "opencode-go/deepseek-v4-pro");
+        assert_eq!(pr.review_task_id, "rev-ds-1");
+
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PeerReviewCompleted {
+                provider: String::new(),
+                model: None,
+                task_id: Some("rev-ds-1".to_string()),
+                status: "approved".to_string(),
+            },
+        );
+        assert_eq!(pr.review_status, "approved");
+        assert_eq!(pr.review_provider, "opencode");
+        assert_eq!(pr.review_model, "opencode-go/deepseek-v4-pro");
+
+        apply_pr_event(&mut pr, &PrToolEvent::PrCreated { url: None });
+        assert_eq!(pr.review_model, "");
+
+        // Empty providerInstanceId must NOT shadow driverKind or model inference.
+        let non_shadowed = detect_pr_or_review_tool_call(
+            "delegate_task",
+            &json!({
+                "role": "review",
+                "target": {
+                    "providerInstanceId": "",
+                    "driverKind": "opencode",
+                    "model": "   "
+                }
+            }),
+            Some(&json!({"taskId": "rev-ds-3", "model": "opencode-go/deepseek-v4-pro"})),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            non_shadowed,
+            PrToolEvent::PeerReviewStarted {
+                provider: "opencode".to_string(),
+                model: Some("opencode-go/deepseek-v4-pro".to_string()),
+                task_id: Some("rev-ds-3".to_string()),
+            }
+        );
+
+        // Provider switch without model or status=none clears stale review_model.
+        apply_pr_event(&mut pr, &non_shadowed);
+        assert_eq!(pr.review_model, "opencode-go/deepseek-v4-pro");
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PeerReviewCompleted {
+                provider: "antigravity".to_string(),
+                model: None,
+                task_id: Some("rev-ds-3".to_string()),
+                status: "approved".to_string(),
+            },
+        );
+        assert_eq!(pr.review_provider, "antigravity");
+        assert_eq!(pr.review_model, "");
+
+        apply_pr_event(&mut pr, &non_shadowed);
+        assert_eq!(pr.review_model, "opencode-go/deepseek-v4-pro");
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PeerReviewCompleted {
+                provider: "opencode".to_string(),
+                model: None,
+                task_id: Some("rev-ds-3".to_string()),
+                status: "none".to_string(),
+            },
+        );
+        assert_eq!(pr.review_model, "");
+
+        // web2api/* prefix infers opencode provider for subagent PR reviews.
+        let web2api_ev = detect_pr_or_review_tool_call(
+            "delegate_task",
+            &json!({
+                "role": "review",
+                "target": {"model": "web2api/gemini-4-neon"}
+            }),
+            Some(&json!({"taskId": "rev-w2a-1"})),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            web2api_ev,
+            PrToolEvent::PeerReviewStarted {
+                provider: "opencode".to_string(),
+                model: Some("web2api/gemini-4-neon".to_string()),
+                task_id: Some("rev-w2a-1".to_string()),
+            }
         );
     }
 }

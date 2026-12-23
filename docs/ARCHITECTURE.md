@@ -59,13 +59,14 @@ agentworkflow/
 │   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
 │   ├── github.rs                      # GitHub 이슈·프로젝트 보드 추적, Closes #<n> 추출, .github/ 템플릿 탐색
 │   ├── swarm.rs                       # Swarm/Worktree 원장, 착지·검증 게이트, 소유권 충돌 감지, 반복 차단 에스컬레이션
+│   ├── routing.rs                     # Gemini+OpenCode DeepSeek 동적 모델 탐색·버전 랭킹·계층 설정·디렉티브 포맷터
 │   ├── hooks.rs                       # 엄격 protojson 핸들러 및 set -o pipefail 검증 파서(final_clause_verification_segments)
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
-│   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적
-│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처
+│   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적 (`review_model` 포함)
+│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (`routing` 포함)
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
-│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/swarm/pr/stats/hook/install CLI
+│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/swarm/routing/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
@@ -88,3 +89,7 @@ agentworkflow/
 - **Phase 6 (Zero-Skill Swarm Ledger & Rules, 완료)**:
   - `plugin/rules/AGENTS.md`: Antigravity 플러그인 공식 자동 로드 규칙으로 스킬 호출 없이 Turn 1 네이티브 `swarm`·크로스 프로바이더 리뷰·완주 프로토콜 활성화.
   - `swarm.rs` / `agentwf swarm status|clear`: `share`/`branch` 미착지 워커 차단, `VERDICT: FAIL` 차단 및 `require_swarm_verifier`, 소유권 경로 충돌 경고, Turn 1 `fullyIdle=false` 비동기 대기 허용, 동일 차단 `>=2x` 에스컬레이션(`monitor`/`narrator` 헬퍼 제외).
+- **Phase 7 (Dynamic Multi-Provider Routing — Gemini + DeepSeek via OpenCode, 완료)**:
+  - `routing.rs` / `agentwf routing status|refresh|set|clear-cache`: 전역(`~/.config/agentworkflow/routing.json`)·프로젝트(`.agentworkflow.json` `routing`)·환경변수(`AGENTWORKFLOW_ROUTING_MODE`, `AGENTWORKFLOW_DEEPSEEK_ENABLED`) 계층 설정과 `_models_cache.json` 동적 모델 카탈로그(fail-open, 훅 경로 서브프로세스 0회).
+  - `PostToolUse`가 `orchestrator_capabilities` 응답(부분 `search`/`omittedModels` 병합 보존)을 자동 캐시하며, `parse_model_version` 기반 버전/티어 랭킹으로 최신 DeepSeek pro/flash 모델을 하드코딩 없이 선택하고 미가용 시 Gemini로 안전하게 폴백합니다.
+  - `pr.rs` / `swarm.rs`가 `delegate_task`의 `driverKind` / 모델 접두사 기반 프로바이더 추론과 `review_model` · `DelegatedChild.model`을 추적합니다.

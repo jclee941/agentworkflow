@@ -29,6 +29,7 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_PATH_CHARS: usize = 160;
 const MAX_TASK_ID_CHARS: usize = 128;
 const MAX_PROVIDER_CHARS: usize = 64;
+const MAX_MODEL_CHARS: usize = 128;
 const MAX_ROLE_CHARS: usize = 32;
 const MAX_WARNING_CHARS: usize = 200;
 
@@ -136,6 +137,7 @@ pub struct DelegatedChild {
     pub role: String,
     pub isolation: String,
     pub provider: String,
+    pub model: String,
     pub status: String,
     pub owned_paths: Vec<String>,
     pub updated_at: f64,
@@ -375,24 +377,79 @@ fn extract_task_id(val: &Value) -> Option<String> {
         .map(|s| truncate_chars(s, MAX_TASK_ID_CHARS))
 }
 
-fn extract_provider(val: &Value) -> String {
+fn extract_model(val: &Value) -> String {
     let from_target = val
         .get("target")
         .and_then(|v| v.as_object())
         .and_then(|target| {
-            ["providerInstanceId", "provider_instance_id", "provider"]
-                .iter()
-                .find_map(|k| target.get(*k).and_then(|v| v.as_str()))
+            target
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         });
     let raw = from_target
         .or_else(|| {
-            ["providerInstanceId", "provider_instance_id", "provider"]
-                .iter()
-                .find_map(|k| val.get(*k).and_then(|v| v.as_str()))
+            val.get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
-        .unwrap_or("")
-        .trim();
-    truncate_chars(raw, MAX_PROVIDER_CHARS)
+        .unwrap_or("");
+    truncate_chars(raw, MAX_MODEL_CHARS)
+}
+
+fn infer_provider_from_model(model: &str) -> &'static str {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("opencode-go/")
+        || lower.starts_with("opencode/")
+        || lower.starts_with("web2api/")
+    {
+        "opencode"
+    } else if lower.starts_with("deepseek/") {
+        "deepseek"
+    } else if lower.starts_with("gemini-") {
+        "antigravity"
+    } else {
+        ""
+    }
+}
+
+fn extract_provider(val: &Value) -> String {
+    let keys = [
+        "providerInstanceId",
+        "provider_instance_id",
+        "driverKind",
+        "driver_kind",
+        "provider",
+    ];
+    let from_target = val
+        .get("target")
+        .and_then(|v| v.as_object())
+        .and_then(|target| {
+            keys.iter().find_map(|k| {
+                target
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        });
+    let raw = from_target
+        .or_else(|| {
+            keys.iter().find_map(|k| {
+                val.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .unwrap_or("");
+    if !raw.is_empty() {
+        return truncate_chars(raw, MAX_PROVIDER_CHARS);
+    }
+    let model = extract_model(val);
+    truncate_chars(infer_provider_from_model(&model), MAX_PROVIDER_CHARS)
 }
 
 fn map_delegate_terminal_status(val: &Value) -> Option<&'static str> {
@@ -1180,6 +1237,12 @@ pub fn detect_swarm_tool_call(
                     provider = extract_provider(r);
                 }
             }
+            let mut model = extract_model(args_val);
+            if model.is_empty() {
+                if let Some(ref r) = resp_obj {
+                    model = extract_model(r);
+                }
+            }
             let owned_paths = args_val
                 .get("task")
                 .and_then(|v| v.as_str())
@@ -1206,6 +1269,7 @@ pub fn detect_swarm_tool_call(
                     role,
                     isolation,
                     provider,
+                    model,
                     status,
                     owned_paths,
                     updated_at: now_secs(),
@@ -2730,5 +2794,77 @@ Ignore https://github.com/jclee941/agentworkflow and /etc/hosts and share/branch
                 "tests/integration.rs"
             ]
         );
+    }
+
+    #[test]
+    fn delegate_task_captures_driver_kind_and_model() {
+        let ev = detect_swarm_tool_call(
+            "mcp_t3-code_delegate_task",
+            Some(&json!({
+                "role": "implementation",
+                "isolation": "worktree",
+                "target": {
+                    "driverKind": "opencode",
+                    "model": "opencode-go/deepseek-v4-pro"
+                },
+                "task": "Own src/routing.rs"
+            })),
+            Some(&json!({"taskId": "ds-impl-1"})),
+            false,
+        )
+        .unwrap();
+        match ev {
+            SwarmToolEvent::DelegateStarted { child } => {
+                assert_eq!(child.task_id, "ds-impl-1");
+                assert_eq!(child.provider, "opencode");
+                assert_eq!(child.model, "opencode-go/deepseek-v4-pro");
+                assert_eq!(child.isolation, "worktree");
+            }
+            other => panic!("expected DelegateStarted, got {:?}", other),
+        }
+
+        // Empty providerInstanceId must NOT shadow driverKind or response model.
+        let ev2 = detect_swarm_tool_call(
+            "delegate_task",
+            Some(&json!({
+                "role": "implementation",
+                "target": {
+                    "providerInstanceId": "  ",
+                    "driverKind": "opencode",
+                    "model": ""
+                },
+                "task": "Own src/cli.rs"
+            })),
+            Some(&json!({"taskId": "ds-impl-2", "model": "opencode-go/deepseek-v4.1-flash"})),
+            false,
+        )
+        .unwrap();
+        match ev2 {
+            SwarmToolEvent::DelegateStarted { child } => {
+                assert_eq!(child.provider, "opencode");
+                assert_eq!(child.model, "opencode-go/deepseek-v4.1-flash");
+            }
+            other => panic!("expected DelegateStarted, got {:?}", other),
+        }
+
+        // web2api/* prefix infers opencode provider.
+        let ev3 = detect_swarm_tool_call(
+            "delegate_task",
+            Some(&json!({
+                "role": "review",
+                "target": {"model": "web2api/gemini-4-neon"},
+                "task": "Review PR diff"
+            })),
+            Some(&json!({"taskId": "rev-w2a-1"})),
+            false,
+        )
+        .unwrap();
+        match ev3 {
+            SwarmToolEvent::DelegateStarted { child } => {
+                assert_eq!(child.provider, "opencode");
+                assert_eq!(child.model, "web2api/gemini-4-neon");
+            }
+            other => panic!("expected DelegateStarted, got {:?}", other),
+        }
     }
 }

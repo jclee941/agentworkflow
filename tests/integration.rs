@@ -5,6 +5,7 @@ use agentworkflow::github::ISSUE_TOOL_NAMES;
 use agentworkflow::hooks::{validate_hook_output, EDIT_TOOL_NAMES, VERIFY_TOOL_NAMES};
 use agentworkflow::install::CODEX_POST_TOOL_MATCHER;
 use agentworkflow::pr::PR_TOOL_NAMES;
+use agentworkflow::routing::ROUTING_TOOL_NAMES;
 use agentworkflow::swarm::SWARM_TOOL_NAMES;
 use std::collections::BTreeSet;
 use serde_json::{json, Value};
@@ -50,6 +51,10 @@ fn run_bin(args: &[&str], state_dir: &PathBuf, fake_home: &PathBuf, stdin_text: 
     cmd.args(args)
         .env("HOME", fake_home)
         .env("AGENTWORKFLOW_STATE_DIR", state_dir)
+        .env_remove("AGENTWORKFLOW_ROUTING_MODE")
+        .env_remove("AGENTWORKFLOW_DEEPSEEK_ENABLED")
+        .env_remove("AGENTWORKFLOW_ROUTING_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin_text.is_some() {
@@ -834,6 +839,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
         .chain(PR_TOOL_NAMES.iter())
         .chain(ISSUE_TOOL_NAMES.iter())
         .chain(SWARM_TOOL_NAMES.iter())
+        .chain(ROUTING_TOOL_NAMES.iter())
         .copied()
         .collect();
     assert_eq!(matcher_set, expected_set, "PostToolUse matcher must exactly match handler tool lists");
@@ -1261,7 +1267,7 @@ fn issue_cli_templates_injection_and_gate() {
     assert_eq!(tpl_json["pr_headings"], json!(["요약", "검증"]));
     assert_eq!(tpl_json["issue_templates"][0]["labels"], json!(["bug", "P2"]));
 
-    // PreInvocation(0) includes category + swarm routing + [github] template hint (no Claude/OpenCode).
+    // PreInvocation(0) includes category + hybrid swarm/DeepSeek routing + [github] template hint (no Claude/Codex).
     let pre_out = run_bin(
         &["hook", "PreInvocation"],
         &state_dir,
@@ -1284,9 +1290,10 @@ fn issue_cli_templates_injection_and_gate() {
         .unwrap();
     assert!(msg.contains("category="), "msg: {}", msg);
     assert!(msg.contains("swarm"), "msg: {}", msg);
+    assert!(msg.contains("opencode"), "msg: {}", msg);
     assert!(msg.contains("[github]"), "msg: {}", msg);
     assert!(!msg.to_ascii_lowercase().contains("claude"));
-    assert!(!msg.to_ascii_lowercase().contains("opencode"));
+    assert!(!msg.to_ascii_lowercase().contains("codex"));
 
     // Codex UserPromptSubmit injects delegate_task + [github].
     let codex_up = run_bin(
@@ -1618,30 +1625,67 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         "gemini-4-neon-xhigh",
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-high",
-        "Gemini-only",
+        "Hybrid Gemini+DeepSeek routing",
+        "delegate_task",
+        "opencode",
+        "orchestrator_capabilities(search:'deepseek')",
     ] {
         assert!(agy_msg.contains(expected), "missing {} in msg: {}", expected, agy_msg);
     }
     assert!(!agy_msg.contains("gemini-4-carbon-high"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("Codex"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("Claude"), "msg: {}", agy_msg);
-    assert!(!agy_msg.contains("delegate_task"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("auto-swarm skill"), "msg: {}", agy_msg);
     assert!(!agy_msg.contains("agy-fast"), "msg: {}", agy_msg);
 
-    // Category-specific Gemini lineup routing checks (visual, ops).
-    for (cid_cat, prompt, expected_worker, expected_verifier) in [
+    // Explicit mode=gemini preserves Gemini-only output with zero DeepSeek/delegate_task.
+    fs::write(
+        repo.join(".agentworkflow.json"),
+        r#"{"routing":{"mode":"gemini"}}"#,
+    )
+    .unwrap();
+    let gem_only_out = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-zero-gem",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let gem_only_msg = serde_json::from_slice::<Value>(&gem_only_out.stdout).unwrap()["injectSteps"]
+        [0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(gem_only_msg.contains("Gemini-only"), "msg: {}", gem_only_msg);
+    assert!(!gem_only_msg.contains("delegate_task"), "msg: {}", gem_only_msg);
+    assert!(!gem_only_msg.to_ascii_lowercase().contains("deepseek"), "msg: {}", gem_only_msg);
+    assert!(!gem_only_msg.to_ascii_lowercase().contains("opencode"), "msg: {}", gem_only_msg);
+    assert!(!gem_only_msg.contains("Codex") && !gem_only_msg.contains("Claude"), "msg: {}", gem_only_msg);
+    fs::remove_file(repo.join(".agentworkflow.json")).unwrap();
+
+    // Category-specific Gemini lineup routing checks (visual, ops) under hybrid default.
+    for (cid_cat, prompt, expected_worker, expected_verifier, expect_route) in [
         (
             "c-zero-vis",
             "UI 버튼 컴포넌트와 모달 레이아웃 병렬로 수정해줘",
             "gemini-helium-high",
             "gemini-4-neon-xhigh",
+            "route=swarm",
         ),
         (
             "c-zero-ops",
             "도커 설정과 CI 배포 워크플로우 병렬로 수정해줘",
             "gemini-helium-medium",
             "gemini-4-neon-xhigh",
+            "route=swarm+delegate_task",
         ),
     ] {
         let out = run_bin(
@@ -1666,7 +1710,14 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
             .to_string();
         assert!(msg.contains(expected_worker), "{}: {}", cid_cat, msg);
         assert!(msg.contains(expected_verifier), "{}: {}", cid_cat, msg);
-        assert!(msg.contains("Gemini-only"), "{}: {}", cid_cat, msg);
+        assert!(msg.contains(expect_route), "{}: {}", cid_cat, msg);
+        if cid_cat == "c-zero-vis" {
+            assert!(
+                !msg.contains("isolation:'worktree'"),
+                "visual default should not recommend DeepSeek worktree writer: {}",
+                msg
+            );
+        }
         assert!(!msg.contains("gemini-4-carbon-high"), "{}: {}", cid_cat, msg);
         assert!(!msg.contains("Codex") && !msg.contains("Claude"), "{}: {}", cid_cat, msg);
     }
@@ -1690,7 +1741,8 @@ fn swarm_zero_skill_directives_lifecycle_verifier_overlap_and_escalation() {
         .unwrap()
         .to_string();
     assert!(codex_msg.contains("spawn_agent"), "msg: {}", codex_msg);
-    assert!(codex_msg.contains("delegate_task(role:'review')"), "msg: {}", codex_msg);
+    assert!(codex_msg.contains("delegate_task(role:'review'"), "msg: {}", codex_msg);
+    assert!(codex_msg.contains("opencode"), "msg: {}", codex_msg);
     assert!(!codex_msg.contains("auto-swarm skill"), "msg: {}", codex_msg);
 
     // 2. Full swarm lifecycle: add share writer + monitor helper -> Turn 1 Stop(fullyIdle=false) allowed!
@@ -2424,4 +2476,402 @@ fn t3_code_wrapper_stripping_and_unified_state_dir() {
     )
     .unwrap();
     assert!(s_verified["state"]["dirty_files"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
+    let td = TempDir::new("dyn-ds-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // 1. Cold cache emits dynamic discovery hint (never hardcoded stale DeepSeek version).
+    let cold_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-cold",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let cold_msg = serde_json::from_slice::<Value>(&cold_pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cold_msg.contains("orchestrator_capabilities(search:'deepseek')"),
+        "cold_msg: {}",
+        cold_msg
+    );
+    assert!(!cold_msg.contains("deepseek-v4"), "cold_msg: {}", cold_msg);
+
+    // 2. PostToolUse observing orchestrator_capabilities auto-populates _models_cache.json
+    //    and dynamically promotes future DeepSeek v5 models.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-cold",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_orchestrator_capabilities",
+                    "args": {"search": "deepseek"}
+                },
+                "toolResult": {
+                    "providers": [
+                        {
+                            "driverKind": "opencode",
+                            "canRunChildTask": true,
+                            "models": [
+                                {"id": "opencode-go/deepseek-v4-pro"},
+                                {"id": "opencode-go/deepseek-v5-pro"},
+                                {"id": "opencode-go/deepseek-v5.1-flash"}
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let warm_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-warm",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let warm_msg = serde_json::from_slice::<Value>(&warm_pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(warm_msg.contains("opencode-go/deepseek-v5-pro"), "warm_msg: {}", warm_msg);
+    assert!(!warm_msg.contains("Codex") && !warm_msg.contains("Claude"), "warm_msg: {}", warm_msg);
+
+    // 3. `routing refresh --opencode-bin` probes fake opencode binary and updates status.
+    let fake_opencode = td.0.join("fake-opencode");
+    fs::write(
+        &fake_opencode,
+        "#!/bin/sh\nprintf 'opencode-go/deepseek-v6-pro\\nopencode-go/deepseek-v6.1-flash\\n'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ref_out = run_bin(
+        &[
+            "routing",
+            "refresh",
+            "--opencode-bin",
+            fake_opencode.to_str().unwrap(),
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(
+        ref_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    let st_out = run_bin(
+        &["routing", "status", "--cwd", &ws, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(st_out.status.success());
+    let st_val: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_val["resolved"]["deepseek"]["deep_model"], "opencode-go/deepseek-v6-pro");
+    assert_eq!(
+        st_val["resolved"]["deepseek"]["fast_model"],
+        "opencode-go/deepseek-v6.1-flash"
+    );
+
+    // 4. `routing set` toggles global mode; project `.agentworkflow.json` overrides global;
+    //    per-turn prompt overrides dynamically.
+    assert!(run_bin(
+        &["routing", "set", "--mode", "deepseek"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let ds_mode_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-mode",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let ds_mode_msg = serde_json::from_slice::<Value>(&ds_mode_pre.stdout).unwrap()["injectSteps"]
+        [0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ds_mode_msg.contains("DeepSeek-first"), "{}", ds_mode_msg);
+    assert!(ds_mode_msg.contains("opencode-go/deepseek-v6-pro"), "{}", ds_mode_msg);
+
+    // Project override beats global mode.
+    fs::write(
+        repo.join(".agentworkflow.json"),
+        r#"{"routing":{"mode":"gemini"}}"#,
+    )
+    .unwrap();
+    let proj_neutral_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-proj-neutral",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let proj_neutral_msg =
+        serde_json::from_slice::<Value>(&proj_neutral_pre.stdout).unwrap()["injectSteps"][0]
+            ["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(
+        proj_neutral_msg.contains("Gemini-only"),
+        "project mode=gemini must override global mode=deepseek: {}",
+        proj_neutral_msg
+    );
+
+    let proj_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-proj",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "딥시크로 src/a.rs와 src/b.rs 구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let proj_msg = serde_json::from_slice::<Value>(&proj_pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(proj_msg.contains("DeepSeek-first"), "prompt override should win over mode=gemini: {}", proj_msg);
+
+    assert!(run_bin(
+        &["routing", "set", "--deepseek", "false"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    fs::remove_file(repo.join(".agentworkflow.json")).unwrap();
+    let off_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-off",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "딥시크로 src/a.rs와 src/b.rs 구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let off_msg = serde_json::from_slice::<Value>(&off_pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(off_msg.contains("Gemini-only"), "deepseek=false must force Gemini-only: {}", off_msg);
+
+    // 5. PostToolUse delegate_task tracking records driverKind="opencode" and model in swarm & pr.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ds-track",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_delegate_task",
+                    "args": {
+                        "role": "review",
+                        "isolation": "worktree",
+                        "target": {
+                            "driverKind": "opencode",
+                            "model": "opencode-go/deepseek-v6-pro"
+                        },
+                        "task": "Review src/routing.rs"
+                    }
+                },
+                "toolResult": {"taskId": "rev-ds-6"}
+            })
+            .to_string(),
+        ),
+    );
+    let sw_val: Value = serde_json::from_slice(
+        &run_bin(&["swarm", "status", "-c", "c-ds-track", "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(sw_val["swarm"]["delegates"][0]["provider"], "opencode");
+    assert_eq!(
+        sw_val["swarm"]["delegates"][0]["model"],
+        "opencode-go/deepseek-v6-pro"
+    );
+    let pr_val: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-ds-track", "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(pr_val["pr"]["review_provider"], "opencode");
+    assert_eq!(pr_val["pr"]["review_model"], "opencode-go/deepseek-v6-pro");
+
+    // 6. `routing refresh --from-capabilities -` reads stdin cleanly and updates cache.
+    let stdin_caps = json!({
+        "providers": [
+            {
+                "driverKind": "opencode",
+                "canRunChildTask": true,
+                "models": [
+                    {"id": "opencode-go/deepseek-v7-pro"},
+                    {"id": "opencode-go/deepseek-v7.1-flash"}
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let stdin_ref = run_bin(
+        &["routing", "refresh", "--from-capabilities", "-", "--json"],
+        &state_dir,
+        &fake_home,
+        Some(&stdin_caps),
+    );
+    assert!(
+        stdin_ref.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&stdin_ref.stderr)
+    );
+    let stdin_val: Value = serde_json::from_slice(&stdin_ref.stdout).unwrap();
+    assert_eq!(
+        stdin_val["resolved"]["deepseek"]["deep_model"],
+        "opencode-go/deepseek-v7-pro"
+    );
+
+    // 7. `routing set` refuses to overwrite corrupt routing.json (exit 1).
+    let corrupt_cfg = td.0.join("corrupt-routing.json");
+    fs::write(&corrupt_cfg, "{broken").unwrap();
+    let bad_set = run_bin(
+        &[
+            "routing",
+            "set",
+            "--mode",
+            "deepseek",
+            "--config",
+            corrupt_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert_eq!(bad_set.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&corrupt_cfg).unwrap(), "{broken");
+
+    // 8. `pr review --model` updates and clears stale review_model on provider switch / none.
+    assert!(run_bin(
+        &[
+            "pr",
+            "review",
+            "-c",
+            "c-ds-track",
+            "--provider",
+            "antigravity",
+            "--status",
+            "approved",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let pr_switched: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", "c-ds-track", "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(pr_switched["pr"]["review_provider"], "antigravity");
+    assert_eq!(pr_switched["pr"]["review_model"], "");
+
+    // 9. clear-cache removes _models_cache.json; invalid routing CLI flags exit 2.
+    assert!(run_bin(&["routing", "clear-cache"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    assert!(!state_dir.join("_models_cache.json").exists());
+
+    for bad in [
+        vec!["routing"],
+        vec!["routing", "bogus"],
+        vec!["routing", "status", "--category", "invalid"],
+        vec!["routing", "set"],
+        vec!["routing", "set", "--mode", "invalid"],
+        vec!["routing", "set", "--deepseek", "maybe"],
+        vec!["routing", "clear-cache", "extra"],
+    ] {
+        assert_eq!(
+            run_bin(&bad, &state_dir, &fake_home, None).status.code(),
+            Some(2),
+            "expected exit 2 for {:?}",
+            bad
+        );
+    }
 }
