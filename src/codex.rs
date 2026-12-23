@@ -1471,6 +1471,16 @@ mod tests {
         );
         let ctx = build_prompt_directive(&cls, &plan);
         assert!(ctx.contains("opencode-go/deepseek-v4-pro"), "ctx: {}", ctx);
+        assert!(
+            !ctx.contains("DeepSeek delegate_task(role:'review'"),
+            "DeepSeek must never be recommended for review: {}",
+            ctx
+        );
+        assert!(
+            ctx.contains("Run Antigravity delegate_task(role:'review')"),
+            "ctx: {}",
+            ctx
+        );
     }
 
     #[test]

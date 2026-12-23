@@ -97,7 +97,7 @@ fn print_usage() {
            swarm    clear -c ID\n  \
            routing  status [--cwd DIR] [--category CAT] [--prompt TEXT] [--json]\n  \
            routing  refresh [--from-capabilities FILE|-] [--opencode-bin PATH] [--json]\n  \
-           routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--deepseek-verifier MODEL] [--gemini-verifier MODEL] [--cross-review hybrid|web2api|gemini|deepseek] [--review-driver NAME] [--review-instance ID] [--review-model MODEL] [--clear-pins] [--config PATH]\n  \
+           routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--gemini-verifier MODEL] [--cross-review web2api|gemini] [--review-driver NAME] [--review-instance ID] [--review-model MODEL] [--clear-pins] [--config PATH]\n  \
            routing  clear-cache\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
@@ -1977,7 +1977,7 @@ fn cmd_routing_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         resolved.gemini.verifier
     );
     println!(
-        "DeepSeek ({}): driver={} instance={} deep={} fast={} verifier={} available={:?} stale={}",
+        "DeepSeek ({}): driver={} instance={} deep={} fast={} available={:?} stale={}",
         resolved.deepseek.source,
         resolved.deepseek.driver_kind,
         resolved
@@ -1987,7 +1987,6 @@ fn cmd_routing_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             .unwrap_or("-"),
         resolved.deepseek.deep_model.as_deref().unwrap_or("-"),
         resolved.deepseek.fast_model.as_deref().unwrap_or("-"),
-        resolved.deepseek.verifier_model.as_deref().unwrap_or("-"),
         resolved.deepseek.catalog_available,
         resolved.deepseek.catalog_stale
     );
@@ -2151,10 +2150,9 @@ fn cmd_routing_refresh(args: &[String], state_dir: Option<&Path>) -> i32 {
             );
         }
         println!(
-            "Resolved DeepSeek: deep={} fast={} verifier={}",
+            "Resolved DeepSeek: deep={} fast={}",
             resolved.deepseek.deep_model.as_deref().unwrap_or("-"),
-            resolved.deepseek.fast_model.as_deref().unwrap_or("-"),
-            resolved.deepseek.verifier_model.as_deref().unwrap_or("-")
+            resolved.deepseek.fast_model.as_deref().unwrap_or("-")
         );
         println!(
             "Resolved Review: provider={} model={}",
@@ -2172,7 +2170,6 @@ fn cmd_routing_set(args: &[String]) -> i32 {
     let mut deepseek_instance: Option<String> = None;
     let mut deepseek_deep: Option<String> = None;
     let mut deepseek_fast: Option<String> = None;
-    let mut deepseek_verifier: Option<String> = None;
     let mut gemini_verifier: Option<String> = None;
     let mut cross_review: Option<String> = None;
     let mut review_driver: Option<String> = None;
@@ -2292,21 +2289,6 @@ fn cmd_routing_set(args: &[String]) -> i32 {
             let matched = if matched {
                 true
             } else {
-                match match_flag(tok, args, &mut i, &["--deepseek-verifier"]) {
-                    Ok(Some(v)) => {
-                        deepseek_verifier = Some(v);
-                        true
-                    }
-                    Ok(None) => false,
-                    Err(err) => {
-                        eprintln!("Error: {}", err);
-                        return 2;
-                    }
-                }
-            };
-            let matched = if matched {
-                true
-            } else {
                 match match_flag(tok, args, &mut i, &["--gemini-verifier"]) {
                     Ok(Some(v)) => {
                         gemini_verifier = Some(v);
@@ -2324,13 +2306,13 @@ fn cmd_routing_set(args: &[String]) -> i32 {
             } else {
                 match match_flag(tok, args, &mut i, &["--cross-review"]) {
                     Ok(Some(v)) => match normalize_cross_review_choice(&v) {
-                        Some(norm) => {
+                        Some(norm) if matches!(norm.as_str(), "web2api" | "gemini") => {
                             cross_review = Some(norm);
                             true
                         }
-                        None => {
+                        _ => {
                             eprintln!(
-                                "Invalid --cross-review: {} (expected hybrid|web2api|gemini|deepseek)",
+                                "Invalid --cross-review: {} (expected web2api|gemini)",
                                 v
                             );
                             return 2;
@@ -2378,6 +2360,12 @@ fn cmd_routing_set(args: &[String]) -> i32 {
             } else {
                 match match_flag(tok, args, &mut i, &["--review-model"]) {
                     Ok(Some(v)) => {
+                        if v.to_ascii_lowercase().contains("deepseek") {
+                            eprintln!(
+                                "Invalid --review-model: DeepSeek models are not allowed for review (use web2api/* or gemini-*)"
+                            );
+                            return 2;
+                        }
                         review_model = Some(v);
                         true
                     }
@@ -2417,7 +2405,6 @@ fn cmd_routing_set(args: &[String]) -> i32 {
         && deepseek_instance.is_none()
         && deepseek_deep.is_none()
         && deepseek_fast.is_none()
-        && deepseek_verifier.is_none()
         && gemini_verifier.is_none()
         && cross_review.is_none()
         && review_driver.is_none()
@@ -2454,9 +2441,6 @@ fn cmd_routing_set(args: &[String]) -> i32 {
         }
         if let Some(v) = deepseek_fast {
             ov.deepseek_models.fast = Some(v);
-        }
-        if let Some(v) = deepseek_verifier {
-            ov.deepseek_models.verifier = Some(v);
         }
         if let Some(v) = gemini_verifier {
             ov.gemini_models.verifier = Some(v);

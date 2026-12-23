@@ -82,15 +82,12 @@ pub struct DeepSeekModelOverrides {
     pub deep: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<String>,
 }
 
 impl DeepSeekModelOverrides {
     pub fn normalize(&mut self) {
         self.deep = clean_opt_str(self.deep.take(), MAX_MODEL_ID_CHARS);
         self.fast = clean_opt_str(self.fast.take(), MAX_MODEL_ID_CHARS);
-        self.verifier = clean_opt_str(self.verifier.take(), MAX_MODEL_ID_CHARS);
     }
 }
 
@@ -182,7 +179,7 @@ impl RoutingOverride {
             .map(|s| s.to_ascii_lowercase());
         self.review_provider_instance =
             clean_opt_str(self.review_provider_instance.take(), MAX_PROVIDER_CHARS);
-        self.review_model = clean_opt_str(self.review_model.take(), MAX_MODEL_ID_CHARS);
+        self.review_model = clean_review_model(self.review_model.as_deref());
         if self.cache_ttl_secs == Some(0) {
             self.cache_ttl_secs = None;
         }
@@ -215,6 +212,8 @@ pub struct EffectiveRoutingConfig {
     pub category_visual: String,
     pub category_deep: String,
     pub cross_review: String,
+    #[serde(skip)]
+    pub explicit_web2api_review: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_driver: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,7 +247,8 @@ impl Default for EffectiveRoutingConfig {
             category_ops: "hybrid".to_string(),
             category_visual: "gemini".to_string(),
             category_deep: "hybrid".to_string(),
-            cross_review: "hybrid".to_string(),
+            cross_review: "web2api".to_string(),
+            explicit_web2api_review: false,
             review_driver: None,
             review_provider_instance: None,
             review_model: None,
@@ -290,9 +290,6 @@ impl EffectiveRoutingConfig {
         }
         if let Some(v) = clean_opt_ref(ov.deepseek_models.fast.as_deref(), MAX_MODEL_ID_CHARS) {
             self.deepseek_models.fast = Some(v);
-        }
-        if let Some(v) = clean_opt_ref(ov.deepseek_models.verifier.as_deref(), MAX_MODEL_ID_CHARS) {
-            self.deepseek_models.verifier = Some(v);
         }
         if let Some(v) = clean_opt_ref(ov.gemini_models.quick.as_deref(), MAX_MODEL_ID_CHARS) {
             self.gemini_quick = v;
@@ -355,12 +352,15 @@ impl EffectiveRoutingConfig {
         {
             self.category_deep = v;
         }
-        if let Some(v) = ov
-            .cross_review
-            .as_deref()
-            .and_then(normalize_cross_review_choice)
-        {
-            self.cross_review = v;
+        if let Some(raw) = ov.cross_review.as_deref() {
+            if let Some(v) = normalize_cross_review_choice(raw) {
+                self.cross_review = if v == "gemini" {
+                    "gemini".to_string()
+                } else {
+                    "web2api".to_string()
+                };
+                self.explicit_web2api_review = is_explicit_web2api_choice(raw);
+            }
         }
         if let Some(ref drv) = clean_opt_ref(ov.review_driver.as_deref(), MAX_PROVIDER_CHARS) {
             self.review_driver = Some(drv.to_ascii_lowercase());
@@ -370,7 +370,7 @@ impl EffectiveRoutingConfig {
         {
             self.review_provider_instance = Some(inst.clone());
         }
-        if let Some(v) = clean_opt_ref(ov.review_model.as_deref(), MAX_MODEL_ID_CHARS) {
+        if let Some(v) = clean_review_model(ov.review_model.as_deref()) {
             self.review_model = Some(v);
         }
         if let Some(ttl) = ov.cache_ttl_secs {
@@ -568,7 +568,6 @@ impl EffectiveMode {
 pub enum DeepSeekTier {
     Deep,
     Fast,
-    Verifier,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -594,8 +593,6 @@ pub struct DeepSeekResolvedModels {
     pub deep_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verifier_model: Option<String>,
     /// `"pin" | "catalog" | "discover"`
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -605,7 +602,7 @@ pub struct DeepSeekResolvedModels {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewResolvedModel {
-    /// `"web2api" | "deepseek" | "gemini" | "opencode"`
+    /// `"web2api" | "gemini" | "opencode"`
     pub provider: String,
     pub driver_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -635,7 +632,6 @@ impl ResolvedRouting {
         match tier {
             DeepSeekTier::Deep => self.deepseek.deep_model.as_deref(),
             DeepSeekTier::Fast => self.deepseek.fast_model.as_deref(),
-            DeepSeekTier::Verifier => self.deepseek.verifier_model.as_deref(),
         }
     }
 
@@ -667,19 +663,9 @@ impl ResolvedRouting {
         if let Some(ref model) = self.review.model {
             fields.push(format!("model:'{}'", model));
             format!("target:{{{}}}", fields.join(", "))
-        } else if self.review.provider == "deepseek" || self.cross_review == "deepseek" {
-            format!(
-                "target:{{{}}} [discover via orchestrator_capabilities(search:'deepseek')]",
-                fields.join(", ")
-            )
-        } else if self.cross_review == "web2api" {
-            format!(
-                "target:{{{}}} [discover via orchestrator_capabilities(search:'web2api')]",
-                fields.join(", ")
-            )
         } else {
             format!(
-                "target:{{{}}} [discover via orchestrator_capabilities(search:'web2api') or search:'deepseek']",
+                "target:{{{}}} [discover via orchestrator_capabilities(search:'web2api')]",
                 fields.join(", ")
             )
         }
@@ -773,15 +759,31 @@ pub fn normalize_provider_choice(raw: &str) -> Option<String> {
     }
 }
 
-/// Normalize cross-review preference string (`"hybrid" | "web2api" | "gemini" | "deepseek"`).
+fn clean_review_model(raw: Option<&str>) -> Option<String> {
+    let clean = clean_opt_ref(raw, MAX_MODEL_ID_CHARS)?;
+    if clean.to_ascii_lowercase().contains("deepseek") {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Normalize cross-review preference string (`"web2api" | "gemini"`, plus legacy `"hybrid" | "auto"`).
+/// `"deepseek"` is intentionally rejected so reviews never route to DeepSeek.
 pub fn normalize_cross_review_choice(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "hybrid" | "auto" => Some("hybrid".to_string()),
         "web2api" | "web2api-neon" | "web2api_neon" | "neon" => Some("web2api".to_string()),
+        "hybrid" | "auto" => Some("hybrid".to_string()),
         "gemini" => Some("gemini".to_string()),
-        "deepseek" => Some("deepseek".to_string()),
         _ => None,
     }
+}
+
+fn is_explicit_web2api_choice(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "web2api" | "web2api-neon" | "web2api_neon" | "neon"
+    )
 }
 
 fn parse_bool_env(raw: &str) -> Option<bool> {
@@ -1028,7 +1030,7 @@ fn is_ultra_fast(tokens: &[String]) -> bool {
         .any(|w| w[0] == "ultra" && w[1] == "fast")
 }
 
-/// Select the best DeepSeek model for deep/core/review tasks using tier + version + prefix ranking.
+/// Select the best DeepSeek model for deep/core implementation tasks using tier + version + prefix ranking.
 pub fn select_best_deepseek_deep(
     models: &[String],
     preferred_prefixes: &[String],
@@ -1257,8 +1259,6 @@ fn infer_review_provider_from_model(model: &str) -> &'static str {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("web2api/") {
         "web2api"
-    } else if lower.contains("deepseek") {
-        "deepseek"
     } else if lower.starts_with("gemini-") {
         "gemini"
     } else {
@@ -1473,11 +1473,6 @@ pub(crate) fn resolve_routing_with_options(
 
     let deep_model = cfg.deepseek_models.deep.clone().or_else(|| auto_deep.clone());
     let fast_model = cfg.deepseek_models.fast.clone().or_else(|| auto_fast.clone());
-    let verifier_model = cfg
-        .deepseek_models
-        .verifier
-        .clone()
-        .or_else(|| deep_model.clone());
     let worker_model = if category == "deep" {
         deep_model.clone()
     } else {
@@ -1555,52 +1550,27 @@ pub(crate) fn resolve_routing_with_options(
     } else {
         select_best_web2api_neon(review_effective_models)
     };
-    let has_effective_legacy_pin = cfg
-        .deepseek_models
-        .verifier
-        .as_deref()
-        .map(|m| cfg.cross_review != "web2api" || m.to_ascii_lowercase().starts_with("web2api/"))
-        .unwrap_or(false);
-    let review_pinned = cfg.review_model.is_some() || has_effective_legacy_pin;
-    let web2api_driver_unavailable = review_effective_available == Some(false) && !review_pinned;
-    let deepseek_review_unavailable =
-        (effective_available == Some(false) || deepseek_catalog_empty_for_workers)
-            && !review_pinned
-            && cfg.deepseek_models.deep.is_none();
+    let review_pinned = cfg.review_model.is_some();
+    let web2api_catalog_empty_for_review = review_effective_available == Some(true)
+        && !review_effective_models.is_empty()
+        && auto_web2api.is_none();
+    let web2api_unavailable =
+        (review_effective_available == Some(false) || web2api_catalog_empty_for_review)
+            && !review_pinned;
 
     let cross_review = if cfg.cross_review == "gemini" || prompt_forbids_opencode(effective_prompt)
     {
         "gemini".to_string()
     } else if user_opted_out_deepseek {
-        if cfg.cross_review == "web2api" && !web2api_driver_unavailable {
+        if cfg.explicit_web2api_review && !web2api_unavailable {
             "web2api".to_string()
         } else {
             "gemini".to_string()
         }
+    } else if web2api_unavailable {
+        "gemini".to_string()
     } else {
-        match cfg.cross_review.as_str() {
-            "web2api" => {
-                if web2api_driver_unavailable {
-                    "gemini".to_string()
-                } else {
-                    "web2api".to_string()
-                }
-            }
-            "deepseek" => {
-                if deepseek_review_unavailable {
-                    "gemini".to_string()
-                } else {
-                    "deepseek".to_string()
-                }
-            }
-            _ => {
-                if web2api_driver_unavailable && deepseek_review_unavailable {
-                    "gemini".to_string()
-                } else {
-                    "hybrid".to_string()
-                }
-            }
-        }
+        "web2api".to_string()
     };
 
     let review = if cross_review == "gemini" {
@@ -1619,35 +1589,7 @@ pub(crate) fn resolve_routing_with_options(
             model: Some(pinned),
             source: "pin".to_string(),
         }
-    } else if let Some(legacy_pin) = cfg
-        .deepseek_models
-        .verifier
-        .clone()
-        .filter(|m| cross_review != "web2api" || m.to_ascii_lowercase().starts_with("web2api/"))
-    {
-        ReviewResolvedModel {
-            provider: infer_review_provider_from_model(&legacy_pin).to_string(),
-            driver_kind: cfg.deepseek_driver.clone(),
-            provider_instance_id: cfg.deepseek_provider_instance.clone(),
-            model: Some(legacy_pin),
-            source: "pin".to_string(),
-        }
-    } else if cross_review == "deepseek" {
-        ReviewResolvedModel {
-            provider: "deepseek".to_string(),
-            driver_kind: cfg.deepseek_driver.clone(),
-            provider_instance_id: cfg.deepseek_provider_instance.clone(),
-            model: deep_model.clone(),
-            source: if cfg.deepseek_models.deep.is_some() {
-                "pin"
-            } else if deep_model.is_some() {
-                "catalog"
-            } else {
-                "discover"
-            }
-            .to_string(),
-        }
-    } else if cross_review == "web2api" {
+    } else {
         ReviewResolvedModel {
             provider: "web2api".to_string(),
             driver_kind: review_driver,
@@ -1659,53 +1601,6 @@ pub(crate) fn resolve_routing_with_options(
                 "discover"
             }
             .to_string(),
-        }
-    } else if let Some(w) = auto_web2api {
-        ReviewResolvedModel {
-            provider: "web2api".to_string(),
-            driver_kind: review_driver,
-            provider_instance_id: cfg.review_provider_instance.clone(),
-            model: Some(w),
-            source: "catalog".to_string(),
-        }
-    } else if !deepseek_review_unavailable {
-        if let Some(d) = deep_model.clone() {
-            ReviewResolvedModel {
-                provider: "deepseek".to_string(),
-                driver_kind: cfg.deepseek_driver.clone(),
-                provider_instance_id: cfg.deepseek_provider_instance.clone(),
-                model: Some(d),
-                source: if cfg.deepseek_models.deep.is_some() {
-                    "pin"
-                } else {
-                    "catalog"
-                }
-                .to_string(),
-            }
-        } else if web2api_driver_unavailable {
-            ReviewResolvedModel {
-                provider: "deepseek".to_string(),
-                driver_kind: cfg.deepseek_driver.clone(),
-                provider_instance_id: cfg.deepseek_provider_instance.clone(),
-                model: None,
-                source: "discover".to_string(),
-            }
-        } else {
-            ReviewResolvedModel {
-                provider: "web2api".to_string(),
-                driver_kind: review_driver,
-                provider_instance_id: cfg.review_provider_instance.clone(),
-                model: None,
-                source: "discover".to_string(),
-            }
-        }
-    } else {
-        ReviewResolvedModel {
-            provider: "web2api".to_string(),
-            driver_kind: review_driver,
-            provider_instance_id: cfg.review_provider_instance.clone(),
-            model: None,
-            source: "discover".to_string(),
         }
     };
 
@@ -1726,7 +1621,6 @@ pub(crate) fn resolve_routing_with_options(
         worker_model,
         deep_model,
         fast_model,
-        verifier_model,
         source,
         catalog_available,
         catalog_stale,
@@ -1776,28 +1670,10 @@ fn format_review_clause(plan: &ResolvedRouting) -> String {
             "OpenCode web2api delegate_task(role:'review', {}) (PR & read-only review subagents; or @verifier model:'{}')",
             rev_target, plan.gemini.verifier
         ),
-        "opencode" => format!(
+        _ => format!(
             "OpenCode delegate_task(role:'review', {}) (PR & read-only review subagents; or @verifier model:'{}')",
             rev_target, plan.gemini.verifier
         ),
-        _ => {
-            if plan.cross_review == "deepseek" {
-                format!(
-                    "DeepSeek delegate_task(role:'review', {}) (fallback: @verifier model:'{}')",
-                    rev_target, plan.gemini.verifier
-                )
-            } else if plan.mode == EffectiveMode::DeepSeek {
-                format!(
-                    "DeepSeek delegate_task(role:'review', {}) and/or @verifier (model:'{}')",
-                    rev_target, plan.gemini.verifier
-                )
-            } else {
-                format!(
-                    "read-only @verifier (model:'{}') and/or cross-family DeepSeek delegate_task(role:'review', {})",
-                    plan.gemini.verifier, rev_target
-                )
-            }
-        }
     }
 }
 
@@ -2012,12 +1888,8 @@ pub fn format_codex_directive(c: &Classification, plan: &ResolvedRouting) -> Str
             "OpenCode web2api delegate_task(role:'review', {}) (or Antigravity delegate_task(role:'review'))",
             plan.format_review_target()
         ),
-        "opencode" => format!(
-            "OpenCode delegate_task(role:'review', {}) (or Antigravity delegate_task(role:'review'))",
-            plan.format_review_target()
-        ),
         _ => format!(
-            "Antigravity or DeepSeek delegate_task(role:'review', {})",
+            "OpenCode delegate_task(role:'review', {}) (or Antigravity delegate_task(role:'review'))",
             plan.format_review_target()
         ),
     };
@@ -3102,9 +2974,14 @@ mod tests {
             rev_clause
         );
 
-        // 2. cross_review=deepseek overrides web2api even when web2api is in catalog.
+        // 2. Legacy cross_review="deepseek" and review_model="opencode-go/deepseek-*" are ignored
+        //    so reviews never route to DeepSeek.
         let mut ds_rev_ov = RoutingOverride::default();
         ds_rev_ov.cross_review = Some("deepseek".to_string());
+        ds_rev_ov.review_model = Some("opencode-go/deepseek-v5-pro".to_string());
+        ds_rev_ov.normalize();
+        assert_eq!(ds_rev_ov.cross_review, None);
+        assert_eq!(ds_rev_ov.review_model, None);
         let ds_rev_plan = resolve_routing_with_options(
             "deep",
             "구현해줘",
@@ -3113,14 +2990,35 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(ds_rev_plan.review.provider, "deepseek");
+        assert_eq!(ds_rev_plan.cross_review, "web2api");
+        assert_eq!(ds_rev_plan.review.provider, "web2api");
         assert_eq!(
             ds_rev_plan.review.model.as_deref(),
-            Some("opencode-go/deepseek-v5-pro")
+            Some("web2api/gemini-4-neon-thinking")
         );
-        assert!(format_review_clause(&ds_rev_plan).contains("DeepSeek delegate_task(role:'review'"));
+
+        // Even an unnormalized RoutingOverride with DeepSeek review_model never routes review to DeepSeek.
+        let unnorm_ds = RoutingOverride {
+            cross_review: Some("deepseek".to_string()),
+            review_model: Some("opencode-go/deepseek-v5-pro".to_string()),
+            ..RoutingOverride::default()
+        };
+        let unnorm_plan = resolve_routing_with_options(
+            "deep",
+            "구현해줘",
+            &unnorm_ds,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(unnorm_plan.review.provider, "web2api");
+        assert_eq!(
+            unnorm_plan.review.model.as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
+        );
 
         // 3. cross_review=web2api stays active when deepseek_enabled=false, unless prompt forbids opencode.
+        //    Legacy cross_review="hybrid" does NOT opt in to web2api review when deepseek_enabled=false.
         let mut w2a_only_ov = RoutingOverride::default();
         w2a_only_ov.deepseek_enabled = Some(false);
         w2a_only_ov.cross_review = Some("web2api".to_string());
@@ -3142,6 +3040,21 @@ mod tests {
             w2a_only_msg
         );
 
+        let mut legacy_hyb_off = RoutingOverride::default();
+        legacy_hyb_off.deepseek_enabled = Some(false);
+        legacy_hyb_off.cross_review = Some("hybrid".to_string());
+        legacy_hyb_off.normalize();
+        let legacy_hyb_plan = resolve_routing_with_options(
+            "deep",
+            "구현해줘",
+            &legacy_hyb_off,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(legacy_hyb_plan.cross_review, "gemini");
+        assert_eq!(legacy_hyb_plan.review.provider, "gemini");
+
         let deny_plan = resolve_routing_with_options(
             "deep",
             "no opencode please, fix src/a.rs",
@@ -3158,8 +3071,7 @@ mod tests {
         assert!(!deny_msg.to_ascii_lowercase().contains("opencode"), "{}", deny_msg);
         assert!(!deny_msg.contains("delegate_task"), "{}", deny_msg);
 
-        // 4. review_model pin overrides catalog; legacy deepseek_models.verifier works under hybrid
-        //    but non-web2api legacy pin is ignored under cross_review=web2api.
+        // 4. review_model pin overrides catalog.
         let mut pin_ov = RoutingOverride::default();
         pin_ov.review_model = Some("web2api/gemini-5-neon-thinking".to_string());
         let pin_plan = resolve_routing_with_options("deep", "구현해줘", &pin_ov, Some(&td.0), None, false);
@@ -3170,23 +3082,8 @@ mod tests {
             Some("web2api/gemini-5-neon-thinking")
         );
 
-        let mut legacy_ov = RoutingOverride::default();
-        legacy_ov.deepseek_models.verifier = Some("opencode-go/deepseek-v4-pro".to_string());
-        let legacy_hybrid = resolve_routing_with_options("deep", "구현해줘", &legacy_ov, Some(&td.0), None, false);
-        assert_eq!(legacy_hybrid.review.provider, "deepseek");
-        assert_eq!(
-            legacy_hybrid.review.model.as_deref(),
-            Some("opencode-go/deepseek-v4-pro")
-        );
-        legacy_ov.cross_review = Some("web2api".to_string());
-        let legacy_w2a = resolve_routing_with_options("deep", "구현해줘", &legacy_ov, Some(&td.0), None, false);
-        assert_eq!(legacy_w2a.review.provider, "web2api");
-        assert_eq!(
-            legacy_w2a.review.model.as_deref(),
-            Some("web2api/gemini-4-neon-thinking")
-        );
-
-        // 5. Fallback to DeepSeek when web2api is absent from catalog.
+        // 5. DeepSeek-only catalog (no web2api/*) keeps DeepSeek for workers,
+        //    but review falls back strictly to Gemini @verifier (NEVER DeepSeek).
         let mut ds_only_cat = ModelCatalog::default();
         merge_catalog_providers(
             &mut ds_only_cat,
@@ -3201,17 +3098,63 @@ mod tests {
         store.save(&ds_only_cat).unwrap();
         let fallback_plan = resolve_routing_with_options(
             "deep",
-            "구현해줘",
+            "1. src/a.rs\n2. src/b.rs\n구현해줘",
             &RoutingOverride::default(),
             Some(&td.0),
             None,
             false,
         );
-        assert_eq!(fallback_plan.review.provider, "deepseek");
-        assert_eq!(fallback_plan.review.source, "catalog");
+        assert_eq!(
+            fallback_plan.deepseek.deep_model.as_deref(),
+            Some("opencode-go/deepseek-v5-pro")
+        );
+        assert_eq!(fallback_plan.cross_review, "gemini");
+        assert_eq!(fallback_plan.review.provider, "gemini");
+        assert_eq!(fallback_plan.review.source, "gemini");
         assert_eq!(
             fallback_plan.review.model.as_deref(),
-            Some("opencode-go/deepseek-v5-pro")
+            Some(DEFAULT_GEMINI_VERIFIER)
+        );
+        let fb_clause = format_review_clause(&fallback_plan);
+        assert_eq!(
+            fb_clause,
+            format!("read-only @verifier (model:'{}')", DEFAULT_GEMINI_VERIFIER)
+        );
+        assert!(!fb_clause.to_ascii_lowercase().contains("deepseek"), "{}", fb_clause);
+        let fb_codex = format_codex_directive(&deep_cls, &fallback_plan);
+        assert!(
+            fb_codex.contains("Run Antigravity delegate_task(role:'review')"),
+            "{}",
+            fb_codex
+        );
+        assert!(
+            !fb_codex.contains("DeepSeek delegate_task(role:'review'"),
+            "{}",
+            fb_codex
+        );
+
+        // 6. Cold cache emits only search:'web2api' for review discovery (zero search:'deepseek').
+        let cold_td = TestDir::new("web2api-cold");
+        let cold_plan = resolve_routing_with_options(
+            "deep",
+            "구현해줘",
+            &RoutingOverride::default(),
+            Some(&cold_td.0),
+            None,
+            false,
+        );
+        assert_eq!(cold_plan.review.provider, "web2api");
+        assert_eq!(cold_plan.review.source, "discover");
+        let cold_rev_target = cold_plan.format_review_target();
+        assert!(
+            cold_rev_target.contains("orchestrator_capabilities(search:'web2api')"),
+            "{}",
+            cold_rev_target
+        );
+        assert!(
+            !cold_rev_target.to_ascii_lowercase().contains("deepseek"),
+            "{}",
+            cold_rev_target
         );
     }
 
@@ -3252,8 +3195,8 @@ mod tests {
             None
         );
 
-        // P1 #1: split-driver unavailability degrades only the unavailable target, and
-        // legacy web2api/* verifier pin stays honored even when available=false.
+        // Split-driver unavailability: review_driver unavailable degrades review strictly to Gemini
+        // (NEVER DeepSeek), even when deepseek_driver is available with DeepSeek models.
         let td = TestDir::new("split-drv");
         let store = CatalogStore::new(Some(&td.0));
         let mut split_cat = ModelCatalog::default();
@@ -3277,32 +3220,20 @@ mod tests {
         );
         store.save(&split_cat).unwrap();
 
-        let mut split_ds = RoutingOverride::default();
-        split_ds.review_driver = Some("review-drv".to_string());
-        split_ds.cross_review = Some("deepseek".to_string());
-        let split_ds_plan =
-            resolve_routing_with_options("deep", "구현해줘", &split_ds, Some(&td.0), None, false);
-        assert_eq!(split_ds_plan.cross_review, "deepseek");
-        assert_eq!(split_ds_plan.review.provider, "deepseek");
-        assert_eq!(
-            split_ds_plan.review.model.as_deref(),
-            Some("opencode-go/deepseek-v5-pro")
-        );
-
-        let mut split_hybrid = RoutingOverride::default();
-        split_hybrid.review_driver = Some("review-drv".to_string());
-        let split_hybrid_plan = resolve_routing_with_options(
+        let mut split_default = RoutingOverride::default();
+        split_default.review_driver = Some("review-drv".to_string());
+        let split_default_plan = resolve_routing_with_options(
             "deep",
             "구현해줘",
-            &split_hybrid,
+            &split_default,
             Some(&td.0),
             None,
             false,
         );
-        assert_eq!(split_hybrid_plan.cross_review, "hybrid");
-        assert_eq!(split_hybrid_plan.review.provider, "deepseek");
+        assert_eq!(split_default_plan.cross_review, "gemini");
+        assert_eq!(split_default_plan.review.provider, "gemini");
         assert_eq!(
-            split_hybrid_plan.review.model.as_deref(),
+            split_default_plan.deepseek.deep_model.as_deref(),
             Some("opencode-go/deepseek-v5-pro")
         );
 
@@ -3314,14 +3245,15 @@ mod tests {
         assert_eq!(split_w2a_plan.cross_review, "gemini");
         assert_eq!(split_w2a_plan.review.provider, "gemini");
 
-        split_w2a.deepseek_models.verifier = Some("web2api/gemini-4-neon-thinking".to_string());
-        let split_legacy_pin_plan =
+        // Explicit web2api review_model pin stays honored even when review_driver reports available=false.
+        split_w2a.review_model = Some("web2api/gemini-4-neon-thinking".to_string());
+        let split_pin_plan =
             resolve_routing_with_options("deep", "구현해줘", &split_w2a, Some(&td.0), None, false);
-        assert_eq!(split_legacy_pin_plan.cross_review, "web2api");
-        assert_eq!(split_legacy_pin_plan.review.provider, "web2api");
-        assert_eq!(split_legacy_pin_plan.review.source, "pin");
+        assert_eq!(split_pin_plan.cross_review, "web2api");
+        assert_eq!(split_pin_plan.review.provider, "web2api");
+        assert_eq!(split_pin_plan.review.source, "pin");
         assert_eq!(
-            split_legacy_pin_plan.review.model.as_deref(),
+            split_pin_plan.review.model.as_deref(),
             Some("web2api/gemini-4-neon-thinking")
         );
 
@@ -3381,7 +3313,7 @@ mod tests {
         );
 
         // P2 (re-review): cfg.mode="gemini" with explicit PreferDeepSeek prompt override
-        // resolves DeepSeek mode and preserves cross-review (does not force gemini review).
+        // resolves DeepSeek mode and preserves web2api review (does not force gemini review).
         let mut both_cat = ModelCatalog::default();
         merge_catalog_providers(
             &mut both_cat,
@@ -3408,7 +3340,7 @@ mod tests {
             false,
         );
         assert_eq!(override_plan.mode, EffectiveMode::DeepSeek);
-        assert_eq!(override_plan.cross_review, "hybrid");
+        assert_eq!(override_plan.cross_review, "web2api");
         assert_eq!(override_plan.review.provider, "web2api");
         assert_eq!(
             override_plan.review.model.as_deref(),
