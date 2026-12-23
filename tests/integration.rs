@@ -3006,18 +3006,49 @@ fn dynamic_web2api_neon_review_routing_and_cli() {
         "web2api/gemini-4-neon-thinking"
     );
 
-    // 5. Invalid `--cross-review` exits 2.
-    assert_eq!(
-        run_bin(
-            &["routing", "set", "--cross-review", "bogus"],
-            &state_dir,
-            &fake_home,
-            None,
-        )
-        .status
-        .code(),
-        Some(2)
+    // 5. Invalid `--cross-review` (including `deepseek`, `hybrid`), DeepSeek `--review-model`,
+    //    and removed `--deepseek-verifier` all exit 2.
+    for bad in [
+        vec!["routing", "set", "--cross-review", "bogus"],
+        vec!["routing", "set", "--cross-review", "deepseek"],
+        vec!["routing", "set", "--cross-review", "hybrid"],
+        vec!["routing", "set", "--review-model", "opencode-go/deepseek-v4-pro"],
+        vec!["routing", "set", "--deepseek-verifier", "opencode-go/deepseek-v4-pro"],
+    ] {
+        assert_eq!(
+            run_bin(&bad, &state_dir, &fake_home, None).status.code(),
+            Some(2),
+            "expected exit 2 for {:?}",
+            bad
+        );
+    }
+
+    // 5b. DeepSeek-only OpenCode catalog resolves review strictly to gemini (never deepseek).
+    let ds_only_caps = json!({
+        "providers": [
+            {
+                "driverKind": "opencode",
+                "canRunChildTask": true,
+                "models": [{"id": "opencode-go/deepseek-v5-pro"}]
+            }
+        ]
+    })
+    .to_string();
+    let ds_ref = run_bin(
+        &["routing", "refresh", "--from-capabilities", "-", "--json"],
+        &state_dir,
+        &fake_home,
+        Some(&ds_only_caps),
     );
+    assert!(ds_ref.status.success());
+    let ds_st: Value = serde_json::from_slice(
+        &run_bin(&["routing", "status", "--cwd", &ws, "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(ds_st["resolved"]["deepseek"]["deep_model"], "opencode-go/deepseek-v5-pro");
+    assert_eq!(ds_st["resolved"]["review"]["provider"], "gemini");
+    assert_ne!(ds_st["resolved"]["review"]["provider"], "deepseek");
 
     // 6. `routing refresh --opencode-bin` with web2api-only binary marks available=true.
     let fake_opencode = td.0.join("fake-opencode-web2api");
