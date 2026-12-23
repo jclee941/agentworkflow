@@ -2875,3 +2875,181 @@ fn dynamic_deepseek_routing_discovery_cli_and_tracking() {
         );
     }
 }
+
+#[test]
+fn dynamic_web2api_neon_review_routing_and_cli() {
+    let td = TempDir::new("dyn-web2api-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let repo = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let ws = repo.to_string_lossy().into_owned();
+
+    // 1. PostToolUse observing orchestrator_capabilities populates both web2api and DeepSeek.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-w2a-cap",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_orchestrator_capabilities",
+                    "args": {}
+                },
+                "toolResult": {
+                    "providers": [
+                        {
+                            "driverKind": "opencode",
+                            "canRunChildTask": true,
+                            "models": [
+                                {"id": "web2api/gemini-4-neon-thinking"},
+                                {"id": "opencode-go/deepseek-v5-pro"},
+                                {"id": "opencode-go/deepseek-v5.1-flash"}
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    );
+
+    // 2. PreInvocation directive routes review to web2api Neon and keeps DeepSeek for workers.
+    let pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-w2a-pre",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "1. src/a.rs\n2. src/b.rs\n구현해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let msg = serde_json::from_slice::<Value>(&pre.stdout).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        msg.contains("OpenCode web2api delegate_task(role:'review', target:{driverKind:'opencode', model:'web2api/gemini-4-neon-thinking'})"),
+        "msg: {}",
+        msg
+    );
+    assert!(msg.contains("opencode-go/deepseek-v5-pro"), "msg: {}", msg);
+
+    // 3. `routing status --json` exposes resolved.review.
+    let st_out = run_bin(
+        &["routing", "status", "--cwd", &ws, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(st_out.status.success());
+    let st_val: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_val["resolved"]["review"]["provider"], "web2api");
+    assert_eq!(
+        st_val["resolved"]["review"]["model"],
+        "web2api/gemini-4-neon-thinking"
+    );
+
+    // 4. `routing set` persists review pins and `--clear-pins` clears them.
+    let set_out = run_bin(
+        &[
+            "routing",
+            "set",
+            "--cross-review",
+            "web2api",
+            "--review-driver",
+            "opencode",
+            "--review-instance",
+            "opencode",
+            "--review-model",
+            "web2api/gemini-5-neon-thinking",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(set_out.status.success());
+    let st_pin: Value = serde_json::from_slice(
+        &run_bin(&["routing", "status", "--cwd", &ws, "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(st_pin["resolved"]["review"]["source"], "pin");
+    assert_eq!(st_pin["resolved"]["review"]["provider_instance_id"], "opencode");
+    assert_eq!(
+        st_pin["resolved"]["review"]["model"],
+        "web2api/gemini-5-neon-thinking"
+    );
+
+    assert!(run_bin(&["routing", "set", "--clear-pins"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let st_cleared: Value = serde_json::from_slice(
+        &run_bin(&["routing", "status", "--cwd", &ws, "--json"], &state_dir, &fake_home, None)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(st_cleared["resolved"]["review"]["source"], "catalog");
+    assert!(st_cleared["resolved"]["review"]["provider_instance_id"].is_null());
+    assert_eq!(
+        st_cleared["resolved"]["review"]["model"],
+        "web2api/gemini-4-neon-thinking"
+    );
+
+    // 5. Invalid `--cross-review` exits 2.
+    assert_eq!(
+        run_bin(
+            &["routing", "set", "--cross-review", "bogus"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // 6. `routing refresh --opencode-bin` with web2api-only binary marks available=true.
+    let fake_opencode = td.0.join("fake-opencode-web2api");
+    fs::write(
+        &fake_opencode,
+        "#!/bin/sh\nprintf 'web2api/gemini-6-neon-thinking\\n'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ref_out = run_bin(
+        &[
+            "routing",
+            "refresh",
+            "--opencode-bin",
+            fake_opencode.to_str().unwrap(),
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(ref_out.status.success());
+    let ref_val: Value = serde_json::from_slice(&ref_out.stdout).unwrap();
+    assert_eq!(ref_val["resolved"]["mode"], "gemini");
+    assert_eq!(ref_val["resolved"]["review"]["provider"], "web2api");
+    assert_eq!(
+        ref_val["resolved"]["review"]["model"],
+        "web2api/gemini-6-neon-thinking"
+    );
+    assert_eq!(ref_val["catalog"]["providers"][0]["available"], true);
+}

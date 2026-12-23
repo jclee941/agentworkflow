@@ -1472,4 +1472,42 @@ mod tests {
         let ctx = build_prompt_directive(&cls, &plan);
         assert!(ctx.contains("opencode-go/deepseek-v4-pro"), "ctx: {}", ctx);
     }
+
+    #[test]
+    fn codex_user_prompt_submit_prefers_web2api_neon_for_review() {
+        let td = TestDir::new("codex-web2api");
+        let store = crate::routing::CatalogStore::new(Some(&td.0));
+        let mut cat = crate::routing::ModelCatalog::default();
+        crate::routing::merge_catalog_providers(
+            &mut cat,
+            vec![crate::routing::DiscoveredProvider {
+                driver_kind: "opencode".to_string(),
+                available: true,
+                models: vec![
+                    "web2api/gemini-4-neon-thinking".to_string(),
+                    "opencode-go/deepseek-v4-pro".to_string(),
+                ],
+                updated_at: crate::state::now_secs(),
+            }],
+            false,
+        );
+        store.save(&cat).unwrap();
+
+        let prompt = "다음을 병렬로 구현해줘:\n1. src/a.rs\n2. src/b.rs";
+        let cls = classify_effective_prompt(prompt);
+        let plan = crate::routing::resolve_routing_with_options(
+            &cls.category,
+            prompt,
+            &crate::routing::RoutingOverride::default(),
+            Some(&td.0),
+            None,
+            false,
+        );
+        let ctx = build_prompt_directive(&cls, &plan);
+        assert!(
+            ctx.contains("OpenCode web2api delegate_task(role:'review', target:{driverKind:'opencode', model:'web2api/gemini-4-neon-thinking'})"),
+            "ctx: {}",
+            ctx
+        );
+    }
 }

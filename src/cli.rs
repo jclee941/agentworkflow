@@ -13,9 +13,10 @@ use crate::metrics::MetricsStore;
 use crate::plan::load_plan_summary;
 use crate::pr::{parse_pr_number, parse_pr_repo, parse_pr_state, parse_review_status, PrTracking};
 use crate::routing::{
-    merge_catalog_providers, normalize_mode_str, parse_orchestrator_capabilities_detailed,
-    refresh_catalog_from_opencode, resolve_global_routing_config_path, resolve_routing,
-    save_global_routing_override, CatalogStore,
+    merge_catalog_providers, normalize_cross_review_choice, normalize_mode_str,
+    parse_orchestrator_capabilities_detailed, refresh_catalog_from_opencode,
+    resolve_global_routing_config_path, resolve_routing, save_global_routing_override,
+    CatalogStore,
 };
 use crate::state::{
     now_secs, truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
@@ -96,7 +97,7 @@ fn print_usage() {
            swarm    clear -c ID\n  \
            routing  status [--cwd DIR] [--category CAT] [--prompt TEXT] [--json]\n  \
            routing  refresh [--from-capabilities FILE|-] [--opencode-bin PATH] [--json]\n  \
-           routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--deepseek-verifier MODEL] [--gemini-verifier MODEL] [--clear-pins] [--config PATH]\n  \
+           routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--deepseek-verifier MODEL] [--gemini-verifier MODEL] [--cross-review hybrid|web2api|gemini|deepseek] [--review-driver NAME] [--review-instance ID] [--review-model MODEL] [--clear-pins] [--config PATH]\n  \
            routing  clear-cache\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
@@ -1990,6 +1991,18 @@ fn cmd_routing_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         resolved.deepseek.catalog_available,
         resolved.deepseek.catalog_stale
     );
+    println!(
+        "Review ({}): provider={} driver={} instance={} model={}",
+        resolved.review.source,
+        resolved.review.provider,
+        resolved.review.driver_kind,
+        resolved
+            .review
+            .provider_instance_id
+            .as_deref()
+            .unwrap_or("-"),
+        resolved.review.model.as_deref().unwrap_or("-")
+    );
     0
 }
 
@@ -2143,6 +2156,11 @@ fn cmd_routing_refresh(args: &[String], state_dir: Option<&Path>) -> i32 {
             resolved.deepseek.fast_model.as_deref().unwrap_or("-"),
             resolved.deepseek.verifier_model.as_deref().unwrap_or("-")
         );
+        println!(
+            "Resolved Review: provider={} model={}",
+            resolved.review.provider,
+            resolved.review.model.as_deref().unwrap_or("-")
+        );
     }
     0
 }
@@ -2156,6 +2174,10 @@ fn cmd_routing_set(args: &[String]) -> i32 {
     let mut deepseek_fast: Option<String> = None;
     let mut deepseek_verifier: Option<String> = None;
     let mut gemini_verifier: Option<String> = None;
+    let mut cross_review: Option<String> = None;
+    let mut review_driver: Option<String> = None;
+    let mut review_instance: Option<String> = None;
+    let mut review_model: Option<String> = None;
     let mut clear_pins = false;
     let mut config_path: Option<PathBuf> = None;
 
@@ -2300,6 +2322,75 @@ fn cmd_routing_set(args: &[String]) -> i32 {
             let matched = if matched {
                 true
             } else {
+                match match_flag(tok, args, &mut i, &["--cross-review"]) {
+                    Ok(Some(v)) => match normalize_cross_review_choice(&v) {
+                        Some(norm) => {
+                            cross_review = Some(norm);
+                            true
+                        }
+                        None => {
+                            eprintln!(
+                                "Invalid --cross-review: {} (expected hybrid|web2api|gemini|deepseek)",
+                                v
+                            );
+                            return 2;
+                        }
+                    },
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--review-driver"]) {
+                    Ok(Some(v)) => {
+                        review_driver = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--review-instance"]) {
+                    Ok(Some(v)) => {
+                        review_instance = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--review-model"]) {
+                    Ok(Some(v)) => {
+                        review_model = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
                 match match_flag(tok, args, &mut i, &["--config"]) {
                     Ok(Some(v)) => {
                         config_path = Some(PathBuf::from(v));
@@ -2328,6 +2419,10 @@ fn cmd_routing_set(args: &[String]) -> i32 {
         && deepseek_fast.is_none()
         && deepseek_verifier.is_none()
         && gemini_verifier.is_none()
+        && cross_review.is_none()
+        && review_driver.is_none()
+        && review_instance.is_none()
+        && review_model.is_none()
         && !clear_pins
     {
         eprintln!("routing set requires at least one option");
@@ -2339,6 +2434,8 @@ fn cmd_routing_set(args: &[String]) -> i32 {
             ov.deepseek_provider_instance = None;
             ov.deepseek_models = Default::default();
             ov.gemini_models = Default::default();
+            ov.review_provider_instance = None;
+            ov.review_model = None;
         }
         if let Some(m) = mode {
             ov.mode = Some(m);
@@ -2363,6 +2460,18 @@ fn cmd_routing_set(args: &[String]) -> i32 {
         }
         if let Some(v) = gemini_verifier {
             ov.gemini_models.verifier = Some(v);
+        }
+        if let Some(v) = cross_review {
+            ov.cross_review = Some(v);
+        }
+        if let Some(drv) = review_driver {
+            ov.review_driver = Some(drv);
+        }
+        if let Some(inst) = review_instance {
+            ov.review_provider_instance = Some(inst);
+        }
+        if let Some(v) = review_model {
+            ov.review_model = Some(v);
         }
     }) {
         Ok((path, ov)) => {
