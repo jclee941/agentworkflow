@@ -2497,14 +2497,13 @@ mod tests {
         let td = TestDir::new("dyn-routing");
         let state_dir = td.0.join("state");
 
-        // 1. Explicit gemini mode preserves Gemini-only lineup with zero DeepSeek/delegate_task.
-        let mut gemini_ov = crate::routing::RoutingOverride::default();
-        gemini_ov.mode = Some("gemini".to_string());
+        // 1. Default config preserves Gemini-only lineup with zero web2api/DeepSeek/delegate_task.
+        let default_ov = crate::routing::RoutingOverride::default();
         for cat in ["quick", "research", "ops", "visual", "deep"] {
             let plan = crate::routing::resolve_routing_with_options(
                 cat,
                 "구현해줘",
-                &gemini_ov,
+                &default_ov,
                 Some(&state_dir),
                 None,
                 false,
@@ -2533,10 +2532,12 @@ mod tests {
                     "claude",
                     "delegate_task",
                     "deepseek",
+                    "web2api",
+                    "opencode",
                     "agy-fast",
                 ] {
                     assert!(
-                        !msg.contains(forbidden),
+                        !msg.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
                         "{}/{} leaked '{}': {}",
                         cat,
                         intent,
@@ -2547,11 +2548,13 @@ mod tests {
             }
         }
 
-        // 2. Default hybrid with cold cache emits dynamic discovery hint (zero hardcoded DeepSeek version).
+        // 2. Explicit hybrid mode with cold cache emits dynamic discovery hint (zero hardcoded version / web2api).
+        let mut hybrid_ov = crate::routing::RoutingOverride::default();
+        hybrid_ov.mode = Some("hybrid".to_string());
         let cold_plan = crate::routing::resolve_routing_with_options(
             "deep",
             "1. src/a.rs\n2. src/b.rs\n구현해줘",
-            &crate::routing::RoutingOverride::default(),
+            &hybrid_ov,
             Some(&state_dir),
             None,
             false,
@@ -2573,9 +2576,10 @@ mod tests {
         assert!(cold_msg.contains("route=swarm+delegate_task"), "{}", cold_msg);
         assert!(cold_msg.contains("orchestrator_capabilities(search:'deepseek')"), "{}", cold_msg);
         assert!(!cold_msg.contains("deepseek-v4"), "must not hardcode stale version: {}", cold_msg);
+        assert!(!cold_msg.to_ascii_lowercase().contains("web2api"), "{}", cold_msg);
         assert!(!cold_msg.contains("Codex") && !cold_msg.contains("Claude"), "{}", cold_msg);
 
-        // 3. Cached catalog dynamically resolves newest versions without recompile.
+        // 3. Cached catalog dynamically resolves newest DeepSeek versions in hybrid mode without web2api.
         let store = crate::routing::CatalogStore::new(Some(&state_dir));
         let mut cat = crate::routing::ModelCatalog::default();
         crate::routing::merge_catalog_providers(
@@ -2584,6 +2588,7 @@ mod tests {
                 driver_kind: "opencode".to_string(),
                 available: true,
                 models: vec![
+                    "web2api/gemini-4-neon-thinking".to_string(),
                     "opencode-go/deepseek-v4-pro".to_string(),
                     "opencode-go/deepseek-v5-pro".to_string(),
                     "opencode-go/deepseek-v5.1-flash".to_string(),
@@ -2597,7 +2602,7 @@ mod tests {
         let warm_plan = crate::routing::resolve_routing_with_options(
             "deep",
             "1. src/a.rs\n2. src/b.rs\n구현해줘",
-            &crate::routing::RoutingOverride::default(),
+            &hybrid_ov,
             Some(&state_dir),
             None,
             false,
@@ -2607,28 +2612,32 @@ mod tests {
             warm_plan.deepseek.deep_model.as_deref(),
             Some("opencode-go/deepseek-v5-pro")
         );
+        assert_eq!(warm_plan.review.provider, "gemini");
         let warm_msg = build_pre_invocation_directive(&deep_cls, &warm_plan);
         assert!(warm_msg.contains("opencode-go/deepseek-v5-pro"), "{}", warm_msg);
+        assert!(!warm_msg.to_ascii_lowercase().contains("web2api"), "{}", warm_msg);
         assert!(!warm_msg.contains("Codex") && !warm_msg.contains("Claude"), "{}", warm_msg);
 
-        // 4. Prompt overrides (DeepSeek-first & Gemini-only) and config disable switch.
+        // 4. Default config with prompt overrides (DeepSeek-first & Gemini-only) and disable switch.
         let ds_plan = crate::routing::resolve_routing_with_options(
             "deep",
             "딥시크로 구현해줘",
-            &crate::routing::RoutingOverride::default(),
+            &default_ov,
             Some(&state_dir),
             None,
             false,
         );
         assert_eq!(ds_plan.mode, crate::routing::EffectiveMode::DeepSeek);
+        assert_eq!(ds_plan.review.provider, "gemini");
         let ds_msg = build_pre_invocation_directive(&deep_cls, &ds_plan);
         assert!(ds_msg.contains("DeepSeek-first"), "{}", ds_msg);
         assert!(ds_msg.contains("route=delegate_task"), "{}", ds_msg);
+        assert!(!ds_msg.to_ascii_lowercase().contains("web2api"), "{}", ds_msg);
 
         let gem_override = crate::routing::resolve_routing_with_options(
             "deep",
             "제미나이만 써서 수정해줘",
-            &crate::routing::RoutingOverride::default(),
+            &default_ov,
             Some(&state_dir),
             None,
             false,

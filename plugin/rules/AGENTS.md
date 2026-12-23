@@ -2,17 +2,18 @@
 
 Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call needed).
 
-## 1. Auto-Swarm & Dynamic Hybrid Routing on Turn 1 (`>=2` Independent Slices)
-- Split `>=2`-slice tasks on Turn 1 (skip pure questions, 1-file/doc tweaks; never nest inside a worker).
-- Combine Antigravity native `swarm` (Gemini lineup) and T3 `delegate_task` (OpenCode DeepSeek) dynamically (never delegate to `codex` or `claude-*` from Antigravity):
-  - **Discovery (no stale hardcoded model IDs)**: follow `PreInvocation` directives, run `agentwf routing status`, or call `orchestrator_capabilities(search:"web2api")` / `orchestrator_capabilities(search:"deepseek")` (auto-cached into `_models_cache.json` by `PostToolUse`).
-  - **Gemini `swarm`**: `swarm{action:"title"}` + members in one turn — Coordinator `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator`; writers (`workspace:"share"`, non-overlapping `ONLY touch`/`Do NOT touch`): `quick` `gemini-4-hydrogen-medium`, `research` `gemini-4-hydrogen-high`, `ops` `gemini-helium-medium`, `visual`/ordinary `gemini-helium-high`, `deep` `gemini-4-neon-high` (xhigh debug `gemini-4-neon-xhigh`); `@verifier` (`workspace:"inherit"`, read-only) `model:"gemini-4-neon-xhigh"`; optional `@monitor`/`@narrator` only if in `<skills>` (omit `model`, default Flash).
-  - **OpenCode DeepSeek `delegate_task`** (implementation/research/ops): `delegate_task(isolation:"worktree", mode:"async", target:{"driverKind":"opencode", "model":"<dynamic deepseek>"})` (prefer `driverKind` so T3 resolves healthy accounts automatically; pick newest discovered deep/pro tier for `deep` core impl and flash tier for `quick`/`ops`/`research`; keep `visual`/UI on Gemini unless requested).
-  - Respect per-turn/project routing mode (`hybrid` default, `deepseek` when requested, `gemini` when opted out).
-- Park with `swarm_wait{since:N}`. On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`) or fail over Gemini ↔ OpenCode DeepSeek. Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
+## 1. Auto-Swarm on Turn 1 (`>=2` Independent Slices)
+- Split `>=2`-slice tasks on Turn 1 via native `swarm` (skip pure questions, 1-file/doc tweaks; never nest inside a worker).
+- Call `swarm{action:"title"}` + add members in one turn (Full Gemini Lineup; never delegate to `codex` or `claude-*` from Antigravity):
+  - Coordinator: `gemini-pro-orchestrator-neon` or `gemini-pro-orchestrator`.
+  - Writers (`workspace:"share"`, non-overlapping `ONLY touch`/`Do NOT touch`): `quick` `gemini-4-hydrogen-medium`, `research` `gemini-4-hydrogen-high`, `ops` `gemini-helium-medium`, `visual`/ordinary `gemini-helium-high`, `deep` `gemini-4-neon-high` (xhigh debug `gemini-4-neon-xhigh`).
+  - `@verifier` (`workspace:"inherit"`, read-only): `model:"gemini-4-neon-xhigh"`; posts `VERDICT: PASS|FAIL`.
+  - Optional `@monitor`/`@narrator` only if in `<skills>` (omit `model`, default Flash).
+- **Optional OpenCode DeepSeek workers (explicit opt-in only)**: Only when explicitly requested in the prompt (`"딥시크로"`) or configured via `agentwf routing set --mode hybrid|deepseek`, run non-visual slices via `delegate_task(isolation:"worktree", mode:"async", target:{"driverKind":"opencode", "model":"<dynamic deepseek>"})` (discover models via `PreInvocation`, `agentwf routing status`, or `orchestrator_capabilities(search:"deepseek")`; keep `visual`/UI on Gemini unless requested).
+- Park with `swarm_wait{since:N}`. On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`). Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
 
-## 2. Independent Verification & Read-Only Review Subagents (`web2api` Neon Primary)
-- After non-trivial multi-file/PR edits — and for standalone read-only review subagents — use OpenCode **`web2api` Neon** first (`delegate_task(role:"review", target:{"driverKind":"opencode", "model":"<dynamic web2api neon>"})`, currently `web2api/gemini-4-neon-thinking`), alongside inside-swarm read-only `@verifier` (`model:"gemini-4-neon-xhigh"`). Fall back only to an Antigravity Gemini read-only reviewer subagent (`model:"gemini-4-neon-xhigh"`) when `web2api/*` is unavailable or `cross_review=gemini`. Never use DeepSeek, `codex`, or `claude-*` for reviews.
+## 2. Independent Verification (Native Gemini Only)
+- After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` (or an Antigravity Gemini read-only reviewer subagent with `model:"gemini-4-neon-xhigh"` outside `swarm`) and fix valid P0/P1/P2 findings. Never use `web2api`, DeepSeek, `codex`, or `claude-*` for reviews.
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
