@@ -91,5 +91,5 @@ agentworkflow/
   - `swarm.rs` / `agentwf swarm status|clear`: `share`/`branch` 미착지 워커 차단, `VERDICT: FAIL` 차단 및 `require_swarm_verifier`, 소유권 경로 충돌 경고, Turn 1 `fullyIdle=false` 비동기 대기 허용, 동일 차단 `>=2x` 에스컬레이션(`monitor`/`narrator` 헬퍼 제외).
 - **Phase 7 (Dynamic Multi-Provider Routing — Gemini + DeepSeek via OpenCode, 완료)**:
   - `routing.rs` / `agentwf routing status|refresh|set|clear-cache`: 전역(`~/.config/agentworkflow/routing.json`)·프로젝트(`.agentworkflow.json` `routing`)·환경변수(`AGENTWORKFLOW_ROUTING_MODE`, `AGENTWORKFLOW_DEEPSEEK_ENABLED`) 계층 설정과 `_models_cache.json` 동적 모델 카탈로그(fail-open, 훅 경로 서브프로세스 0회).
-  - `PostToolUse`가 `orchestrator_capabilities` 응답(부분 `search`/`omittedModels` 병합 보존)을 자동 캐시하며, `parse_model_version` 기반 버전/티어 랭킹으로 최신 DeepSeek pro/flash 모델을 하드코딩 없이 선택하고 미가용 시 Gemini로 안전하게 폴백합니다.
+  - `PostToolUse`가 `orchestrator_capabilities` 응답(부분 `search`/`omittedModels` 병합 보존)을 자동 캐시하며, `parse_model_version` 기반 버전/티어 랭킹으로 최신 DeepSeek pro/flash 구현 모델과 `web2api` Neon 리뷰 모델(`select_best_web2api_neon`, 미가용 시 DeepSeek/`@verifier` fallback)을 하드코딩 없이 선택하고 `cross_review`(`hybrid|web2api|gemini|deepseek`)·`review_driver`·`review_provider_instance`·`review_model` 오버라이드를 지원합니다.
   - `pr.rs` / `swarm.rs`가 `delegate_task`의 `driverKind` / 모델 접두사 기반 프로바이더 추론과 `review_model` · `DelegatedChild.model`을 추적합니다.

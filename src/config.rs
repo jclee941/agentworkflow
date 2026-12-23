@@ -769,6 +769,10 @@ mod tests {
                     "deepseek_driver": " OpenCode ",
                     "deepseek_models": { "deep": "  opencode-go/deepseek-v4-pro  " },
                     "category_providers": { "visual": "gemini", "ops": "invalid" },
+                    "cross_review": " web2api-neon ",
+                    "review_driver": " OpenCode ",
+                    "review_provider_instance": " opencode-main ",
+                    "review_model": "  web2api/gemini-4-neon-thinking  ",
                     "cache_ttl_secs": 0
                 }
             }"#,
@@ -788,6 +792,16 @@ mod tests {
             Some("gemini")
         );
         assert_eq!(configured.routing.category_providers.ops, None);
+        assert_eq!(configured.routing.cross_review.as_deref(), Some("web2api"));
+        assert_eq!(configured.routing.review_driver.as_deref(), Some("opencode"));
+        assert_eq!(
+            configured.routing.review_provider_instance.as_deref(),
+            Some("opencode-main")
+        );
+        assert_eq!(
+            configured.routing.review_model.as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
+        );
         assert_eq!(configured.routing.cache_ttl_secs, None);
     }
 }
