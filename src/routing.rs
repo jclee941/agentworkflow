@@ -1504,8 +1504,8 @@ pub(crate) fn resolve_routing_with_options(
         (effective_available == Some(false) || deepseek_catalog_empty_for_workers)
             && !worker_pinned;
     let user_opted_out_deepseek = !cfg.deepseek_enabled
-        || cfg.mode == "gemini"
-        || prompt_pref == PromptProviderPref::PreferGemini;
+        || prompt_pref == PromptProviderPref::PreferGemini
+        || (prompt_pref == PromptProviderPref::Auto && cfg.mode == "gemini");
     let mode = if !cfg.deepseek_enabled || driver_unavailable {
         EffectiveMode::Gemini
     } else {
@@ -3378,6 +3378,41 @@ mod tests {
         assert_eq!(
             format_review_clause(&gem_pin_plan),
             "read-only @verifier (model:'gemini-4-neon-high')"
+        );
+
+        // P2 (re-review): cfg.mode="gemini" with explicit PreferDeepSeek prompt override
+        // resolves DeepSeek mode and preserves cross-review (does not force gemini review).
+        let mut both_cat = ModelCatalog::default();
+        merge_catalog_providers(
+            &mut both_cat,
+            vec![DiscoveredProvider {
+                driver_kind: "opencode".to_string(),
+                available: true,
+                models: vec![
+                    "web2api/gemini-4-neon-thinking".to_string(),
+                    "opencode-go/deepseek-v5-pro".to_string(),
+                ],
+                updated_at: now_secs(),
+            }],
+            false,
+        );
+        store.save(&both_cat).unwrap();
+        let mut gem_mode_ov = RoutingOverride::default();
+        gem_mode_ov.mode = Some("gemini".to_string());
+        let override_plan = resolve_routing_with_options(
+            "deep",
+            "딥시크로 구현해줘",
+            &gem_mode_ov,
+            Some(&td.0),
+            None,
+            false,
+        );
+        assert_eq!(override_plan.mode, EffectiveMode::DeepSeek);
+        assert_eq!(override_plan.cross_review, "hybrid");
+        assert_eq!(override_plan.review.provider, "web2api");
+        assert_eq!(
+            override_plan.review.model.as_deref(),
+            Some("web2api/gemini-4-neon-thinking")
         );
     }
 }
