@@ -392,7 +392,33 @@ fn strip_leading_env_and_wrappers(tokens: &[String]) -> &[String] {
 }
 
 fn is_non_execution_flag(tok: &str) -> bool {
-    matches!(tok, "--help" | "-h" | "--version" | "-V" | "--dry-run")
+    if matches!(tok, "-h" | "-V") {
+        return true;
+    }
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "--help"
+            | "--version"
+            | "--dry-run"
+            | "--no-run"
+            | "--collect-only"
+            | "--co"
+            | "--list"
+            | "--list-tests"
+            | "--listtests"
+            | "--show-config"
+            | "--showconfig"
+            | "--print-config"
+    )
+}
+
+fn pattern_explicitly_allows_flag(pattern_tokens: &[String], tok: &str) -> bool {
+    if tok.starts_with("--") {
+        pattern_tokens.iter().any(|p| p.eq_ignore_ascii_case(tok))
+    } else {
+        pattern_tokens.iter().any(|p| p == tok)
+    }
 }
 
 fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String]) -> bool {
@@ -431,7 +457,7 @@ fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String])
     }
     !seg[pattern_tokens.len()..]
         .iter()
-        .any(|tok| is_non_execution_flag(tok) && !pattern_tokens.iter().any(|p| p == tok))
+        .any(|tok| is_non_execution_flag(tok) && !pattern_explicitly_allows_flag(pattern_tokens, tok))
 }
 
 impl ProjectConfig {
@@ -1063,5 +1089,33 @@ mod tests {
         // Invalid types fail open cleanly.
         let invalid = parse_config_str(r#"{"work_cache_ttl_secs": "fast"}"#);
         assert_eq!(invalid, ProjectConfig::default());
+    }
+
+    #[test]
+    fn extra_verify_command_rejects_case_insensitive_non_exec_flags() {
+        let cfg = parse_config_str(
+            r#"{"extra_verify_commands": ["just test", "pytest", "cargo test"]}"#,
+        );
+        for blocked in [
+            "just test --list",
+            "just test --HELP",
+            "just test --Version",
+            "pytest --collect-only",
+            "pytest --CO",
+            "cargo test --no-run",
+            "just test --listTests",
+            "just test --show-config",
+            "just test --print-config",
+            "pytest -V",
+            "pytest -h",
+        ] {
+            assert!(
+                !cfg.matches_extra_verify_command(blocked),
+                "should block non-exec extra verify command: {}",
+                blocked
+            );
+        }
+        assert!(cfg.matches_extra_verify_command("pytest -v"));
+        assert!(cfg.matches_extra_verify_command("just test --verbose"));
     }
 }

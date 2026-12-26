@@ -1368,8 +1368,38 @@ fn segment_has_non_exec_flag(bin: &str, raw_rest: &[String]) -> bool {
                 }
                 _ => {}
             }
-        } else if bin == "cargo" {
-            if matches!(lower.as_str(), "--no-run" | "--list" | "--help") || tok == "-h" {
+        } else if matches!(
+            bin,
+            "cargo"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "just"
+                | "make"
+                | "pytest"
+                | "vitest"
+                | "jest"
+                | "playwright"
+                | "deno"
+                | "go"
+        ) {
+            if matches!(
+                lower.as_str(),
+                "--no-run"
+                    | "--list"
+                    | "--list-tests"
+                    | "--listtests"
+                    | "--collect-only"
+                    | "--co"
+                    | "--help"
+                    | "--version"
+                    | "--dry-run"
+                    | "--show-config"
+                    | "--showconfig"
+                    | "--print-config"
+            ) || matches!(tok, "-h" | "-V")
+            {
                 return true;
             }
         }
@@ -1589,13 +1619,31 @@ fn segment_is_verification(segment: &str) -> bool {
 
     match bin.as_str() {
         "cargo" => {
-            let sub = rest
-                .first()
-                .filter(|s| s.starts_with('+'))
-                .and_then(|_| rest.get(1))
-                .or_else(|| rest.first());
-            sub.map(|s| matches!(s.as_str(), "test" | "check" | "clippy" | "build" | "nextest"))
-                .unwrap_or(false)
+            let sub_idx = if rest.first().map(|s| s.starts_with('+')).unwrap_or(false) {
+                1usize
+            } else {
+                0usize
+            };
+            match rest.get(sub_idx).map(|s| s.as_str()) {
+                Some("test" | "check" | "clippy" | "build") => true,
+                Some("nextest") => {
+                    // Only `cargo nextest run` executes tests; reject `list`, `show-config`, etc.
+                    let mut i = sub_idx + 1;
+                    while i < rest.len() {
+                        let t = rest[i].as_str();
+                        if t == "--" {
+                            break;
+                        }
+                        if t.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        return t == "run";
+                    }
+                    false
+                }
+                _ => false,
+            }
         }
         "pytest" | "mypy" | "ruff" | "flake8" | "pyright" | "ty" | "vitest" | "jest"
         | "eslint" | "tsc" | "shellcheck" | "golangci-lint" => true,
@@ -1859,9 +1907,21 @@ fn parse_error_field(val: Option<&Value>) -> (bool, String) {
     }
 }
 
+const SHELL_EXIT_KEYS: &[&str] = &["exit_code", "returncode", "exitCode", "return_code"];
+const SHELL_HEADER_MAX_NON_EMPTY_LINES: usize = 3;
+
+fn is_shell_header_terminator(trimmed: &str, lower: &str) -> bool {
+    lower.starts_with("command output:")
+        || lower == "output:"
+        || lower.starts_with("output:")
+        || lower.starts_with("log output:")
+        || trimmed.starts_with("---")
+}
+
 fn detect_shell_header_exit_error(text: &str) -> Option<String> {
     const PHRASES: &[&str] = &[
         "command exited with code",
+        "process exited with code",
         "exited with code",
         "exit status",
         "exit code",
@@ -1873,15 +1933,11 @@ fn detect_shell_header_exit_error(text: &str) -> Option<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("command output:")
-            || lower == "output:"
-            || lower.starts_with("output:")
-            || trimmed.starts_with("---")
-        {
+        if is_shell_header_terminator(trimmed, &lower) {
             break;
         }
         non_empty_seen += 1;
-        if non_empty_seen > 3 {
+        if non_empty_seen > SHELL_HEADER_MAX_NON_EMPTY_LINES {
             break;
         }
         let bytes = lower.as_bytes();
@@ -1935,8 +1991,8 @@ fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> 
     match val {
         Value::Object(obj) => {
             let mut saw_zero_exit = false;
-            for key in ["exit_code", "returncode", "exitCode", "return_code"] {
-                if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
+            for key in SHELL_EXIT_KEYS {
+                if let Some(code) = obj.get(*key).and_then(|v| v.as_i64()) {
                     if code != 0 {
                         return Some(format!("exit code {}", code));
                     }
@@ -1944,8 +2000,8 @@ fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> 
                 }
             }
             if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
-                for key in ["exit_code", "returncode", "exitCode", "return_code"] {
-                    if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
+                for key in SHELL_EXIT_KEYS {
+                    if let Some(code) = meta.get(*key).and_then(|v| v.as_i64()) {
                         if code != 0 {
                             return Some(format!("exit code {}", code));
                         }
@@ -2063,15 +2119,11 @@ fn text_has_terminal_exit_code(text: &str) -> bool {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("command output:")
-            || lower == "output:"
-            || lower.starts_with("output:")
-            || trimmed.starts_with("---")
-        {
+        if is_shell_header_terminator(trimmed, &lower) {
             break;
         }
         non_empty_seen += 1;
-        if non_empty_seen > 6 {
+        if non_empty_seen > SHELL_HEADER_MAX_NON_EMPTY_LINES {
             break;
         }
         let bytes = lower.as_bytes();
@@ -2134,15 +2186,11 @@ fn extract_text_running_session_id(text: &str) -> Option<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("command output:")
-            || lower == "output:"
-            || lower.starts_with("output:")
-            || trimmed.starts_with("---")
-        {
+        if is_shell_header_terminator(trimmed, &lower) {
             break;
         }
         non_empty_seen += 1;
-        if non_empty_seen > 6 {
+        if non_empty_seen > SHELL_HEADER_MAX_NON_EMPTY_LINES {
             break;
         }
         if let Some(rel) = lower.find(PREFIX) {
@@ -2192,20 +2240,13 @@ fn inspect_shell_response_value(val: &Value, depth: usize, out: &mut ShellRespon
     }
     match val {
         Value::Object(obj) => {
-            const EXIT_KEYS: &[&str] = &[
-                "exit_code",
-                "exitCode",
-                "returncode",
-                "return_code",
-                "status_code",
-            ];
-            for key in EXIT_KEYS {
+            for key in SHELL_EXIT_KEYS {
                 if obj.get(*key).and_then(|v| v.as_i64()).is_some() {
                     out.has_terminal_exit = true;
                 }
             }
             if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
-                for key in EXIT_KEYS {
+                for key in SHELL_EXIT_KEYS {
                     if meta.get(*key).and_then(|v| v.as_i64()).is_some() {
                         out.has_terminal_exit = true;
                     }
@@ -6244,12 +6285,13 @@ mod tests {
             ),
             ShellOutcome::Terminal
         );
+        // Non-exit `status_code` must NOT override an explicit running status into Terminal.
         assert_eq!(
             classify_shell_response(
                 Some(&json!({"status_code": 0, "status": "running"})),
                 false
             ),
-            ShellOutcome::Terminal
+            ShellOutcome::Running { session_id: None }
         );
         assert_eq!(
             classify_shell_response(
@@ -6612,5 +6654,82 @@ mod tests {
         let st_after = store.load(cid_tid).0;
         assert_eq!(st_after.continuation_count, 0);
         assert_eq!(st_after.last_turn_id, "t-beta");
+    }
+
+    #[test]
+    fn verifier_audit_shell_symmetry_and_flag_bypasses() {
+        // 1. status_code alone must NOT override an in-flight session_id into Terminal false-pass.
+        let running_with_status = json!({
+            "session_id": 42,
+            "status_code": 1,
+            "output": "running..."
+        });
+        assert_eq!(
+            classify_shell_response(Some(&running_with_status), false),
+            ShellOutcome::Running {
+                session_id: Some("42".to_string())
+            }
+        );
+
+        // 2. 3-line shell header ending with Process exited with code 101 must be detected as error,
+        //    and a 4th-line exit phrase must NOT falsely flip an in-flight session_id into Terminal
+        //    (exact symmetric 3-line header bound across error & terminal detectors).
+        let header_3_lines = "Chunk ID: abc\nWall time: 2.1s\nProcess exited with code 101\nCommand output:\nFAILED";
+        let (has_err, err_msg) = detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"output": header_3_lines})),
+            true,
+        );
+        assert!(has_err, "3-line shell header error must be caught");
+        assert!(err_msg.contains("101"));
+        let body_4th_line = "line 1\nline 2\nline 3\nProcess exited with code 0\n";
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({"session_id": 42, "output": body_4th_line})),
+                false
+            ),
+            ShellOutcome::Running {
+                session_id: Some("42".to_string())
+            }
+        );
+
+        // 3. Antigravity `Log output:` terminates header scan so log body cannot spoof terminal exit.
+        let bg_with_log_body = "Tool is running as a background task with task id: t-99\nLog output:\nProcess exited with code 0\n";
+        assert_eq!(
+            classify_shell_response(Some(&json!({"output": bg_with_log_body})), false),
+            ShellOutcome::Running { session_id: None }
+        );
+
+        // 4. Post-`--` non-exec flags for npm/pnpm/yarn/bun/just and `cargo nextest list` rejected.
+        for rejected in [
+            "npm test -- --help",
+            "npm run test -- --version",
+            "pnpm run test -- --listTests",
+            "yarn test -- --help",
+            "bun test -- --help",
+            "just test -- --help",
+            "cargo nextest list",
+            "cargo nextest show-config",
+            "cargo nextest",
+        ] {
+            assert!(
+                !segment_is_verification(rejected),
+                "should reject non-exec command: {}",
+                rejected
+            );
+        }
+        // Real `cargo nextest run` and forwarding normal test flags remain accepted.
+        for accepted in [
+            "cargo nextest run",
+            "cargo +nightly nextest run --workspace",
+            "npm test -- --runInBand",
+            "bun test -- --bail",
+        ] {
+            assert!(
+                segment_is_verification(accepted),
+                "should accept real verification command: {}",
+                accepted
+            );
+        }
     }
 }

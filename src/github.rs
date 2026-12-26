@@ -1104,7 +1104,18 @@ fn parse_json_after_leading_lines(text: &str, max_skipped_lines: usize) -> Optio
 
         let line_trimmed = raw_line.trim();
         if line_trimmed.starts_with('[') || line_trimmed.starts_with('{') {
-            return parse_json_object_or_array(&text[line_start..]);
+            if let Some(val) = parse_json_object_or_array(&text[line_start..]) {
+                return Some(val);
+            }
+        }
+        if let Some(cr_pos) = raw_line.rfind('\r') {
+            let after_cr = &raw_line[cr_pos + 1..];
+            let after_cr_trimmed = after_cr.trim_start();
+            if after_cr_trimmed.starts_with('[') || after_cr_trimmed.starts_with('{') {
+                if let Some(val) = parse_json_object_or_array(&text[line_start + cr_pos + 1..]) {
+                    return Some(val);
+                }
+            }
         }
         skipped += 1;
         if skipped > max_skipped_lines {
@@ -7284,5 +7295,18 @@ esac
 
         // Assign milestone to issue/PR
         assign_issue_milestone_via_gh("Owner/Repo", 12, 5, Some(&bin)).unwrap();
+    }
+
+    #[test]
+    fn extract_json_tolerates_bracketed_log_prefix_and_cr_spinner() {
+        let bracketed = "Command exited with code 0.\n\nCommand output:\n[info] Working...\n{\"number\":10,\"milestone\":{\"number\":2,\"title\":\"M2\"}}";
+        let val = extract_json_value_from_text(bracketed).expect("should skip [info] prefix");
+        assert_eq!(val["number"], 10);
+        assert_eq!(val["milestone"]["number"], 2);
+
+        let cr_spinner = "Working...\r{\"number\":11,\"milestone\":{\"number\":3,\"title\":\"M3\"}}";
+        let val2 = extract_json_value_from_text(cr_spinner).expect("should parse after CR spinner");
+        assert_eq!(val2["number"], 11);
+        assert_eq!(val2["milestone"]["number"], 3);
     }
 }
