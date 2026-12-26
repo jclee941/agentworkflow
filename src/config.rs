@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub const PROJECT_CONFIG_FILE: &str = ".agentworkflow.json";
 pub const DEFAULT_MILESTONE_CACHE_TTL_SECS: u64 = 21_600;
+pub const DEFAULT_WORK_CACHE_TTL_SECS: u64 = 3_600;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 fn default_true() -> bool {
@@ -43,6 +44,10 @@ pub struct ProjectConfig {
     #[serde(default = "default_milestone_exclude_labels")]
     pub milestone_exclude_labels: Vec<String>,
     pub milestone_cache_ttl_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub check_github_duplicates: bool,
+    pub require_no_duplicates: Option<bool>,
+    pub work_cache_ttl_secs: Option<u64>,
     pub routing: crate::routing::RoutingOverride,
 }
 
@@ -65,6 +70,9 @@ impl Default for ProjectConfig {
             milestone_exclude_issues: Vec::new(),
             milestone_exclude_labels: default_milestone_exclude_labels(),
             milestone_cache_ttl_secs: None,
+            check_github_duplicates: true,
+            require_no_duplicates: None,
+            work_cache_ttl_secs: None,
             routing: crate::routing::RoutingOverride::default(),
         }
     }
@@ -111,6 +119,9 @@ fn parse_config_str(raw: &str) -> ProjectConfig {
     cfg.milestone_exclude_labels.dedup();
     if cfg.milestone_cache_ttl_secs == Some(0) {
         cfg.milestone_cache_ttl_secs = None;
+    }
+    if cfg.work_cache_ttl_secs == Some(0) {
+        cfg.work_cache_ttl_secs = None;
     }
     cfg.routing.normalize();
     cfg
@@ -426,6 +437,14 @@ impl ProjectConfig {
         self.milestone_cache_ttl_secs
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_MILESTONE_CACHE_TTL_SECS)
+    }
+
+    /// Returns the effective GitHub work cache TTL in seconds (`DEFAULT_WORK_CACHE_TTL_SECS`
+    /// when unset or zero).
+    pub fn effective_work_cache_ttl_secs(&self) -> u64 {
+        self.work_cache_ttl_secs
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_WORK_CACHE_TTL_SECS)
     }
 
     /// Returns `true` if `path` matches any configured entry in `ignore_dirty_paths`
@@ -939,5 +958,54 @@ mod tests {
         let custom_ttl = parse_config_str(r#"{"milestone_cache_ttl_secs": 3600}"#);
         assert_eq!(custom_ttl.milestone_cache_ttl_secs, Some(3600));
         assert_eq!(custom_ttl.effective_milestone_cache_ttl_secs(), 3600);
+    }
+
+    #[test]
+    fn duplicate_work_config_fields_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert!(def.check_github_duplicates);
+        assert_eq!(def.require_no_duplicates, None);
+        assert_eq!(def.work_cache_ttl_secs, None);
+        assert_eq!(DEFAULT_WORK_CACHE_TTL_SECS, 3_600);
+        assert_eq!(def.effective_work_cache_ttl_secs(), 3_600);
+
+        // Omitted fields preserve defaults (`check_github_duplicates: true`, `require_no_duplicates: None`).
+        let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
+        assert!(omitted.check_github_duplicates);
+        assert_eq!(omitted.require_no_duplicates, None);
+        assert_eq!(omitted.work_cache_ttl_secs, None);
+        assert_eq!(omitted.effective_work_cache_ttl_secs(), 3_600);
+
+        // Explicit `null` keeps `None` (auto-enforce hard collisions when cache exists).
+        let explicit_null = parse_config_str(r#"{"require_no_duplicates": null}"#);
+        assert_eq!(explicit_null.require_no_duplicates, None);
+
+        // Explicit `Some(true)` (strict >=0.60) and `Some(false)` (opt-out) + `0` TTL normalization.
+        let strict = parse_config_str(
+            r#"{
+                "check_github_duplicates": false,
+                "require_no_duplicates": true,
+                "work_cache_ttl_secs": 0
+            }"#,
+        );
+        assert!(!strict.check_github_duplicates);
+        assert_eq!(strict.require_no_duplicates, Some(true));
+        assert_eq!(strict.work_cache_ttl_secs, None);
+        assert_eq!(strict.effective_work_cache_ttl_secs(), 3_600);
+
+        let opt_out = parse_config_str(
+            r#"{
+                "require_no_duplicates": false,
+                "work_cache_ttl_secs": 900
+            }"#,
+        );
+        assert!(opt_out.check_github_duplicates);
+        assert_eq!(opt_out.require_no_duplicates, Some(false));
+        assert_eq!(opt_out.work_cache_ttl_secs, Some(900));
+        assert_eq!(opt_out.effective_work_cache_ttl_secs(), 900);
+
+        // Invalid types fail open cleanly.
+        let invalid = parse_config_str(r#"{"work_cache_ttl_secs": "fast"}"#);
+        assert_eq!(invalid, ProjectConfig::default());
     }
 }

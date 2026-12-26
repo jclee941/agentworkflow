@@ -25,3 +25,8 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 - Skip permanent ledger/state issues (`improvement-loop-ledger`, `improvement-loop-state`, or `milestone_exclude_issues`).
 - Keep milestones current: close completed (`open_issues == 0`: `agentwf milestone close --number <m>`); roll/migrate overdue (`due_on < today`: `agentwf milestone update --number <m> --due YYYY-MM-DD`); create next milestone when none fits (`agentwf milestone create`); run `agentwf milestone audit --strict` during triage/sweeps.
 - Auto-enforced on Stop whenever open milestones exist (`require_milestone` defaults to `auto`; set `false` only to opt out).
+
+## 5. GitHub Duplicate Issue & Active Work Guard
+- Before filing a new issue or opening a parallel PR, run `agentwf issue check-dup --title "..." --refresh` (or follow `[github-dup]` hints / `agentwf issue sync`).
+- Never file a duplicate open issue or open a second PR closing an issue (`Closes #<n>`) or modifying files already targeted by an open PR without coordinating or closing the duplicate.
+- Run `agentwf issue audit --strict` during triage sweeps; if a flagged match is intentionally distinct, run `agentwf issue ack-dup -c <id> --number <n>`.

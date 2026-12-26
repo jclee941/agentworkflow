@@ -58,13 +58,14 @@ agentworkflow/
 │   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
 │   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
 │   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json, 21600s TTL)·.git/config 감지·{owner}/{repo} 해석·패시브 view/link_pull_request 백필·Closes #<n>·.github/ 템플릿
+│   ├── dup.rs                         # GitHub 중복 이슈·활성 PR/파일 충돌 캐시(_github_work_cache.json, 3600s TTL)·유사도/하드 충돌 검사·ack-dup 상태 관리
 │   ├── swarm.rs                       # Swarm/Worktree 원장, git push/범위/refspec 착지, 엄격 소유권 경로 추출, 반복 차단 에스컬레이션
 │   ├── routing.rs                     # Gemini+OpenCode DeepSeek 동적 모델 탐색·버전 랭킹·계층 설정·디렉티브 포맷터
 │   ├── hooks.rs                       # 엄격 protojson 핸들러, 종료코드·임시경로 필터, set -o pipefail/set -e 검증 파서
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기(닫힘·마일스톤·응답 URL 추출)·명시 verdict 리뷰 게이트 추적
-│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (require_milestone auto/bool·exclude_labels·cache_ttl·routing 포함)
+│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (require_milestone auto/bool·exclude_labels·cache_ttl·check_github_duplicates·require_no_duplicates·work_cache_ttl_secs·routing 포함)
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
 │   └── cli.rs                         # status/init/pause/resume/done/clear(--older-than)/plan/issue/milestone/swarm/routing/pr/stats/hook/install CLI
 ├── plugin/
@@ -102,3 +103,4 @@ agentworkflow/
   - **결함 #6 (PR URL & 리뷰 verdict)**: `gh pr create`의 응답 텍스트/JSON에서 PR URL을 추출하고(`VAR=$(gh pr create ...)` 포함), `task_status`는 명시적 `VERDICT: PASS|FAIL`(`crate::swarm::find_last_verdict`)이 확인될 때만 승인합니다.
   - **결함 #7 (오래된 상태 TTL 정리)**: `BoulderStore::clear_older_than` 및 `agentwf clear --older-than DAYS`로 `paused`·`_*.json`·비소유 JSON을 보호하며 오래된 비일시정지 상태만 정리합니다.
   - **GitHub 마일스톤 통합**: `LinkedIssue`/`IssueTracking`/`PrTracking` 마일스톤 필드, `IssueToolEvent::MilestoneAssigned`, `PrToolEvent::{PrClosed, PrMilestoneSet}`, `_milestones_cache.json`(`MilestoneCacheStore`·기본 `21600`s `milestone_cache_ttl_secs`·`PostToolUse` 패시브 캐싱 및 `gh issue view`/`gh pr view`/`link_pull_request` 백필·훅 무서브프로세스 `.git/config` 저장소 감지·`{owner}/{repo}` 플레이스홀더 해석), 콜드/만료 캐시 포함 턴 시작 디렉티브 힌트(`inject_github_milestones`), 자동 강제 `Stop` 게이트(`require_milestone` 기본 `auto`: 열린 마일스톤 존재 시 자동 활성, `true`/`false` 지원; PR ↔ `Closes #<n>` 마일스톤 일치·닫힌 마일스톤 차단·`milestone_exclude_labels` 기본 `["improvement-loop-ledger", "improvement-loop-state"]`·`milestone_exclude_issues`), `issue link --milestone`, `pr set --milestone`, `agentwf milestone status|list|sync|create|update|close|assign [--apply]|audit [--strict] [--exclude-label LABEL]|clear` CLI 및 `plugin/rules/AGENTS.md` Section 4(`GitHub Milestones (Strict Keep-Current)`) 규칙을 포함합니다.
+  - **GitHub 중복 이슈·활성 작업 가드**: `src/dup.rs`와 `_github_work_cache.json`(기본 `3600`s `work_cache_ttl_secs`)으로 열린 이슈·활성 PR 및 PR 대상 파일 목록을 훅 무서브프로세스 캐시로 유지하고, 턴 시작 시 `[github-dup]` 힌트를 주입합니다. `check_github_duplicates`(기본 `true`)와 `require_no_duplicates`(`None`=캐시 존재 시 하드 충돌 자동 차단, `Some(true)`=`>=0.60` 유사도 포함 엄격 차단, `Some(false)`=비활성화) 게이트, `agentwf issue sync|check-dup|audit [--strict]|ack-dup` CLI, `plugin/rules/AGENTS.md` Section 5(`GitHub Duplicate Issue & Active Work Guard`) 규칙을 포함합니다.
