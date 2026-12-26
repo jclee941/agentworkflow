@@ -857,6 +857,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
                 "patch_file",
                 "Bash",
                 "shell_command",
+                "write_stdin",
                 "local_shell_call",
             ]
             .into_iter(),
@@ -4601,4 +4602,569 @@ esac
     assert!(audit_clean.status.success(), "{}", String::from_utf8_lossy(&audit_clean.stderr));
     let audit_val: Value = serde_json::from_slice(&audit_clean.stdout).unwrap();
     assert_eq!(audit_val["clean"], true);
+}
+
+#[test]
+fn measured_six_bugs_and_gh_spinner_e2e() {
+    let td = TempDir::new("measured-six-bugs");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("ws");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+
+    let call_hook = |codex: bool, event: &str, payload: Value| -> Value {
+        let args: Vec<&str> = if codex {
+            vec!["hook", "--codex", event]
+        } else {
+            vec!["hook", event]
+        };
+        let out = run_bin(&args, &state_dir, &fake_home, Some(&payload.to_string()));
+        assert!(
+            out.status.success(),
+            "hook {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json from {:?}: {} raw={}",
+                args,
+                e,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        let errs = if codex {
+            validate_codex_hook_output(event, &val)
+        } else {
+            validate_hook_output(event, &val)
+        };
+        assert!(errs.is_empty(), "schema errors for {:?}: {:?} val={}", args, errs, val);
+        val
+    };
+
+    let load_state = |cid: &str| -> Value {
+        let out = run_bin(&["status", "-c", cid, "--json"], &state_dir, &fake_home, None);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        val["state"].clone()
+    };
+
+    let src_lib = ws_dir.join("src/lib.rs");
+    let src_lib_s = src_lib.to_string_lossy().into_owned();
+    fs::write(&src_lib, "pub fn answer() -> i32 { 42 }\n").unwrap();
+
+    // -----------------------------------------------------------------------
+    // P1-1: Async verification + Codex write_stdin completion
+    // -----------------------------------------------------------------------
+    {
+        // Codex async exec_command -> pending -> write_stdin exit_code 101 -> pass
+        let sid = "c-p1-1-codex";
+        let _ = call_hook(
+            true,
+            "UserPromptSubmit",
+            json!({"session_id": sid, "cwd": ws, "turn_id": "1", "prompt": "src/lib.rs 수정하고 테스트"}),
+        );
+        let _ = call_hook(
+            true,
+            "PostToolUse",
+            json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "edit_file",
+                "tool_input": {"Path": src_lib_s}
+            }),
+        );
+        let _ = call_hook(
+            true,
+            "PostToolUse",
+            json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "exec_command",
+                "tool_input": {"cmd": "cargo test"},
+                "tool_response": {
+                    "chunk_id": "428d3d",
+                    "wall_time_seconds": 1.0,
+                    "session_id": 90766,
+                    "output": "running 1 test\n"
+                }
+            }),
+        );
+        let st_running = load_state(sid);
+        assert!(
+            !st_running["dirty_files"].as_array().unwrap().is_empty(),
+            "async exec_command must not clear dirty_files: {}",
+            st_running
+        );
+        let stop_running = call_hook(
+            true,
+            "Stop",
+            json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+        );
+        assert_eq!(stop_running["decision"], "block", "{}", stop_running);
+
+        let _ = call_hook(
+            true,
+            "PostToolUse",
+            json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "write_stdin",
+                "tool_input": {"session_id": 90766, "chars": ""},
+                "tool_response": {"exit_code": 101, "output": "FAILED"}
+            }),
+        );
+        let st_failed = load_state(sid);
+        assert_eq!(st_failed["last_verification_ok"], false, "{}", st_failed);
+        assert!(
+            !st_failed["dirty_files"].as_array().unwrap().is_empty(),
+            "failed write_stdin must keep dirty_files: {}",
+            st_failed
+        );
+        let stop_failed = call_hook(
+            true,
+            "Stop",
+            json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+        );
+        assert_eq!(stop_failed["decision"], "block", "{}", stop_failed);
+
+        let _ = call_hook(
+            true,
+            "PostToolUse",
+            json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "exec_command",
+                "tool_input": {"cmd": "cargo test"},
+                "tool_response": {"exit_code": 0, "output": "test result: ok"}
+            }),
+        );
+        let st_ok = load_state(sid);
+        assert!(st_ok["dirty_files"].as_array().unwrap().is_empty(), "{}", st_ok);
+        let stop_ok = call_hook(
+            true,
+            "Stop",
+            json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+        );
+        assert_eq!(stop_ok, json!({}), "{}", stop_ok);
+
+        // Antigravity backgrounded run_command -> must not clear dirty_files
+        let cid = "c-p1-1-agy";
+        let _ = call_hook(
+            false,
+            "PreInvocation",
+            json!({"conversationId": cid, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "src/lib.rs 수정"}),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": "Command is still running in the background"
+            }),
+        );
+        let st_agy = load_state(cid);
+        assert!(
+            !st_agy["dirty_files"].as_array().unwrap().is_empty(),
+            "backgrounded run_command must not clear dirty_files: {}",
+            st_agy
+        );
+        let stop_agy = call_hook(
+            false,
+            "Stop",
+            json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+        );
+        assert_eq!(stop_agy["decision"], "continue", "{}", stop_agy);
+    }
+
+    // -----------------------------------------------------------------------
+    // P1-2: Build pass (clears dirty_files) then test fail -> Stop still blocks
+    // -----------------------------------------------------------------------
+    for codex in [true, false] {
+        let id = if codex { "c-p1-2-codex" } else { "c-p1-2-agy" };
+        let expect_block = if codex { "block" } else { "continue" };
+
+        if codex {
+            let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": id, "cwd": ws, "turn_id": "1", "prompt": "빌드하고 테스트 수정"}));
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": "cargo build"}, "tool_response": {"exit_code": 0, "output": "Finished"}}));
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": "cargo test"}, "tool_response": {"exit_code": 101, "output": "test failed"}}));
+        } else {
+            let _ = call_hook(false, "PreInvocation", json!({"conversationId": id, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "빌드하고 테스트 수정"}));
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}));
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo build"}}, "toolResult": "Command exited with code 0.\n\nFinished"}));
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 101.\n\ntest failed"}));
+        }
+
+        let st_mid = load_state(id);
+        assert!(st_mid["dirty_files"].as_array().unwrap().is_empty(), "cargo build should clear dirty_files: {}", st_mid);
+        assert_eq!(st_mid["last_verification_ok"], false, "cargo test fail must persist: {}", st_mid);
+
+        let stop_blk = if codex {
+            call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false}))
+        } else {
+            call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}))
+        };
+        assert_eq!(stop_blk["decision"], expect_block, "id={} stop={}", id, stop_blk);
+
+        // Read-only turn after failed verification must still allow Stop.
+        let ro_stop = if codex {
+            let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": id, "cwd": ws, "turn_id": "2", "prompt": "이 함수 설명해줘?"}));
+            call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false}))
+        } else {
+            let _ = call_hook(false, "PreInvocation", json!({"conversationId": id, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 20, "lastUserInput": "이 함수 설명해줘?"}));
+            call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}))
+        };
+        assert_eq!(ro_stop, json!({}), "read-only turn after failed verify must allow stop (id={}): {}", id, ro_stop);
+
+        // Passing cargo test clears blocker even on a fresh action turn.
+        if codex {
+            let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": id, "cwd": ws, "turn_id": "3", "prompt": "테스트 다시 실행"}));
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": "cargo test"}, "tool_response": {"exit_code": 0, "output": "ok"}}));
+            assert_eq!(call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false})), json!({}));
+        } else {
+            let _ = call_hook(false, "PreInvocation", json!({"conversationId": id, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 30, "lastUserInput": "테스트 다시 실행"}));
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+            assert_eq!(call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true})), json!({}));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // P1-3: Post-edit peer review & swarm verifier invalidation
+    // -----------------------------------------------------------------------
+    fs::write(ws_dir.join(".agentworkflow.json"), r#"{"require_peer_review": true}"#).unwrap();
+    for codex in [true, false] {
+        let id = if codex { "c-p1-3-pr-codex" } else { "c-p1-3-pr-agy" };
+        let expect_block = if codex { "block" } else { "continue" };
+
+        let edit_and_verify = |step: u64| {
+            if codex {
+                let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+                let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": "cargo test"}, "tool_response": {"exit_code": 0, "output": "ok"}}));
+            } else {
+                let _ = step;
+                let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}));
+                let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+            }
+        };
+        let stop_call = || {
+            if codex {
+                call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false}))
+            } else {
+                call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}))
+            }
+        };
+
+        if codex {
+            let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": id, "cwd": ws, "turn_id": "1", "prompt": "리뷰 게이트 수정"}));
+        } else {
+            let _ = call_hook(false, "PreInvocation", json!({"conversationId": id, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "리뷰 게이트 수정"}));
+        }
+        edit_and_verify(1);
+        assert_eq!(stop_call()["decision"], expect_block);
+
+        let rev = run_bin(
+            &["pr", "review", "-c", id, "--provider", "gemini", "--status", "approved"],
+            &state_dir,
+            &fake_home,
+            None,
+        );
+        assert!(rev.status.success(), "{}", String::from_utf8_lossy(&rev.stderr));
+        assert_eq!(stop_call(), json!({}), "approved review must allow stop (id={})", id);
+
+        // Editing again must invalidate persisted review_status -> "" and re-block Stop.
+        edit_and_verify(2);
+        let st_after = load_state(id);
+        assert_eq!(st_after["pr"]["review_status"], "", "edit must clear approved review_status: {}", st_after);
+        let reblk = stop_call();
+        assert_eq!(reblk["decision"], expect_block, "id={} stop={}", id, reblk);
+    }
+
+    // Swarm verifier invalidation
+    fs::write(ws_dir.join(".agentworkflow.json"), r#"{"require_swarm_verifier": true}"#).unwrap();
+    {
+        let cid = "c-p1-3-swarm";
+        let _ = call_hook(
+            false,
+            "PreInvocation",
+            json!({"conversationId": cid, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "스웜 검증 테스트"}),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-a", "workspace": "share", "brief": "slice"}}
+            }),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "read_board"},
+                "toolResult": {
+                    "messages": [
+                        {"seq": 1, "agent": "worker-a", "text": "@coordinator [done] abc1234 done"},
+                        {"seq": 2, "agent": "verifier", "text": "@coordinator [done] VERDICT: PASS"}
+                    ]
+                }
+            }),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "git cherry-pick --no-commit abc1234"}}}),
+        );
+        assert_eq!(load_state(cid)["swarm"]["verifier_passed"], true);
+        let ok_before = call_hook(
+            false,
+            "Stop",
+            json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+        );
+        assert_eq!(ok_before, json!({}), "{}", ok_before);
+
+        // Edit invalidates verifier_passed even after cargo test succeeds.
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}),
+        );
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}),
+        );
+        let st_inv = load_state(cid);
+        assert_eq!(st_inv["swarm"]["verifier_passed"], false, "{}", st_inv);
+        let blk_inv = call_hook(
+            false,
+            "Stop",
+            json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+        );
+        assert_eq!(blk_inv["decision"], "continue", "{}", blk_inv);
+        assert!(
+            blk_inv["reason"].as_str().unwrap().contains("require_swarm_verifier"),
+            "{}",
+            blk_inv
+        );
+
+        // Fresh verifier PASS restores Stop allow.
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "read_board"},
+                "toolResult": {
+                    "messages": [
+                        {"seq": 3, "agent": "verifier", "text": "@coordinator [done] VERDICT: PASS"}
+                    ]
+                }
+            }),
+        );
+        let ok_after = call_hook(
+            false,
+            "Stop",
+            json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+        );
+        assert_eq!(ok_after, json!({}), "{}", ok_after);
+    }
+    fs::remove_file(ws_dir.join(".agentworkflow.json")).unwrap();
+
+    // -----------------------------------------------------------------------
+    // P2-4: Same-prompt new turn continuation reset
+    // -----------------------------------------------------------------------
+    {
+        // Codex: 4 Stops clear pending_continuation -> same prompt turn_id="99" resets to 0 & injects directive -> Stop blocks 1/3
+        let sid = "c-p2-4-codex";
+        let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": sid, "cwd": ws, "turn_id": "1", "prompt": "다해"}));
+        let _ = call_hook(true, "PostToolUse", json!({"session_id": sid, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+        for i in 1..=3 {
+            let blk = call_hook(true, "Stop", json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}));
+            assert_eq!(blk["decision"], "block", "iter={}: {}", i, blk);
+        }
+        assert_eq!(call_hook(true, "Stop", json!({"session_id": sid, "cwd": ws, "stop_hook_active": false})), json!({}));
+        assert_eq!(load_state(sid)["pending_continuation"], false);
+
+        let up2 = call_hook(true, "UserPromptSubmit", json!({"session_id": sid, "cwd": ws, "turn_id": "99", "prompt": "다해"}));
+        let ctx = up2["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("");
+        assert!(!ctx.trim().is_empty(), "expected non-empty directive on new turn: {}", up2);
+        assert_eq!(load_state(sid)["continuation_count"], 0);
+        let _ = call_hook(true, "PostToolUse", json!({"session_id": sid, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+        let blk_new = call_hook(true, "Stop", json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}));
+        assert_eq!(blk_new["decision"], "block", "{}", blk_new);
+        assert!(blk_new["reason"].as_str().unwrap().contains("1/3"), "{}", blk_new);
+
+        // Codex mid-turn abort: turn_id="1" Stop #1 (pending_continuation=true) -> same prompt turn_id="2" resets continuation_count=0
+        let sid_abort = "c-p2-4-codex-abort";
+        let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": sid_abort, "cwd": ws, "turn_id": "1", "prompt": "다해"}));
+        let _ = call_hook(true, "PostToolUse", json!({"session_id": sid_abort, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+        assert_eq!(call_hook(true, "Stop", json!({"session_id": sid_abort, "cwd": ws, "stop_hook_active": false}))["decision"], "block");
+        let st_mid = load_state(sid_abort);
+        assert_eq!(st_mid["continuation_count"], 1);
+        assert_eq!(st_mid["pending_continuation"], true);
+        let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": sid_abort, "cwd": ws, "turn_id": "2", "prompt": "다해"}));
+        assert_eq!(load_state(sid_abort)["continuation_count"], 0);
+
+        // Antigravity: 4 Stops clear pending_continuation -> same prompt initialNumSteps=99 resets to 0 & injects directive -> Stop continues 1/3
+        let cid = "c-p2-4-agy";
+        let _ = call_hook(false, "PreInvocation", json!({"conversationId": cid, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "다해"}));
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}));
+        for i in 1..=3 {
+            let blk = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
+            assert_eq!(blk["decision"], "continue", "iter={}: {}", i, blk);
+        }
+        assert_eq!(
+            call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true})),
+            json!({})
+        );
+        assert_eq!(load_state(cid)["pending_continuation"], false);
+
+        let pre2 = call_hook(false, "PreInvocation", json!({"conversationId": cid, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 99, "lastUserInput": "다해"}));
+        let dir = pre2["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap_or("");
+        assert!(!dir.trim().is_empty(), "expected non-empty directive on new Agy turn: {}", pre2);
+        assert_eq!(load_state(cid)["continuation_count"], 0);
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}));
+        let blk_agy_new = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
+        assert_eq!(blk_agy_new["decision"], "continue", "{}", blk_agy_new);
+        assert!(blk_agy_new["reason"].as_str().unwrap().contains("1/3"), "{}", blk_agy_new);
+    }
+
+    // -----------------------------------------------------------------------
+    // P2-5: Quality guard string literal zero false positives vs real todo!()
+    // -----------------------------------------------------------------------
+    {
+        let clean_rs = ws_dir.join("src/clean_literals.rs");
+        let clean_py = ws_dir.join("src/clean_literals.py");
+        let clean_ts = ws_dir.join("src/clean_literals.ts");
+        fs::write(&clean_rs, "pub const HINT: &str = \"Replace todo!() before shipping.\";\n").unwrap();
+        fs::write(&clean_py, "msg = \"raise NotImplementedError\"\n").unwrap();
+        fs::write(&clean_ts, "const s = \"debugger;\";\n").unwrap();
+
+        let cid = "c-p2-5";
+        let _ = call_hook(false, "PreInvocation", json!({"conversationId": cid, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "리터럴 수정"}));
+        for p in [&clean_rs, &clean_py, &clean_ts] {
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": p.to_string_lossy()}}}));
+        }
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+        let clean_stop = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
+        assert_eq!(clean_stop, json!({}), "string literals must not false-positive: {}", clean_stop);
+
+        let bad_rs = ws_dir.join("src/real_todo.rs");
+        fs::write(&bad_rs, "pub fn f() { todo!() }\n").unwrap();
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": bad_rs.to_string_lossy()}}}));
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+        let bad_stop = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
+        assert_eq!(bad_stop["decision"], "continue", "{}", bad_stop);
+        assert!(bad_stop["reason"].as_str().unwrap().contains("todo_macro"), "{}", bad_stop);
+    }
+
+    // -----------------------------------------------------------------------
+    // P2-6: Non-executing verification flags rejected; `-v` accepted
+    // -----------------------------------------------------------------------
+    for codex in [true, false] {
+        let id = if codex { "c-p2-6-codex" } else { "c-p2-6-agy" };
+        let expect_block = if codex { "block" } else { "continue" };
+
+        if codex {
+            let _ = call_hook(true, "UserPromptSubmit", json!({"session_id": id, "cwd": ws, "turn_id": "1", "prompt": "src/lib.rs 수정"}));
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "edit_file", "tool_input": {"Path": src_lib_s}}));
+        } else {
+            let _ = call_hook(false, "PreInvocation", json!({"conversationId": id, "workspacePaths": [ws], "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "src/lib.rs 수정"}));
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": src_lib_s}}}));
+        }
+
+        for cmd in [
+            "cargo test --help",
+            "pytest --version",
+            "pytest -V",
+            "make -n test",
+            "cargo test --no-run",
+        ] {
+            if codex {
+                let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": cmd}, "tool_response": {"exit_code": 0, "output": "ok"}}));
+            } else {
+                let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "toolResult": "Command exited with code 0.\n\nok"}));
+            }
+        }
+        let st_nonexec = load_state(id);
+        assert!(
+            !st_nonexec["dirty_files"].as_array().unwrap().is_empty(),
+            "non-exec flags must not clear dirty_files (id={}): {}",
+            id,
+            st_nonexec
+        );
+        let blk = if codex {
+            call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false}))
+        } else {
+            call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}))
+        };
+        assert_eq!(blk["decision"], expect_block, "id={} blk={}", id, blk);
+
+        // `cargo test -v` (lowercase verbose) MUST still count as verification.
+        if codex {
+            let _ = call_hook(true, "PostToolUse", json!({"session_id": id, "cwd": ws, "tool_name": "exec_command", "tool_input": {"cmd": "cargo test -v"}, "tool_response": {"exit_code": 0, "output": "ok"}}));
+            assert!(load_state(id)["dirty_files"].as_array().unwrap().is_empty());
+            assert_eq!(call_hook(true, "Stop", json!({"session_id": id, "cwd": ws, "stop_hook_active": false})), json!({}));
+        } else {
+            let _ = call_hook(false, "PostToolUse", json!({"conversationId": id, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test -v"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+            assert!(load_state(id)["dirty_files"].as_array().unwrap().is_empty());
+            assert_eq!(call_hook(false, "Stop", json!({"conversationId": id, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true})), json!({}));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bonus #7: gh CLI `Working...` spinner JSON milestone backfill
+    // -----------------------------------------------------------------------
+    {
+        let cid = "c-gh-spinner";
+        let link = run_bin(
+            &[
+                "issue",
+                "link",
+                "-c",
+                cid,
+                "--url",
+                "https://github.com/jclee941/agentworkflow/issues/10",
+                "--title",
+                "Spinner backfill",
+            ],
+            &state_dir,
+            &fake_home,
+            None,
+        );
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let _ = call_hook(
+            false,
+            "PostToolUse",
+            json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue view 10 --repo jclee941/agentworkflow --json number,milestone"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\nWorking...\r\n{\"number\":10,\"milestone\":{\"number\":2,\"title\":\"M2\"}}"
+            }),
+        );
+        let iss_out = run_bin(&["issue", "status", "-c", cid, "--json"], &state_dir, &fake_home, None);
+        assert!(iss_out.status.success(), "{}", String::from_utf8_lossy(&iss_out.stderr));
+        let iss_val: Value = serde_json::from_slice(&iss_out.stdout).unwrap();
+        let linked = iss_val["issues"]["linked"].as_array().unwrap();
+        assert_eq!(linked[0]["number"], 10, "{}", iss_val);
+        assert_eq!(linked[0]["milestone_number"], 2, "{}", iss_val);
+    }
 }
