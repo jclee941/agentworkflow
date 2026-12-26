@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_CONTINUATIONS: usize = 3;
 pub const MAX_VERIFICATION_HISTORY: usize = 20;
+pub const MAX_PENDING_VERIFICATIONS: usize = 16;
 const MAX_EDITED_THIS_TURN: usize = 64;
 const MAX_LAST_USER_INPUT_CHARS: usize = 512;
 
@@ -102,6 +103,14 @@ pub struct VerificationRecord {
     pub at: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PendingVerification {
+    pub session_id: String,
+    pub command: String,
+    pub started_at: f64,
+}
+
 pub use crate::pr::PrTracking;
 pub type PrState = PrTracking;
 
@@ -119,6 +128,8 @@ pub struct BoulderState {
     pub checklist: Vec<ChecklistItem>,
     pub dirty_files: Vec<String>,
     pub verifications: Vec<VerificationRecord>,
+    #[serde(default)]
+    pub pending_verifications: Vec<PendingVerification>,
     pub last_verified_at: Option<f64>,
     pub last_verified_command: String,
     pub last_verification_ok: Option<bool>,
@@ -131,6 +142,8 @@ pub struct BoulderState {
     pub last_user_input: String,
     #[serde(default)]
     pub last_user_input_hash: String,
+    #[serde(default)]
+    pub last_turn_id: String,
     pub turn_intent: String,
     pub turn_read_only: bool,
     pub pr: PrTracking,
@@ -168,6 +181,7 @@ impl Default for BoulderState {
             checklist: Vec::new(),
             dirty_files: Vec::new(),
             verifications: Vec::new(),
+            pending_verifications: Vec::new(),
             last_verified_at: None,
             last_verified_command: String::new(),
             last_verification_ok: None,
@@ -178,6 +192,7 @@ impl Default for BoulderState {
             paused: false,
             last_user_input: String::new(),
             last_user_input_hash: String::new(),
+            last_turn_id: String::new(),
             turn_intent: String::new(),
             turn_read_only: false,
             pr: PrTracking::default(),
@@ -843,7 +858,19 @@ impl BoulderStore {
             state.edited_this_turn.drain(0..drop_n);
         }
         if had_non_empty {
-            state.last_edit_at = Some(now_secs());
+            let now = now_secs();
+            state.last_edit_at = Some(now);
+            if crate::pr::parse_review_status(&state.pr.review_status) == Some("approved") {
+                state.pr.review_status.clear();
+                state.pr.review_task_id.clear();
+                state.pr.updated_at = now;
+            }
+            if state.swarm.verifier_passed {
+                state.swarm.verifier_passed = false;
+                state.swarm.verifier_failed = false;
+                state.swarm.updated_at = now;
+            }
+            state.pending_verifications.clear();
         }
         if state.last_user_input.is_empty() {
             if let Some(trimmed) = last_user_input.map(str::trim).filter(|s| !s.is_empty()) {
@@ -908,6 +935,98 @@ impl BoulderStore {
             return (state, LoadStatus::Corrupt);
         }
         (state, LoadStatus::Ok)
+    }
+
+    /// Record an in-flight asynchronous verification command without touching `dirty_files`
+    /// or `last_verification_ok`. Refuses to overwrite corrupt state.
+    pub fn record_pending_verification(
+        &self,
+        conversation_id: &str,
+        session_id: &str,
+        command: &str,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        let sid = truncate_chars(session_id.trim(), 64);
+        if sid.is_empty() {
+            return (state, LoadStatus::Ok);
+        }
+        let cmd = truncate_chars(command.trim(), 240);
+        state.pending_verifications.retain(|p| p.session_id != sid);
+        state.pending_verifications.push(PendingVerification {
+            session_id: sid,
+            command: cmd,
+            started_at: now_secs(),
+        });
+        if state.pending_verifications.len() > MAX_PENDING_VERIFICATIONS {
+            let drop_n = state.pending_verifications.len() - MAX_PENDING_VERIFICATIONS;
+            state.pending_verifications.drain(0..drop_n);
+        }
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Complete a tracked pending verification by `session_id`.
+    /// Returns `None` on corrupt state, empty/unknown `session_id`, or stale passing completion.
+    pub fn complete_pending_verification(
+        &self,
+        conversation_id: &str,
+        session_id: &str,
+        ok: bool,
+        error: &str,
+    ) -> Option<(BoulderState, LoadStatus)> {
+        let sid = truncate_chars(session_id.trim(), 64);
+        if sid.is_empty() {
+            return None;
+        }
+        let _lock = self.lock_for(conversation_id)?;
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return None;
+        }
+        let pos = state
+            .pending_verifications
+            .iter()
+            .position(|p| p.session_id == sid)?;
+        let pending = state.pending_verifications.remove(pos);
+        if ok
+            && state
+                .last_edit_at
+                .map(|edit_at| pending.started_at < edit_at)
+                .unwrap_or(false)
+        {
+            let _ = self.save(&mut state);
+            return None;
+        }
+        let now = now_secs();
+        let err_str = truncate_chars(error, 200);
+        state.verifications.push(VerificationRecord {
+            command: pending.command.clone(),
+            ok,
+            error: err_str,
+            at: now,
+        });
+        if state.verifications.len() > MAX_VERIFICATION_HISTORY {
+            let drop_n = state.verifications.len() - MAX_VERIFICATION_HISTORY;
+            state.verifications.drain(0..drop_n);
+        }
+        state.last_verification_ok = Some(ok);
+        if ok {
+            state.last_verified_at = Some(now);
+            state.last_verified_command = pending.command;
+            state.dirty_files.clear();
+        }
+        if self.save(&mut state).is_err() {
+            return Some((state, LoadStatus::Corrupt));
+        }
+        Some((state, LoadStatus::Ok))
     }
 
     /// Toggle paused state; resuming resets `continuation_count` and `pending_continuation`.
@@ -1656,5 +1775,186 @@ mod tests {
         assert!(store.exists("zero-ts"));
         assert!(metrics.is_file());
         assert!(unrelated.is_file());
+    }
+
+    #[test]
+    fn edit_invalidates_approved_review_and_preserves_pending_or_changes_requested() {
+        let td = TestDir::new("edit-invalidates-review");
+        let store = BoulderStore::new(Some(&td.0));
+
+        // Approved review must be invalidated on subsequent edit.
+        let mut st = store
+            .init_boulder("rev-approved", "Review test", &[], "boulder", 3, &[])
+            .unwrap();
+        st.pr.review_status = "approved".to_string();
+        st.pr.review_task_id = "task-approved-1".to_string();
+        st.pr.updated_at = 1.0;
+        store.save(&mut st).unwrap();
+
+        let (after, status) = store.record_edit("rev-approved", &["src/lib.rs".to_string()], None);
+        assert_eq!(status, LoadStatus::Ok);
+        assert!(after.pr.review_status.is_empty());
+        assert!(after.pr.review_task_id.is_empty());
+        assert!(after.pr.updated_at > 1.0);
+        assert!(after.last_edit_at.is_some());
+
+        // Pending and changes_requested must remain intact on subsequent edits.
+        for preserved in ["pending", "changes_requested"] {
+            let cid = format!("rev-{}", preserved);
+            let mut s = store
+                .init_boulder(&cid, "Review preserve", &[], "boulder", 3, &[])
+                .unwrap();
+            s.pr.review_status = preserved.to_string();
+            s.pr.review_task_id = format!("task-{}", preserved);
+            s.pr.updated_at = 1.0;
+            store.save(&mut s).unwrap();
+
+            let (updated, st_load) = store.record_edit(&cid, &["src/a.rs".to_string()], None);
+            assert_eq!(st_load, LoadStatus::Ok);
+            assert_eq!(updated.pr.review_status, preserved);
+            assert_eq!(updated.pr.review_task_id, format!("task-{}", preserved));
+            assert_eq!(updated.pr.updated_at, 1.0);
+        }
+    }
+
+    #[test]
+    fn edit_invalidates_swarm_verifier_and_clears_pending_verifications() {
+        let td = TestDir::new("edit-invalidates-swarm-pending");
+        let store = BoulderStore::new(Some(&td.0));
+
+        let mut st = store
+            .init_boulder("sw-1", "Swarm verify", &[], "boulder", 3, &[])
+            .unwrap();
+        st.swarm.verifier_passed = true;
+        st.swarm.verifier_failed = false;
+        st.swarm.updated_at = 1.0;
+        store.save(&mut st).unwrap();
+
+        let (with_pv, pv_status) = store.record_pending_verification("sw-1", "sess-99", "cargo test");
+        assert_eq!(pv_status, LoadStatus::Ok);
+        assert_eq!(with_pv.pending_verifications.len(), 1);
+
+        let (after, edit_status) = store.record_edit("sw-1", &["src/main.rs".to_string()], None);
+        assert_eq!(edit_status, LoadStatus::Ok);
+        assert!(!after.swarm.verifier_passed);
+        assert!(!after.swarm.verifier_failed);
+        assert!(after.swarm.updated_at > 1.0);
+        assert!(after.pending_verifications.is_empty());
+    }
+
+    #[test]
+    fn pending_verification_record_and_complete_fail_and_pass() {
+        let td = TestDir::new("pending-verify");
+        let store = BoulderStore::new(Some(&td.0));
+
+        store.record_edit("pv-1", &["src/a.rs".to_string()], None);
+
+        // Empty session_id is a no-op returning LoadStatus::Ok.
+        let (noop, noop_status) = store.record_pending_verification("pv-1", "   ", "cargo test");
+        assert_eq!(noop_status, LoadStatus::Ok);
+        assert!(noop.pending_verifications.is_empty());
+
+        // Recording pending verification does not touch dirty_files or last_verification_ok.
+        let (rec, rec_status) =
+            store.record_pending_verification("pv-1", "sess-1", "cargo test --lib");
+        assert_eq!(rec_status, LoadStatus::Ok);
+        assert_eq!(rec.dirty_files, vec!["src/a.rs"]);
+        assert_eq!(rec.last_verification_ok, None);
+        assert_eq!(rec.pending_verifications.len(), 1);
+        assert_eq!(rec.pending_verifications[0].session_id, "sess-1");
+        assert_eq!(rec.pending_verifications[0].command, "cargo test --lib");
+
+        // Completing with failure keeps dirty_files and records last_verification_ok = Some(false).
+        let (failed, fail_status) = store
+            .complete_pending_verification("pv-1", "sess-1", false, "exit code 101")
+            .expect("expected pending verification completion");
+        assert_eq!(fail_status, LoadStatus::Ok);
+        assert_eq!(failed.dirty_files, vec!["src/a.rs"]);
+        assert_eq!(failed.last_verification_ok, Some(false));
+        assert!(failed.pending_verifications.is_empty());
+        assert_eq!(failed.verifications.len(), 1);
+        assert_eq!(failed.verifications[0].command, "cargo test --lib");
+        assert!(!failed.verifications[0].ok);
+        assert_eq!(failed.verifications[0].error, "exit code 101");
+
+        // Completing unknown or already-completed session returns None.
+        assert!(store
+            .complete_pending_verification("pv-1", "sess-1", true, "")
+            .is_none());
+
+        // Completing with pass clears dirty_files and sets last_verification_ok = Some(true).
+        store.record_pending_verification("pv-1", "sess-2", "cargo test");
+        let (passed, pass_status) = store
+            .complete_pending_verification("pv-1", "sess-2", true, "")
+            .expect("expected passing completion");
+        assert_eq!(pass_status, LoadStatus::Ok);
+        assert!(passed.dirty_files.is_empty());
+        assert_eq!(passed.last_verification_ok, Some(true));
+        assert!(passed.last_verified_at.is_some());
+        assert_eq!(passed.last_verified_command, "cargo test");
+        assert!(passed.pending_verifications.is_empty());
+
+        // Capping pending_verifications at MAX_PENDING_VERIFICATIONS drops oldest entries.
+        for i in 0..(MAX_PENDING_VERIFICATIONS + 4) {
+            store.record_pending_verification("pv-cap", &format!("s-{}", i), "cargo test");
+        }
+        let (capped, _) = store.load("pv-cap");
+        assert_eq!(capped.pending_verifications.len(), MAX_PENDING_VERIFICATIONS);
+        assert_eq!(capped.pending_verifications[0].session_id, "s-4");
+        assert_eq!(
+            capped.pending_verifications.last().unwrap().session_id,
+            format!("s-{}", MAX_PENDING_VERIFICATIONS + 3)
+        );
+    }
+
+    #[test]
+    fn stale_pending_verification_does_not_clear_dirty_files() {
+        let td = TestDir::new("pending-verify-stale");
+        let store = BoulderStore::new(Some(&td.0));
+
+        let (mut st, _) = store.record_edit("pv-stale", &["src/a.rs".to_string()], None);
+        let edit_at = st.last_edit_at.expect("last_edit_at must be set");
+        st.pending_verifications.push(PendingVerification {
+            session_id: "stale-sess".to_string(),
+            command: "cargo test".to_string(),
+            started_at: edit_at - 10.0,
+        });
+        store.save(&mut st).unwrap();
+
+        assert!(store
+            .complete_pending_verification("pv-stale", "stale-sess", true, "")
+            .is_none());
+
+        let (reloaded, status) = store.load("pv-stale");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(reloaded.dirty_files, vec!["src/a.rs"]);
+        assert_eq!(reloaded.last_verification_ok, None);
+        assert!(reloaded.last_verified_at.is_none());
+        assert!(reloaded.pending_verifications.is_empty());
+    }
+
+    #[test]
+    fn legacy_state_without_pending_verifications_and_last_turn_id_deserializes_cleanly() {
+        let td = TestDir::new("legacy-pending-turn-id");
+        let store = BoulderStore::new(Some(&td.0));
+        let legacy = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "conversation_id": "legacy-pv",
+            "goal": "Old schema state",
+            "dirty_files": ["src/state.rs"],
+            "checklist": [],
+            "paused": false
+        });
+        fs::write(
+            store.path_for("legacy-pv"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let (state, status) = store.load("legacy-pv");
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(state.dirty_files, vec!["src/state.rs"]);
+        assert!(state.pending_verifications.is_empty());
+        assert!(state.last_turn_id.is_empty());
     }
 }

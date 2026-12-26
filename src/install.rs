@@ -18,7 +18,7 @@ use crate::state::atomic_write_json;
 
 const FLAT_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
 const GROUPED_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
-pub const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|mcp__t3_code__pull_request_create|delegate_task|mcp_t3-code_delegate_task|mcp__t3_code__delegate_task|task_status|mcp_t3-code_task_status|mcp__t3_code__task_status|tool_call|mcp_t3-code_tool_call|mcp__t3_code__tool_call|create_issue|mcp_t3-code_create_issue|mcp__t3_code__create_issue|link_issue|mcp_t3-code_link_issue|mcp__t3_code__link_issue|swarm|post_message|read_board|task_cancel|mcp_t3-code_task_cancel|mcp__t3_code__task_cancel|orchestrator_capabilities|mcp_t3-code_orchestrator_capabilities|mcp__t3_code__orchestrator_capabilities";
+pub const CODEX_POST_TOOL_MATCHER: &str = "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|apply_edits|mcp_agy-fast_fast_apply_edits|fast_apply_edits|Edit|Write|MultiEdit|file_change|patch_file|run_command|bash|Bash|shell|shell_command|exec_command|write_stdin|local_shell_call|mcp_agy-fast_fast_run_checks|fast_run_checks|pull_request_create|mcp_t3-code_pull_request_create|mcp__t3_code__pull_request_create|delegate_task|mcp_t3-code_delegate_task|mcp__t3_code__delegate_task|task_status|mcp_t3-code_task_status|mcp__t3_code__task_status|tool_call|mcp_t3-code_tool_call|mcp__t3_code__tool_call|create_issue|mcp_t3-code_create_issue|mcp__t3_code__create_issue|link_issue|mcp_t3-code_link_issue|mcp__t3_code__link_issue|swarm|post_message|read_board|task_cancel|mcp_t3-code_task_cancel|mcp__t3_code__task_cancel|orchestrator_capabilities|mcp_t3-code_orchestrator_capabilities|mcp__t3_code__orchestrator_capabilities";
 const BUNDLE_FILES: &[&str] = &[
     "plugin.json",
     "hooks.json",
@@ -1593,6 +1593,7 @@ mod tests {
         assert!(serialized_first.contains("hook --codex UserPromptSubmit"));
         assert!(serialized_first.contains("hook --codex PostToolUse"));
         assert!(serialized_first.contains("hook --codex Stop"));
+        assert!(serialized_first.contains("exec_command|write_stdin|local_shell_call"));
 
         // Second Apply is strictly idempotent (no duplicate entries).
         let second = run_install(&opts);
