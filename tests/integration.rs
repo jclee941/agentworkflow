@@ -4154,3 +4154,424 @@ esac
     assert_eq!(clean_val["clean"], true);
     assert_eq!(clean_val["unassigned_issues"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn github_duplicate_issue_and_work_guard_e2e() {
+    let td = TempDir::new("dup-guard-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(
+        ws_dir.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+    )
+    .unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let mode_file = td.0.join("gh-mode");
+    fs::write(&mode_file, "dirty").unwrap();
+    let mode_path = mode_file.to_string_lossy().into_owned();
+
+    let fake_gh = td.0.join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+  *"/pulls/15/files"*)
+    printf '[{{"filename":"src/hooks.rs"}},{{"filename":"src/dup.rs"}}]'
+    ;;
+  *"/issues?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[{{"number":12,"title":"중복 이슈 점검 개선","state":"open","labels":[],"assignees":[]}}]'
+    else
+      printf '[{{"number":12,"title":"중복 이슈 점검 개선","state":"open","labels":[],"assignees":[]}},{{"number":42,"title":"마일스톤 캐시 동기화","state":"open","labels":[{{"name":"in-progress"}}],"assignees":[{{"login":"dev1"}}]}}]'
+    fi
+    ;;
+  *"/pulls?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[]'
+    else
+      printf '[{{"number":15,"title":"Fix #42 milestone cache sync","state":"open","draft":false,"head":{{"ref":"feat/ms-42"}},"body":"Closes #42","labels":[],"assignees":[]}}]'
+    fi
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+"#,
+        mode = mode_path
+    );
+    fs::write(&fake_gh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gh_bin = fake_gh.to_string_lossy().into_owned();
+
+    // 1. Cold-cache PreInvocation emits `[github-dup]` hint on issue/PR creation intent.
+    let cold_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "중복이슈 검사 로직 이슈 등록해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let cold_val: Value = serde_json::from_slice(&cold_pre.stdout).unwrap();
+    let cold_msg = cold_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(cold_msg.contains("[github-dup]"), "cold_msg: {}", cold_msg);
+
+    // 2. `issue sync --with-files` populates `_github_work_cache.json`.
+    let sync_out = run_bin(
+        &[
+            "issue",
+            "sync",
+            "--cwd",
+            &ws,
+            "--with-files",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(sync_out.status.success(), "{}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_val: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_val["open_issues"], 2);
+    assert_eq!(sync_val["open_prs"], 1);
+
+    // 3. Passive `PostToolUse` updates work cache from Antigravity `Command output:` header-prefixed JSON.
+    let passive = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api 'repos/{owner}/{repo}/issues?state=open'"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\":12,\"title\":\"중복 이슈 점검 개선\",\"state\":\"open\",\"labels\":[],\"assignees\":[]},{\"number\":42,\"title\":\"마일스톤 캐시 동기화\",\"state\":\"open\",\"labels\":[{\"name\":\"in-progress\"}],\"assignees\":[{\"login\":\"dev1\"}]}]"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(passive.status.success());
+
+    // 4. `PreInvocation` warns `[github-dup]` on Korean compound similarity + active PR collision (#42).
+    let warm_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "중복이슈 검사 및 #42 작업 진행해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let warm_val: Value = serde_json::from_slice(&warm_pre.stdout).unwrap();
+    let warm_msg = warm_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(warm_msg.contains("[github-dup]"), "warm_msg: {}", warm_msg);
+    assert!(
+        warm_msg.contains("#15") || warm_msg.contains("#12"),
+        "warm_msg: {}",
+        warm_msg
+    );
+
+    // 5. Stop blocks on (a) open PR #15 already closing #42, (b) >=2 overlapping dirty files, (c) newly linked duplicate issue #101 vs #12.
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-dup",
+            "--url",
+            "https://github.com/owner/repo/issues/42"
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_pr_collision: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_pr_collision["decision"], "continue", "{}", stop_pr_collision);
+    assert!(
+        stop_pr_collision["reason"].as_str().unwrap().contains("#15"),
+        "{}",
+        stop_pr_collision
+    );
+
+    // Ack #15 -> PR collision clears.
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--number", "15"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    // Link new issue #101 duplicating older open issue #12 -> Stop blocks.
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-dup",
+            "--url",
+            "https://github.com/owner/repo/issues/101",
+            "--title",
+            "중복 이슈 점검 개선"
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_issue_dup: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_issue_dup["decision"], "continue", "{}", stop_issue_dup);
+    assert!(
+        stop_issue_dup["reason"].as_str().unwrap().contains("#12"),
+        "{}",
+        stop_issue_dup
+    );
+
+    // Ack #12 -> Stop passes!
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--number", "12"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_acked: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_acked, json!({}), "{}", stop_acked);
+
+    // Also test explicit `require_no_duplicates: false` opt-out with unacked duplicate.
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--clear"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    fs::write(
+        ws_dir.join(".agentworkflow.json"),
+        r#"{"require_no_duplicates": false}"#,
+    )
+    .unwrap();
+    let stop_opt_out: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_opt_out, json!({}), "{}", stop_opt_out);
+    fs::remove_file(ws_dir.join(".agentworkflow.json")).unwrap();
+
+    // 6. Test `dirty_files` overlap (>=2 shared files with open PR #15) using fresh session.
+    let _ = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup-files",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs와 src/dup.rs 수정"
+            })
+            .to_string(),
+        ),
+    );
+    for rel in ["src/hooks.rs", "src/dup.rs"] {
+        let full = ws_dir.join(rel).to_string_lossy().into_owned();
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup-files",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "edit_file", "args": {"Path": full}}
+                })
+                .to_string(),
+            ),
+        );
+    }
+    let stop_file_overlap: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup-files",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_file_overlap["decision"], "continue", "{}", stop_file_overlap);
+    let overlap_reason = stop_file_overlap["reason"].as_str().unwrap();
+    assert!(
+        overlap_reason.contains("#15") && overlap_reason.contains("hooks.rs"),
+        "{}",
+        overlap_reason
+    );
+
+    // 7. `issue check-dup --strict` and `issue audit --strict` (dirty exit 1, clean exit 0).
+    let chk_dirty = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "중복이슈 검사",
+            "--refresh",
+            "--strict",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert_eq!(chk_dirty.status.code(), Some(1));
+    let chk_val: Value = serde_json::from_slice(&chk_dirty.stdout).unwrap();
+    assert_eq!(chk_val["has_high_confidence"], true);
+    assert_eq!(chk_val["clean"], false);
+
+    let chk_clean = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "completely unrelated metrics dashboard chart",
+            "--strict",
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(chk_clean.status.success(), "{}", String::from_utf8_lossy(&chk_clean.stderr));
+
+    fs::write(&mode_file, "clean").unwrap();
+    let audit_clean = run_bin(
+        &[
+            "issue",
+            "audit",
+            "--cwd",
+            &ws,
+            "--strict",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(audit_clean.status.success(), "{}", String::from_utf8_lossy(&audit_clean.stderr));
+    let audit_val: Value = serde_json::from_slice(&audit_clean.stdout).unwrap();
+    assert_eq!(audit_val["clean"], true);
+}
