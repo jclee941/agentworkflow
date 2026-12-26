@@ -1267,6 +1267,116 @@ fn is_python_binary(bin: &str) -> bool {
     false
 }
 
+fn segment_has_non_exec_flag(bin: &str, raw_rest: &[String]) -> bool {
+    let effective_tool = if is_python_binary(bin) {
+        let before_dd = match raw_rest.iter().position(|t| t == "--") {
+            Some(pos) => &raw_rest[..pos],
+            None => raw_rest,
+        };
+        before_dd
+            .windows(2)
+            .find(|w| w[0] == "-m")
+            .map(|w| w[1].to_ascii_lowercase())
+            .unwrap_or_else(|| bin.to_string())
+    } else {
+        bin.to_string()
+    };
+
+    let mut after_dd = false;
+    for raw in raw_rest {
+        let tok = raw.as_str();
+        if !after_dd && tok == "--" {
+            after_dd = true;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if !after_dd {
+            if matches!(lower.as_str(), "--help" | "--version") || tok == "-V" {
+                return true;
+            }
+            if !matches!(bin, "bash" | "sh") && tok == "-h" {
+                return true;
+            }
+            match effective_tool.as_str() {
+                "cargo" => {
+                    if matches!(lower.as_str(), "--no-run" | "--list") {
+                        return true;
+                    }
+                }
+                "pytest" => {
+                    if matches!(
+                        lower.as_str(),
+                        "--collect-only" | "--co" | "--fixtures" | "--markers"
+                    ) {
+                        return true;
+                    }
+                }
+                "make" => {
+                    if tok == "-n"
+                        || matches!(
+                            lower.as_str(),
+                            "--just-print" | "--dry-run" | "--recon" | "--list"
+                        )
+                    {
+                        return true;
+                    }
+                }
+                "just" => {
+                    if matches!(tok, "-n" | "-l")
+                        || matches!(
+                            lower.as_str(),
+                            "--just-print"
+                                | "--dry-run"
+                                | "--recon"
+                                | "--list"
+                                | "--summary"
+                                | "--dump"
+                        )
+                    {
+                        return true;
+                    }
+                }
+                "npm" | "pnpm" | "yarn" | "bun" => {
+                    if lower == "--dry-run" {
+                        return true;
+                    }
+                }
+                "go" => {
+                    if lower == "-list"
+                        || lower.starts_with("-list=")
+                        || lower == "--list"
+                        || lower.starts_with("--list=")
+                    {
+                        return true;
+                    }
+                }
+                "tsc" | "pyright" | "mypy" | "eslint" | "ruff" | "ty" | "vitest" | "jest"
+                | "playwright" | "biome" | "deno" | "shellcheck" | "golangci-lint" => {
+                    if matches!(
+                        lower.as_str(),
+                        "--list"
+                            | "--list-tests"
+                            | "--listtests"
+                            | "--show-config"
+                            | "--showconfig"
+                            | "--print-config"
+                            | "--init"
+                            | "--dry-run"
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        } else if bin == "cargo" {
+            if matches!(lower.as_str(), "--no-run" | "--list" | "--help") || tok == "-h" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn segment_is_verification(segment: &str) -> bool {
     let Some(tokens) = tokenize_unquote_shell(segment) else {
         return false;
@@ -1451,7 +1561,11 @@ fn segment_is_verification(segment: &str) -> bool {
         return false;
     }
     let bin = cmd_basename(&tokens[idx]);
-    let rest: Vec<String> = tokens[idx + 1..]
+    let raw_rest = &tokens[idx + 1..];
+    if segment_has_non_exec_flag(&bin, raw_rest) {
+        return false;
+    }
+    let rest: Vec<String> = raw_rest
         .iter()
         .map(|t| t.to_ascii_lowercase())
         .collect();
@@ -1540,7 +1654,6 @@ fn segment_is_verification(segment: &str) -> bool {
                 .unwrap_or(false)
         }
         "make" | "just" => {
-            let raw_rest = &tokens[idx + 1..];
             let mut i = 0usize;
             let mut after_dd = false;
             while i < raw_rest.len() {
@@ -1598,7 +1711,6 @@ fn segment_is_verification(segment: &str) -> bool {
             .map(|s| matches!(s.as_str(), "test" | "check" | "lint"))
             .unwrap_or(false),
         "node" => {
-            let raw_rest = &tokens[idx + 1..];
             let mut i = 0usize;
             while i < raw_rest.len() {
                 let t = raw_rest[i].as_str();
@@ -1761,7 +1873,11 @@ fn detect_shell_header_exit_error(text: &str) -> Option<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("command output:") || trimmed.starts_with("---") {
+        if lower.starts_with("command output:")
+            || lower == "output:"
+            || lower.starts_with("output:")
+            || trimmed.starts_with("---")
+        {
             break;
         }
         non_empty_seen += 1;
@@ -1819,7 +1935,7 @@ fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> 
     match val {
         Value::Object(obj) => {
             let mut saw_zero_exit = false;
-            for key in ["exit_code", "returncode", "exitCode"] {
+            for key in ["exit_code", "returncode", "exitCode", "return_code"] {
                 if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
                     if code != 0 {
                         return Some(format!("exit code {}", code));
@@ -1828,7 +1944,7 @@ fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> 
                 }
             }
             if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
-                for key in ["exit_code", "returncode", "exitCode"] {
+                for key in ["exit_code", "returncode", "exitCode", "return_code"] {
                     if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
                         if code != 0 {
                             return Some(format!("exit code {}", code));
@@ -1910,6 +2026,275 @@ fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> 
             }
         }
         _ => None,
+    }
+}
+
+/// Classification of a shell tool response: completed (`Terminal`) vs still in-flight (`Running`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShellOutcome {
+    Terminal,
+    Running { session_id: Option<String> },
+}
+
+fn extract_shell_id_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .map(|u| u.to_string())
+            .or_else(|| n.as_i64().map(|i| i.to_string())),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn text_has_terminal_exit_code(text: &str) -> bool {
+    const PHRASES: &[&str] = &["command exited with code", "process exited with code"];
+    let mut non_empty_seen = 0usize;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("command output:")
+            || lower == "output:"
+            || lower.starts_with("output:")
+            || trimmed.starts_with("---")
+        {
+            break;
+        }
+        non_empty_seen += 1;
+        if non_empty_seen > 6 {
+            break;
+        }
+        let bytes = lower.as_bytes();
+        for phrase in PHRASES {
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(phrase) {
+                let pos = search_from + rel;
+                let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+                let mut after = pos + phrase.len();
+                if before_ok {
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if after < bytes.len() && (bytes[after] == b':' || bytes[after] == b'=') {
+                        after += 1;
+                        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                            after += 1;
+                        }
+                    }
+                    if after > pos + phrase.len() && after < bytes.len() {
+                        if bytes[after] == b'-' {
+                            after += 1;
+                        }
+                        let digits_start = after;
+                        while after < bytes.len() && bytes[after].is_ascii_digit() {
+                            after += 1;
+                        }
+                        let boundary_ok =
+                            after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                        if after > digits_start && boundary_ok {
+                            return true;
+                        }
+                    }
+                }
+                search_from = pos + phrase.len();
+            }
+        }
+    }
+    false
+}
+
+fn text_has_background_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "running in the background",
+        "still running in the background",
+        "command is still running",
+        "command did not finish within",
+        "tool is running as a background task",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn extract_text_running_session_id(text: &str) -> Option<String> {
+    const PREFIX: &str = "process running with session id";
+    let mut non_empty_seen = 0usize;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("command output:")
+            || lower == "output:"
+            || lower.starts_with("output:")
+            || trimmed.starts_with("---")
+        {
+            break;
+        }
+        non_empty_seen += 1;
+        if non_empty_seen > 6 {
+            break;
+        }
+        if let Some(rel) = lower.find(PREFIX) {
+            if let Some(after) = trimmed.get(rel + PREFIX.len()..) {
+                let rest = after
+                    .trim_start()
+                    .trim_start_matches(|c| c == ':' || c == '=')
+                    .trim_start();
+                let id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct ShellResponseInspection {
+    has_terminal_exit: bool,
+    has_running_signal: bool,
+    session_id: Option<String>,
+}
+
+fn inspect_shell_text(text: &str, out: &mut ShellResponseInspection) {
+    if text_has_terminal_exit_code(text) {
+        out.has_terminal_exit = true;
+    }
+    if text_has_background_marker(text) {
+        out.has_running_signal = true;
+    }
+    if out.session_id.is_none() {
+        if let Some(id) = extract_text_running_session_id(text) {
+            out.session_id = Some(id);
+            out.has_running_signal = true;
+        }
+    }
+}
+
+fn inspect_shell_response_value(val: &Value, depth: usize, out: &mut ShellResponseInspection) {
+    if depth > 4 {
+        return;
+    }
+    match val {
+        Value::Object(obj) => {
+            const EXIT_KEYS: &[&str] = &[
+                "exit_code",
+                "exitCode",
+                "returncode",
+                "return_code",
+                "status_code",
+            ];
+            for key in EXIT_KEYS {
+                if obj.get(*key).and_then(|v| v.as_i64()).is_some() {
+                    out.has_terminal_exit = true;
+                }
+            }
+            if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
+                for key in EXIT_KEYS {
+                    if meta.get(*key).and_then(|v| v.as_i64()).is_some() {
+                        out.has_terminal_exit = true;
+                    }
+                }
+                if out.session_id.is_none() {
+                    for key in ["session_id", "process_id"] {
+                        if let Some(id) = meta.get(key).and_then(extract_shell_id_value) {
+                            out.session_id = Some(id);
+                            break;
+                        }
+                    }
+                }
+            }
+            if out.session_id.is_none() {
+                for key in ["session_id", "process_id"] {
+                    if let Some(id) = obj.get(key).and_then(extract_shell_id_value) {
+                        out.session_id = Some(id);
+                        break;
+                    }
+                }
+            }
+            if let Some(status) = obj.get("status").and_then(|v| v.as_str()) {
+                let lower = status.trim().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "running" | "in_progress" | "pending" | "started" | "background"
+                ) {
+                    out.has_running_signal = true;
+                }
+            }
+            for key in ["running", "still_running", "background"] {
+                if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                    out.has_running_signal = true;
+                }
+            }
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = obj.get(key) {
+                    inspect_shell_response_value(child, depth + 1, out);
+                }
+            }
+            if let Some(items) = obj.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        inspect_shell_response_value(text_val, depth + 1, out);
+                    }
+                }
+            }
+            for key in ["output", "stdout"] {
+                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                    inspect_shell_text(s, out);
+                }
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                    inspect_shell_response_value(&parsed, depth + 1, out);
+                    return;
+                }
+            }
+            inspect_shell_text(s, out);
+        }
+        _ => {}
+    }
+}
+
+/// Classify whether a shell tool response represents a completed (`Terminal`)
+/// command or an in-flight/background (`Running`) command.
+pub(crate) fn classify_shell_response(
+    tool_response: Option<&Value>,
+    has_error: bool,
+) -> ShellOutcome {
+    if has_error {
+        return ShellOutcome::Terminal;
+    }
+    let Some(resp) = tool_response else {
+        return ShellOutcome::Terminal;
+    };
+    let mut info = ShellResponseInspection::default();
+    inspect_shell_response_value(resp, 0, &mut info);
+    if info.has_terminal_exit {
+        ShellOutcome::Terminal
+    } else if info.session_id.is_some() || info.has_running_signal {
+        ShellOutcome::Running {
+            session_id: info.session_id,
+        }
+    } else {
+        ShellOutcome::Terminal
     }
 }
 
@@ -2220,7 +2605,17 @@ fn make_turn_key(payload: &Value, last_user_input: &str) -> String {
         Some(n) => n.to_string(),
         None => "na".to_string(),
     };
-    format!("{}:{}", step_tag, fingerprint_turn_input(last_user_input))
+    let fp = fingerprint_turn_input(last_user_input);
+    match payload
+        .get("turnId")
+        .or_else(|| payload.get("turn_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tid) => format!("{}:{}:{}", step_tag, truncate_chars(tid, 128), fp),
+        None => format!("{}:{}", step_tag, fp),
+    }
 }
 
 pub(crate) fn resolve_workspace_path(
@@ -2524,6 +2919,32 @@ pub(crate) fn format_dirty_files_reason(dirty_files: &[&str], last_verification_
     }
 }
 
+pub(crate) fn format_failed_verification_reason(state: &BoulderState) -> String {
+    if let Some(rec) = state.verifications.iter().rev().find(|v| !v.ok) {
+        let cmd = truncate_chars(rec.command.trim(), 80);
+        let err = truncate_chars(rec.error.trim(), 80);
+        if !cmd.is_empty() && !err.is_empty() {
+            return format!(
+                "last verification failed (`{}`: {}); fix and re-run verification",
+                cmd, err
+            );
+        }
+        if !cmd.is_empty() {
+            return format!(
+                "last verification failed (`{}`); fix and re-run verification",
+                cmd
+            );
+        }
+        if !err.is_empty() {
+            return format!(
+                "last verification failed ({}); fix and re-run verification",
+                err
+            );
+        }
+    }
+    "last verification failed; fix and re-run verification".to_string()
+}
+
 fn build_pre_invocation_directive(c: &Classification, plan: &crate::routing::ResolvedRouting) -> String {
     crate::routing::format_antigravity_directive(c, plan)
 }
@@ -2668,6 +3089,13 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let artifact_dir = payload
         .get("artifactDirectoryPath")
         .and_then(|v| v.as_str());
+    let incoming_turn_id = payload
+        .get("turnId")
+        .or_else(|| payload.get("turn_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 128));
     let turn_key = make_turn_key(payload, &effective_input);
 
     let store = BoulderStore::new(state_dir);
@@ -2689,8 +3117,16 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             return json!({});
         }
 
+        let turn_id_differs = match (&incoming_turn_id, state.last_turn_id.trim()) {
+            (Some(inc), prev) if !prev.is_empty() => inc.as_str() != prev,
+            _ => false,
+        };
+
         // Stop-hook continuation re-entry: preserve continuation_count and do not re-inject.
-        if state.pending_continuation && state.matches_turn_input(&effective_input) {
+        if state.pending_continuation
+            && !turn_id_differs
+            && state.matches_turn_input(&effective_input)
+        {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -2707,6 +3143,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_input);
         state.last_user_input_hash = fingerprint_turn_input(&effective_input);
+        state.last_turn_id = incoming_turn_id.unwrap_or_default();
         if !payload_ws.is_empty() {
             state.workspace_paths = payload_ws;
         }
@@ -2833,7 +3270,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             }
         };
 
-        if should_save {
+        if should_save || !state.last_turn_id.is_empty() {
             let _ = store.save(&mut state);
         }
         let state_repo = if !state.pr.repo.trim().is_empty() {
@@ -3024,18 +3461,32 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
             .map(|cmd| truncate_chars(cmd, 240))
     });
     if let Some(cmd_summary) = verify_cmd {
-        let (_, ver_status) = store.record_verification(
-            cid,
-            &cmd_summary,
-            !has_error,
-            if has_error { &error_str } else { "" },
-        );
-        if ver_status == LoadStatus::Ok {
-            metric_events.push(if has_error {
-                MetricEvent::PostToolVerificationFail
-            } else {
-                MetricEvent::PostToolVerificationOk
-            });
+        let shell_outcome = if is_shell {
+            classify_shell_response(tool_response, has_error)
+        } else {
+            ShellOutcome::Terminal
+        };
+        match shell_outcome {
+            ShellOutcome::Running { session_id } => {
+                if let Some(ref psid) = session_id {
+                    let _ = store.record_pending_verification(cid, psid, &cmd_summary);
+                }
+            }
+            ShellOutcome::Terminal => {
+                let (_, ver_status) = store.record_verification(
+                    cid,
+                    &cmd_summary,
+                    !has_error,
+                    if has_error { &error_str } else { "" },
+                );
+                if ver_status == LoadStatus::Ok {
+                    metric_events.push(if has_error {
+                        MetricEvent::PostToolVerificationFail
+                    } else {
+                        MetricEvent::PostToolVerificationOk
+                    });
+                }
+            }
         }
     }
 
@@ -3106,6 +3557,28 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
     json!({})
 }
 
+fn clear_pending_continuation_fail_open(payload: &Value, state_dir: Option<&Path>) {
+    let Some(cid) = payload
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let store = BoulderStore::new(state_dir);
+    let Some(_lock) = store.lock_for(cid) else {
+        return;
+    };
+    let (mut state, status) = store.load(cid);
+    if status == LoadStatus::Ok
+        && state.pending_continuation
+        && !load_hook_config(payload, &state.workspace_paths).disabled
+    {
+        state.pending_continuation = false;
+        let _ = store.save(&mut state);
+    }
+}
+
 pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let payload_ws = extract_workspace_paths(payload);
     let payload_cwd = extract_cwd(payload);
@@ -3119,6 +3592,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
 
     // Guard 1: never trap non-NO_TOOL_CALL terminations or errors.
     if payload.get("terminationReason").and_then(|v| v.as_str()) != Some("NO_TOOL_CALL") {
+        clear_pending_continuation_fail_open(payload, state_dir);
         metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
         return json!({});
     }
@@ -3126,6 +3600,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s.trim().is_empty() => {}
         Some(_) => {
+            clear_pending_continuation_fail_open(payload, state_dir);
             metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopFailOpen]);
             return json!({});
         }
@@ -3212,6 +3687,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         && extra_reasons.is_empty()
         && pr_reasons.is_empty()
     {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record(MetricEvent::StopTotal);
         return json!({});
@@ -3234,6 +3713,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let stateless_count = if cont_active { exec_num } else { 0 };
     let effective = state.continuation_count.max(stateless_count);
     if effective >= max_c {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record_many(&[MetricEvent::StopTotal, MetricEvent::StopLoopBreakerHit]);
         return json!({});
@@ -3246,6 +3729,11 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             &dirty_files,
             state.last_verification_ok,
         ));
+    } else if !state.turn_read_only
+        && state.last_verification_ok == Some(false)
+        && (state.last_edit_at.is_some() || !state.edited_this_turn.is_empty() || state.active)
+    {
+        reasons.push(format_failed_verification_reason(&state));
     }
     if state.active && !pending_items.is_empty() {
         let next_title = if !pending_items[0].title.trim().is_empty() {
@@ -3272,8 +3760,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     if reasons.is_empty() {
         let had_blockers = !state.active_blockers.is_empty()
             || !state.swarm.last_blocker_fingerprint.is_empty()
-            || state.swarm.blocker_repeat_count > 0;
+            || state.swarm.blocker_repeat_count > 0
+            || state.pending_continuation;
         if had_blockers {
+            state.pending_continuation = false;
             state.active_blockers.clear();
             clear_stop_blocker_progress(&mut state.swarm);
             let _ = store.save(&mut state);
@@ -5627,5 +6117,500 @@ mod tests {
             ),
             json!({})
         );
+    }
+
+    #[test]
+    fn bug6_rejects_non_exec_flags_and_preserves_valid_flags() {
+        let rejected = [
+            "cargo test --help",
+            "cargo test -h",
+            "cargo --version",
+            "cargo -V",
+            "cargo test --no-run",
+            "cargo test --list",
+            "cargo test -- --list",
+            "cargo test -- --help",
+            "cargo test -- -h",
+            "pytest --help",
+            "pytest -h",
+            "pytest --version",
+            "pytest -V",
+            "pytest --collect-only",
+            "pytest --co",
+            "pytest --fixtures",
+            "pytest --markers",
+            "python -m pytest --collect-only",
+            "python3 -m pytest --co",
+            "python3.12 -m pytest --fixtures",
+            "python -m pytest --markers",
+            "python -m pytest -V",
+            "python -m pytest -h",
+            "make -n test",
+            "make --just-print test",
+            "make --dry-run test",
+            "make --recon test",
+            "make --list test",
+            "just -n test",
+            "just -l test",
+            "just --list test",
+            "just --dry-run test",
+            "just --summary test",
+            "just --dump test",
+            "just --just-print test",
+            "just --recon test",
+            "npm test --dry-run",
+            "pnpm run test --dry-run",
+            "yarn test --dry-run",
+            "bun test --dry-run",
+            "go test -list .",
+            "go test -list=. ./...",
+            "go test -list=TestFoo ./...",
+            "tsc --show-config",
+            "tsc --init",
+            "pyright --list",
+            "mypy --show-config",
+            "eslint --print-config src/index.ts",
+            "ruff --show-config",
+            "ty --dry-run",
+            "vitest --list-tests",
+            "jest --list-tests",
+            "playwright test --list",
+            "biome check --dry-run",
+            "deno test --dry-run",
+            "shellcheck --list",
+            "golangci-lint --show-config",
+            "bash --help",
+            "bash --version",
+            "sh -V",
+        ];
+        for cmd in rejected {
+            assert!(
+                is_verification_tool_call("run_command", &json!({"CommandLine": cmd})).is_none(),
+                "non-exec flag must be rejected: {}",
+                cmd
+            );
+        }
+
+        let allowed = [
+            "cargo test -v",
+            "cargo test -- --nocapture",
+            "pytest -v tests/",
+            "python3 -m pytest -v tests/",
+            "go test -v ./...",
+            "bash -n scripts/check.sh",
+            "sh -n scripts/check.sh",
+            "bash -h -n scripts/check.sh",
+            "make test",
+            "make -j4 test",
+            "just test",
+            "npm test",
+            "pnpm run test",
+            "bun test",
+            "tsc --noEmit",
+            "playwright test",
+            "vitest run",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_verification_tool_call("run_command", &json!({"CommandLine": cmd})).is_some(),
+                "valid verification command must be allowed: {}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn bug1_classify_shell_response_and_async_verification_guard() {
+        // Error always forces Terminal.
+        assert_eq!(
+            classify_shell_response(Some(&json!({"session_id": 42, "status": "running"})), true),
+            ShellOutcome::Terminal
+        );
+        // Minimal mocks remain Terminal.
+        assert_eq!(classify_shell_response(None, false), ShellOutcome::Terminal);
+        assert_eq!(
+            classify_shell_response(Some(&json!({"output": "ok"})), false),
+            ShellOutcome::Terminal
+        );
+        // Terminal exit code beats session_id/status.
+        assert_eq!(
+            classify_shell_response(Some(&json!({"exit_code": 0, "session_id": 42})), false),
+            ShellOutcome::Terminal
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({"metadata": {"return_code": 0}, "process_id": "p1"})),
+                false
+            ),
+            ShellOutcome::Terminal
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({"status_code": 0, "status": "running"})),
+                false
+            ),
+            ShellOutcome::Terminal
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({"session_id": 42, "output": "Process exited with code 0\nOutput:\nok"})),
+                false
+            ),
+            ShellOutcome::Terminal
+        );
+        // Running shapes.
+        assert_eq!(
+            classify_shell_response(Some(&json!({"session_id": 42, "output": "building..."})), false),
+            ShellOutcome::Running {
+                session_id: Some("42".to_string())
+            }
+        );
+        assert_eq!(
+            classify_shell_response(Some(&json!({"process_id": "bg-7"})), false),
+            ShellOutcome::Running {
+                session_id: Some("bg-7".to_string())
+            }
+        );
+        assert_eq!(
+            classify_shell_response(Some(&json!({"status": "in_progress"})), false),
+            ShellOutcome::Running { session_id: None }
+        );
+        assert_eq!(
+            classify_shell_response(Some(&json!({"still_running": true})), false),
+            ShellOutcome::Running { session_id: None }
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({"output": "Command did not finish within 5000ms and is running in the background."})),
+                false
+            ),
+            ShellOutcome::Running { session_id: None }
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!("Tool is running as a background task with id task-9")),
+                false
+            ),
+            ShellOutcome::Running { session_id: None }
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({
+                    "content": [{"type": "text", "text": "{\"session_id\": 99, \"status\": \"running\"}"}]
+                })),
+                false
+            ),
+            ShellOutcome::Running {
+                session_id: Some("99".to_string())
+            }
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!({
+                    "structuredContent": {"exitCode": 0, "session_id": 99}
+                })),
+                false
+            ),
+            ShellOutcome::Terminal
+        );
+        assert_eq!(
+            classify_shell_response(
+                Some(&json!("Chunk ID: a\nWall time: 1s\nProcess running with session ID 777\nOutput:\ncompiling")),
+                false
+            ),
+            ShellOutcome::Running {
+                session_id: Some("777".to_string())
+            }
+        );
+
+        // End-to-end PostToolUse: backgrounded cargo test must NOT clear dirty_files.
+        let td = TestDir::new("bug1-async");
+        let store = BoulderStore::new(Some(&td.0));
+        let cid = "c-async";
+        store.record_edit(cid, &["src/lib.rs".to_string()], None);
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": {"process_id": "bg-1", "status": "running"}
+            }),
+            Some(&td.0),
+        );
+        let st1 = store.load(cid).0;
+        assert_eq!(st1.dirty_files, vec!["src/lib.rs"]);
+        assert_eq!(st1.last_verification_ok, None);
+        assert_eq!(st1.pending_verifications.len(), 1);
+        assert_eq!(st1.pending_verifications[0].session_id, "bg-1");
+
+        // Background text without session_id also does NOT clear dirty_files.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": "Command is still running in the background."
+            }),
+            Some(&td.0),
+        );
+        assert_eq!(store.load(cid).0.dirty_files, vec!["src/lib.rs"]);
+
+        // Terminal exit_code=0 clears dirty_files.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": {"exit_code": 0, "output": "ok"}
+            }),
+            Some(&td.0),
+        );
+        let st2 = store.load(cid).0;
+        assert!(st2.dirty_files.is_empty());
+        assert_eq!(st2.last_verification_ok, Some(true));
+    }
+
+    #[test]
+    fn bug2_stop_blocks_on_failed_verification_after_dirty_files_cleared() {
+        let td = TestDir::new("bug2-fail-after-build");
+        let store = BoulderStore::new(Some(&td.0));
+        let cid = "c-build-then-fail";
+
+        // 1. Edit file -> cargo build passes (clears dirty_files) -> cargo test fails.
+        store.record_edit(cid, &["src/lib.rs".to_string()], None);
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo build"}},
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&td.0),
+        );
+        assert!(store.load(cid).0.dirty_files.is_empty());
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test --lib hooks::"}},
+                "toolResult": {"exit_code": 101}
+            }),
+            Some(&td.0),
+        );
+        let st_fail = store.load(cid).0;
+        assert!(st_fail.dirty_files.is_empty());
+        assert_eq!(st_fail.last_verification_ok, Some(false));
+
+        // 2. Stop MUST block even though dirty_files is empty!
+        let blk = handle_stop(
+            &json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            Some(&td.0),
+        );
+        assert!(validate_hook_output("Stop", &blk).is_empty());
+        assert_eq!(blk["decision"], "continue");
+        let reason = blk["reason"].as_str().unwrap();
+        assert!(reason.contains("last verification failed"), "reason: {}", reason);
+        assert!(reason.contains("cargo test --lib hooks::"), "reason: {}", reason);
+        assert!(reason.contains("exit code 101"), "reason: {}", reason);
+
+        // 3. Re-running cargo test and passing unblocks Stop.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test --lib hooks::"}},
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&td.0),
+        );
+        assert_eq!(
+            handle_stop(
+                &json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                Some(&td.0),
+            ),
+            json!({})
+        );
+
+        // 4. Read-only turn is NOT blocked by prior failed verification.
+        let (mut st_ro, _) = store.load(cid);
+        st_ro.last_verification_ok = Some(false);
+        st_ro.turn_read_only = true;
+        store.save(&mut st_ro).unwrap();
+        assert_eq!(
+            handle_stop(
+                &json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                Some(&td.0),
+            ),
+            json!({})
+        );
+
+        // 5. Non-active session with zero edits is NOT blocked by a failed test run.
+        let cid_no_edit = "c-no-edit-fail";
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid_no_edit,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": {"exit_code": 1}
+            }),
+            Some(&td.0),
+        );
+        assert_eq!(
+            handle_stop(
+                &json!({"conversationId": cid_no_edit, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                Some(&td.0),
+            ),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn bug4_continuation_reset_on_allow_stop_and_new_turn_id() {
+        let td = TestDir::new("bug4-cont");
+        let state_dir = td.0.join("state");
+        let art_dir = td.0.join("artifacts");
+        let store = BoulderStore::new(Some(&state_dir));
+        let cid = "c-bug4";
+
+        // 1. Start turn 1 with prompt "진행해", edit file, exhaust 3/3 continuations, hit loop-breaker on 4th Stop.
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid,
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "initialNumSteps": 1,
+                "invocationNum": 0,
+                "turnId": "turn-1",
+                "lastUserInput": "진행해"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(cid).0.last_turn_id, "turn-1");
+
+        store.record_edit(cid, &["src/a.rs".to_string()], None);
+        for expected in 1..=3 {
+            let blk = handle_stop(
+                &json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                Some(&state_dir),
+            );
+            assert_eq!(blk["decision"], "continue");
+            assert!(blk["reason"].as_str().unwrap().contains(&format!("{}/3", expected)));
+            assert!(store.load(cid).0.pending_continuation);
+        }
+        // 4th Stop hits loop-breaker -> allows stop AND clears pending_continuation!
+        assert_eq!(
+            handle_stop(
+                &json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        let st_lb = store.load(cid).0;
+        assert_eq!(st_lb.continuation_count, 3);
+        assert!(!st_lb.pending_continuation);
+
+        // Next turn with SAME prompt ("진행해") and higher initialNumSteps resets continuation_count to 0!
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid,
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "initialNumSteps": 20,
+                "invocationNum": 0,
+                "lastUserInput": "진행해"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(cid).0.continuation_count, 0);
+
+        // 2. Guard 1 (USER_CANCELED / error), Guard 4 (read-only), and Guard 6 (clean idle) all clear pending_continuation.
+        for (label, payload, setup_ro, clean_dirty) in [
+            (
+                "guard1-cancel",
+                json!({"conversationId": cid, "terminationReason": "USER_CANCELED"}),
+                false,
+                false,
+            ),
+            (
+                "guard1-err",
+                json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "error": "net"}),
+                false,
+                false,
+            ),
+            (
+                "guard4-ro",
+                json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                true,
+                true,
+            ),
+            (
+                "guard6-clean",
+                json!({"conversationId": cid, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+                false,
+                true,
+            ),
+        ] {
+            let (mut st, _) = store.load(cid);
+            st.pending_continuation = true;
+            st.turn_read_only = setup_ro;
+            if clean_dirty {
+                st.dirty_files.clear();
+            } else {
+                st.dirty_files = vec!["src/a.rs".to_string()];
+            }
+            store.save(&mut st).unwrap();
+
+            assert_eq!(handle_stop(&payload, Some(&state_dir)), json!({}), "{}", label);
+            assert!(
+                !store.load(cid).0.pending_continuation,
+                "{} must clear pending_continuation",
+                label
+            );
+        }
+
+        // 3. Part B: distinct turnId bypasses stale pending_continuation even with identical prompt.
+        let cid_tid = "c-bug4-tid";
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid_tid,
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "initialNumSteps": 1,
+                "invocationNum": 0,
+                "turnId": "t-alpha",
+                "lastUserInput": "다시 해봐"
+            }),
+            Some(&state_dir),
+        );
+        let (mut st_tid, _) = store.load(cid_tid);
+        st_tid.continuation_count = 2;
+        st_tid.pending_continuation = true;
+        store.save(&mut st_tid).unwrap();
+
+        // Same turnId -> continuation re-entry preserves continuation_count.
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid_tid,
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "initialNumSteps": 5,
+                "invocationNum": 0,
+                "turnId": "t-alpha",
+                "lastUserInput": "다시 해봐"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(cid_tid).0.continuation_count, 2);
+        assert!(!store.load(cid_tid).0.pending_continuation);
+
+        // Stale pending_continuation + DIFFERENT turnId -> new turn resets continuation_count = 0!
+        let (mut st_tid2, _) = store.load(cid_tid);
+        st_tid2.pending_continuation = true;
+        store.save(&mut st_tid2).unwrap();
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid_tid,
+                "artifactDirectoryPath": art_dir.to_str().unwrap(),
+                "initialNumSteps": 5,
+                "invocationNum": 0,
+                "turnId": "t-beta",
+                "lastUserInput": "다시 해봐"
+            }),
+            Some(&state_dir),
+        );
+        let st_after = store.load(cid_tid).0;
+        assert_eq!(st_after.continuation_count, 0);
+        assert_eq!(st_after.last_turn_id, "t-beta");
     }
 }
