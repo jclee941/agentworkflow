@@ -265,11 +265,16 @@ impl BoulderState {
             self.dirty_files.clear();
             self.pending_verifications.clear();
             self.active_blockers.clear();
+            if self.last_verification_ok == Some(false) {
+                self.last_verification_ok = None;
+            }
+            self.swarm.verifier_failed = false;
             self.phase = "done".to_string();
             let has_pending_checklist = self.checklist.iter().any(|i| !i.done)
                 || self.plan_steps.iter().any(|i| !i.done);
             if !has_pending_checklist {
                 self.active = false;
+                self.last_edit_at = None;
             }
         } else {
             self.active_blockers.clear();
@@ -1261,10 +1266,14 @@ impl BoulderStore {
         }
         state.last_verification_ok = Some(ok);
         if ok {
+            let scope = crate::context::infer_verify_command_scope(&pending.command);
             state.last_verified_at = Some(now);
             state.last_verified_command = pending.command;
-            state.dirty_files.clear();
+            state
+                .dirty_files
+                .retain(|p| !crate::context::verify_scope_covers_file(&scope, p));
         }
+        state.phase = state.compute_phase().to_string();
         if self.save(&mut state).is_err() {
             return Some((state, LoadStatus::Corrupt));
         }

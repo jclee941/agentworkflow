@@ -290,7 +290,7 @@ fn ends_with_continuation_op(buf: &str) -> bool {
     trimmed.ends_with("&&") || trimmed.ends_with("||") || (trimmed.ends_with('|') && !trimmed.ends_with("||"))
 }
 
-fn split_top_level_clauses(cmd: &str) -> Vec<String> {
+pub(crate) fn split_top_level_clauses(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut clauses = Vec::new();
     let mut buf = String::new();
@@ -636,7 +636,7 @@ fn clause_mentions_errexit_off(clause: &str) -> bool {
 
 /// Split a single clause into top-level sub-commands across unquoted `&&`, `||`, `|`,
 /// and standalone `&` (preserving quotes, escapes, and `#` comments at word start).
-fn split_clause_subcommands(clause: &str) -> Vec<String> {
+pub(crate) fn split_clause_subcommands(clause: &str) -> Vec<String> {
     let chars: Vec<char> = clause.chars().collect();
     let mut parts = Vec::new();
     let mut buf = String::new();
@@ -1457,10 +1457,8 @@ fn ruff_args_are_verification(rest: &[String]) -> bool {
     false
 }
 
-fn segment_is_verification(segment: &str) -> bool {
-    let Some(tokens) = tokenize_unquote_shell(segment) else {
-        return false;
-    };
+pub(crate) fn extract_verification_binary(segment: &str) -> Option<String> {
+    let tokens = tokenize_unquote_shell(segment)?;
     let mut idx = 0usize;
     while idx < tokens.len() {
         let start_idx = idx;
@@ -1638,12 +1636,12 @@ fn segment_is_verification(segment: &str) -> bool {
         }
     }
     if idx >= tokens.len() {
-        return false;
+        return None;
     }
     let bin = cmd_basename(&tokens[idx]);
     let raw_rest = &tokens[idx + 1..];
     if segment_has_non_exec_flag(&bin, raw_rest) {
-        return false;
+        return None;
     }
     let rest: Vec<String> = raw_rest
         .iter()
@@ -1653,7 +1651,7 @@ fn segment_is_verification(segment: &str) -> bool {
     if is_python_binary(&bin) {
         for (i, w) in rest.windows(2).enumerate() {
             if w[0] == "-m" {
-                return match w[1].as_str() {
+                let ok = match w[1].as_str() {
                     "unittest"
                     | "pytest"
                     | "mypy"
@@ -1664,12 +1662,13 @@ fn segment_is_verification(segment: &str) -> bool {
                     "ruff" => ruff_args_are_verification(&rest[i + 2..]),
                     _ => false,
                 };
+                return ok.then_some(bin);
             }
         }
-        return false;
+        return None;
     }
 
-    match bin.as_str() {
+    let ok = match bin.as_str() {
         "cargo" => {
             let sub_idx = if rest.first().map(|s| s.starts_with('+')).unwrap_or(false) {
                 1usize
@@ -1681,6 +1680,7 @@ fn segment_is_verification(segment: &str) -> bool {
                 Some("nextest") => {
                     // Only `cargo nextest run` executes tests; reject `list`, `show-config`, etc.
                     let mut i = sub_idx + 1;
+                    let mut is_run = false;
                     while i < rest.len() {
                         let t = rest[i].as_str();
                         if t == "--" {
@@ -1690,9 +1690,10 @@ fn segment_is_verification(segment: &str) -> bool {
                             i += 1;
                             continue;
                         }
-                        return t == "run";
+                        is_run = t == "run";
+                        break;
                     }
-                    false
+                    is_run
                 }
                 _ => false,
             }
@@ -1757,6 +1758,7 @@ fn segment_is_verification(segment: &str) -> bool {
         "make" | "just" => {
             let mut i = 0usize;
             let mut after_dd = false;
+            let mut matched = false;
             while i < raw_rest.len() {
                 let t = raw_rest[i].as_str();
                 if !after_dd {
@@ -1801,11 +1803,12 @@ fn segment_is_verification(segment: &str) -> bool {
                     }
                 }
                 if matches_verification_name(t, false) {
-                    return true;
+                    matched = true;
+                    break;
                 }
                 i += 1;
             }
-            false
+            matched
         }
         "deno" => rest
             .first()
@@ -1813,6 +1816,7 @@ fn segment_is_verification(segment: &str) -> bool {
             .unwrap_or(false),
         "node" => {
             let mut i = 0usize;
+            let mut matched = false;
             while i < raw_rest.len() {
                 let t = raw_rest[i].as_str();
                 if t == "--"
@@ -1826,7 +1830,8 @@ fn segment_is_verification(segment: &str) -> bool {
                     break;
                 }
                 if t == "--test" || t == "--check" || t == "-c" {
-                    return true;
+                    matched = true;
+                    break;
                 }
                 if matches!(
                     t,
@@ -1859,7 +1864,7 @@ fn segment_is_verification(segment: &str) -> bool {
                 }
                 break;
             }
-            false
+            matched
         }
         "helm" => rest
             .first()
@@ -1875,15 +1880,17 @@ fn segment_is_verification(segment: &str) -> bool {
                 .unwrap_or(false)
         }
         "bash" | "sh" => {
+            let mut matched = false;
             for t in &rest {
                 if t == "-c" || t == "--" || !t.starts_with('-') {
                     break;
                 }
                 if t == "-n" {
-                    return true;
+                    matched = true;
+                    break;
                 }
             }
-            false
+            matched
         }
         "biome" => rest
             .first()
@@ -1894,12 +1901,17 @@ fn segment_is_verification(segment: &str) -> bool {
             .first()
             .map(|s| matches!(s.as_str(), "test" | "vet" | "build"))
             .unwrap_or(false),
-        "mvn" | "gradle" => rest
+        "mvn" | "mvnw" | "gradle" | "gradlew" => rest
             .iter()
             .filter(|s| !s.starts_with('-'))
             .any(|s| matches!(s.as_str(), "test" | "check")),
         _ => false,
-    }
+    };
+    ok.then_some(bin)
+}
+
+pub(crate) fn segment_is_verification(segment: &str) -> bool {
+    extract_verification_binary(segment).is_some()
 }
 
 pub fn is_verification_tool_call(tool_name: &str, args: &Value) -> Option<String> {
@@ -3291,6 +3303,12 @@ fn handle_pre_invocation_mid_turn(payload: &Value, state_dir: Option<&Path>) -> 
         return pre_invocation_inject(parts.join(" "));
     }
 
+    // Suppress mid-turn quality/context-rot nudges on pure harness notification turns
+    // unless actual edits promoted the turn into active work.
+    if state.turn_is_harness_notification && !state.dynamic_promoted {
+        return json!({});
+    }
+
     // 2) Mid-turn quality scan on edited_this_turn (deduplicated by finding fingerprint).
     if !cfg.disable_quality_guard && !state.edited_this_turn.is_empty() {
         let scan_paths: Vec<String> = state
@@ -4339,7 +4357,7 @@ pub fn handle_pre_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value {
         let c = load_project_config(&state.workspace_paths, None);
         (c, state.workspace_paths.clone())
     } else {
-        (ProjectConfig::default(), Vec::new())
+        (load_project_config(&[], None), Vec::new())
     };
     if cfg.disabled || !cfg.pre_tool_guards {
         return json!({});
@@ -4488,7 +4506,7 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
             let c = load_project_config(&st.workspace_paths, None);
             (c, st.workspace_paths)
         } else {
-            (ProjectConfig::default(), Vec::new())
+            (load_project_config(&[], None), Vec::new())
         }
     };
     if cfg.disabled {

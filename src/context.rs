@@ -422,106 +422,6 @@ pub fn infer_file_language(path: &str) -> Option<&'static str> {
     }
 }
 
-fn tokenize_shell_segment(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut buf = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut had_quote = false;
-
-    for ch in input.chars() {
-        if escaped {
-            buf.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            had_quote = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            had_quote = true;
-            continue;
-        }
-        if !in_single && !in_double && ch.is_whitespace() {
-            if !buf.is_empty() || had_quote {
-                tokens.push(std::mem::take(&mut buf));
-                had_quote = false;
-            }
-            continue;
-        }
-        buf.push(ch);
-    }
-    if !buf.is_empty() || had_quote {
-        tokens.push(buf);
-    }
-    tokens
-}
-
-fn is_env_assignment(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
-}
-
-fn cmd_basename(tok: &str) -> String {
-    let clean = tok.replace('\\', "/");
-    clean
-        .rsplit('/')
-        .next()
-        .unwrap_or(&clean)
-        .to_ascii_lowercase()
-}
-
-fn is_plumbing_command(base: &str) -> bool {
-    matches!(
-        base,
-        "cd" | "pushd"
-            | "popd"
-            | "export"
-            | "unset"
-            | "set"
-            | "true"
-            | "echo"
-            | "printf"
-            | "head"
-            | "tail"
-            | "tee"
-            | "cat"
-            | "grep"
-            | "rg"
-            | "awk"
-            | "sed"
-            | "wc"
-            | "sort"
-            | "uniq"
-            | "tr"
-            | "cut"
-            | "pwd"
-            | "mkdir"
-            | "touch"
-            | "git"
-            | "ls"
-            | "stat"
-            | "date"
-            | "cp"
-            | "mv"
-            | "rm"
-    )
-}
-
 fn is_python_interpreter(base: &str) -> bool {
     base == "python"
         || base == "python3"
@@ -531,155 +431,52 @@ fn is_python_interpreter(base: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn python_module_is_verify(tokens: &[String]) -> bool {
-    let mut idx = 1usize;
-    while idx < tokens.len() {
-        let tok = tokens[idx].as_str();
-        if tok == "-m" {
-            let Some(module) = tokens.get(idx + 1) else {
-                return false;
-            };
-            let mod_lower = module.to_ascii_lowercase();
-            return matches!(
-                mod_lower.as_str(),
-                "unittest"
-                    | "pytest"
-                    | "mypy"
-                    | "ruff"
-                    | "flake8"
-                    | "pyright"
-                    | "py_compile"
-                    | "compileall"
-            );
-        }
-        if tok.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-    false
-}
-
-enum SegmentScope {
-    Plumbing,
-    Lang(&'static str),
-    Universal,
-}
-
-fn classify_segment_scope(segment: &str) -> SegmentScope {
-    let tokens = tokenize_shell_segment(segment);
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
-        if is_env_assignment(tok) {
-            idx += 1;
-            continue;
-        }
-        let base = cmd_basename(tok);
-        if matches!(base.as_str(), "env" | "command" | "exec" | "time" | "nice") {
-            idx += 1;
-            continue;
-        }
-        if matches!(base.as_str(), "npx" | "pnpx" | "bunx") {
-            idx += 1;
-            // Skip flags like `-y` / `--yes`
-            while idx < tokens.len() && tokens[idx].starts_with('-') {
-                idx += 1;
-            }
-            if idx >= tokens.len() {
-                return SegmentScope::Lang("js_ts");
-            }
-            break;
-        }
-        if matches!(base.as_str(), "uv" | "poetry" | "pipenv" | "pdm" | "hatch")
-            && tokens
-                .get(idx + 1)
-                .map(|t| t == "run")
-                .unwrap_or(false)
-        {
-            idx += 2;
-            while idx < tokens.len() && tokens[idx].starts_with('-') {
-                idx += 1;
-            }
-            continue;
-        }
-        break;
-    }
-
-    if idx >= tokens.len() {
-        return SegmentScope::Plumbing;
-    }
-
-    let rest = &tokens[idx..];
-    let base = cmd_basename(&rest[0]);
-
-    if is_plumbing_command(&base) {
-        return SegmentScope::Plumbing;
-    }
-
-    match base.as_str() {
-        "cargo" => SegmentScope::Lang("rust"),
+fn scope_for_verified_binary(bin: &str) -> Option<&'static str> {
+    match bin {
+        "cargo" => Some("rust"),
         "pytest" | "py.test" | "ruff" | "mypy" | "pyright" | "basedpyright" | "flake8" | "ty" => {
-            SegmentScope::Lang("python")
+            Some("python")
         }
-        b if is_python_interpreter(b) => {
-            if python_module_is_verify(rest) {
-                SegmentScope::Lang("python")
-            } else {
-                SegmentScope::Universal
-            }
-        }
+        b if is_python_interpreter(b) => Some("python"),
         "tsc" | "eslint" | "vitest" | "jest" | "biome" | "playwright" | "node" | "deno" | "npm"
-        | "pnpm" | "yarn" | "bun" => SegmentScope::Lang("js_ts"),
-        "go" | "golangci-lint" => SegmentScope::Lang("go"),
-        "shellcheck" | "bash" | "sh" => SegmentScope::Lang("shell"),
-        "terraform" | "tofu" => SegmentScope::Lang("terraform"),
-        "mvn" | "mvnw" | "gradle" | "gradlew" => SegmentScope::Lang("jvm"),
-        "make" | "gmake" | "just" | "fast_run_checks" => SegmentScope::Universal,
-        _ => SegmentScope::Universal,
+        | "pnpm" | "yarn" | "bun" => Some("js_ts"),
+        "go" | "golangci-lint" => Some("go"),
+        "shellcheck" | "bash" | "sh" => Some("shell"),
+        "terraform" | "tofu" => Some("terraform"),
+        "mvn" | "mvnw" | "gradle" | "gradlew" => Some("jvm"),
+        _ => None,
     }
-}
-
-fn fallback_split_segments(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in cmd.lines() {
-        for semi in line.split(';') {
-            for seg in semi.split("&&") {
-                let t = seg.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Infer the language scope covered by a verification command.
-/// Returns `VerifyScope::Universal` if any segment is `make`/`just`/`fast_run_checks` or
-/// an unrecognized runner (e.g., custom scripts or `extra_verify_commands`).
+/// Only segments passing `extract_verification_binary` contribute scope so non-verification
+/// commands chained alongside tests (`ruff format`, `git status`, `install --dry-run`, etc.)
+/// never widen scope or clear unrelated languages. Returns `VerifyScope::Universal` for
+/// multi-language task runners (`make`, `just`, `helm`, `fast_run_checks`) or custom scripts.
 pub fn infer_verify_command_scope(cmd: &str) -> VerifyScope {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return VerifyScope::Universal;
     }
-    let segments =
-        final_clause_verification_segments(trimmed).unwrap_or_else(|| fallback_split_segments(trimmed));
+    let Some(segments) = final_clause_verification_segments(trimmed) else {
+        return VerifyScope::Universal;
+    };
     if segments.is_empty() {
         return VerifyScope::Universal;
     }
 
     let mut langs: Vec<&'static str> = Vec::new();
     for seg in segments {
-        match classify_segment_scope(&seg) {
-            SegmentScope::Plumbing => {}
-            SegmentScope::Universal => return VerifyScope::Universal,
-            SegmentScope::Lang(lang) => {
+        let Some(bin) = crate::hooks::extract_verification_binary(&seg) else {
+            continue;
+        };
+        match scope_for_verified_binary(&bin) {
+            Some(lang) => {
                 if !langs.contains(&lang) {
                     langs.push(lang);
                 }
             }
+            None => return VerifyScope::Universal,
         }
     }
 
@@ -943,6 +740,36 @@ mod tests {
         );
         assert_eq!(
             infer_verify_command_scope("set -euo pipefail\ncargo test\ngit status"),
+            VerifyScope::Languages(vec!["rust"])
+        );
+        // Non-verification segments chained with tests must NOT widen scope.
+        assert_eq!(
+            infer_verify_command_scope("cargo test && ruff format app/main.py"),
+            VerifyScope::Languages(vec!["rust"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("cargo test && ./target/release/agentwf install --dry-run"),
+            VerifyScope::Languages(vec!["rust"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("cargo test && python3 -c \"print(1)\""),
+            VerifyScope::Languages(vec!["rust"])
+        );
+        // Wrapper flags must unwrap identically to hooks::extract_verification_binary.
+        assert_eq!(
+            infer_verify_command_scope("uv run --extra dev pytest -q"),
+            VerifyScope::Languages(vec!["python"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("timeout 30 cargo test"),
+            VerifyScope::Languages(vec!["rust"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("pnpm exec vitest"),
+            VerifyScope::Languages(vec!["js_ts"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("mise exec -- cargo test"),
             VerifyScope::Languages(vec!["rust"])
         );
         assert_eq!(

@@ -563,8 +563,15 @@ pub fn load_project_config_with_global_path(
 /// `.agentworkflow.json`, layering over global `config.json` and stopping at the
 /// `.git` root (after checking that directory) or filesystem root.
 pub fn load_project_config(workspace_paths: &[String], cwd: Option<&str>) -> ProjectConfig {
-    let global_path = resolve_global_config_path();
-    load_project_config_with_global_path(workspace_paths, cwd, Some(&global_path))
+    #[cfg(test)]
+    {
+        load_project_config_with_global_path(workspace_paths, cwd, None)
+    }
+    #[cfg(not(test))]
+    {
+        let global_path = resolve_global_config_path();
+        load_project_config_with_global_path(workspace_paths, cwd, Some(&global_path))
+    }
 }
 
 /// Normalize path separators (`\` -> `/`), collapse duplicate `/`, and strip `./` segments.

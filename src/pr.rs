@@ -1373,14 +1373,47 @@ fn prompt_starts_with_impl_verb(prompt_lower: &str, prompt_raw: &str) -> bool {
         .any(|p| stripped_raw.starts_with(p))
 }
 
+fn is_explicit_non_review_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| {
+            matches!(
+                w,
+                "implementation"
+                    | "impl"
+                    | "coder"
+                    | "developer"
+                    | "author"
+                    | "writer"
+                    | "builder"
+                    | "test"
+                    | "tester"
+                    | "fix"
+                    | "fixer"
+                    | "refactor"
+                    | "general"
+                    | "ops"
+            )
+        })
+}
+
 fn is_subagent_review_invocation(args: &Value) -> bool {
     let role = ["Role", "role"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
         .map(str::trim)
         .unwrap_or("");
-    if !role.is_empty() && contains_review_keyword(role) {
-        return true;
+    if !role.is_empty() {
+        if contains_review_keyword(role) {
+            return true;
+        }
+        if is_explicit_non_review_role(role) {
+            return false;
+        }
     }
 
     let prompt = ["Prompt", "prompt"]
@@ -1500,10 +1533,11 @@ fn is_subagent_review_invocation(args: &Value) -> bool {
     let has_verdict_req = contains_ascii_prefix_word(&prompt_lower, "verdict:");
     let has_review_kw = contains_review_keyword(prompt);
 
-    if has_readonly && (has_review_kw || has_verdict_req) {
+    let impl_lead = prompt_starts_with_impl_verb(&prompt_lower, prompt);
+    if has_readonly && (has_review_kw || has_verdict_req) && !impl_lead {
         return true;
     }
-    if has_verdict_req && has_review_kw && !prompt_starts_with_impl_verb(&prompt_lower, prompt) {
+    if has_verdict_req && has_review_kw && !impl_lead {
         return true;
     }
     false
@@ -1711,10 +1745,11 @@ pub fn detect_pr_create_call(tool_name: &str, args: &Value) -> Option<(Option<St
         if cmd.is_empty() {
             return None;
         }
-        let segments = crate::swarm::errexit_safe_and_segments(cmd)?;
-        for seg in segments {
-            if let Some(found) = detect_gh_pr_create_segment(&seg) {
-                return Some(found);
+        for clause in crate::hooks::split_top_level_clauses(cmd) {
+            for seg in crate::hooks::split_clause_subcommands(&clause) {
+                if let Some(found) = detect_gh_pr_create_segment(&seg) {
+                    return Some(found);
+                }
             }
         }
     }

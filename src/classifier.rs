@@ -488,6 +488,15 @@ fn is_diagnostic_question(compact: &str, lower: &str) -> bool {
         "원인이뭐",
         "이유가뭐",
         "어떻게동작",
+        "어떻게돼",
+        "판단좀",
+        "좋을까",
+        "괜찮을까",
+        "필요할까",
+        "필요한가",
+        "맞을까",
+        "맞나",
+        "할까",
     ];
     const KO_EXEC_OVERRIDE: &[&str] = &[
         "확인후수정",
@@ -498,6 +507,10 @@ fn is_diagnostic_question(compact: &str, lower: &str) -> bool {
         "구현해줘",
         "다해",
         "끝까지",
+        "착수",
+        "선별이식",
+        "무조건해",
+        "다ㄱㄱ",
     ];
     if (contains_any_compact(compact, KO_DIAGNOSTIC)
         || (compact.contains("왜")

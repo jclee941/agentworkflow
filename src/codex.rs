@@ -391,7 +391,7 @@ fn load_codex_config(payload: &Value, fallback_ws: &[String]) -> ProjectConfig {
     } else if !fallback_ws.is_empty() {
         load_project_config(fallback_ws, None)
     } else {
-        ProjectConfig::default()
+        load_project_config(&[], None)
     }
 }
 
@@ -1020,7 +1020,7 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
             let c = load_project_config(&st.workspace_paths, None);
             (c, st.workspace_paths)
         } else {
-            (ProjectConfig::default(), Vec::new())
+            (load_project_config(&[], None), Vec::new())
         }
     };
     if cfg.disabled {
@@ -1085,7 +1085,15 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                 let scope = if is_fast_run_checks || matched_extra {
                     crate::context::VerifyScope::Universal
                 } else {
-                    crate::context::infer_verify_command_scope(&cmd_summary)
+                    let raw_shell_cmd = extract_shell_command_args(tool_input)
+                        .and_then(|v| {
+                            v.get("command")
+                                .and_then(|c| c.as_str())
+                                .map(str::to_string)
+                        });
+                    crate::context::infer_verify_command_scope(
+                        raw_shell_cmd.as_deref().unwrap_or(&cmd_summary),
+                    )
                 };
                 let (_, ver_status) = store.record_verification_scoped(
                     sid,

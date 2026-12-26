@@ -5649,6 +5649,169 @@ fn phase9_context_pretool_lifecycle_e2e() {
     );
     assert_eq!(pre_res, json!({}), "research sub-agent must stay read_only: {}", pre_res);
 
+    // Evaluative Korean questions containing bare nouns ("반영", "정리", "처리", "최적화") stay read_only.
+    for q in [
+        "이거 포크해서 반영하면 좋을까 판단좀",
+        "현재 코드 정리하면 좋을까 판단좀",
+        "이거 에러 처리 어떻게 돼?",
+        "캐시 최적화 어떻게 동작해?",
+    ] {
+        let out_q = call_hook(
+            false,
+            "PreInvocation",
+            json!({
+                "conversationId": format!("c-p9-q-{}", q.len()),
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": q
+            }),
+        );
+        assert_eq!(out_q, json!({}), "question must stay read_only: {} -> {}", q, out_q);
+    }
+
+    // Piped/chained `gh pr create` still caught by PreToolUse when last verification failed,
+    // AND reconcile_on_pr_settled clears stale failure latches so next turn + phase stay clean.
+    let cid_pipe = "c-p9-pipe-pr";
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "src/lib.rs 수정"
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": rs_s}}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+            "toolResult": "Command exited with code 1.\nfailed"
+        }),
+    );
+    for pr_cmd in [
+        "gh pr create --title t --body 'Closes #12' | tee pr.log",
+        "gh pr create --title t --body 'Closes #12'; echo done",
+        "gh pr create --title t --body 'Closes #12' || echo fail",
+    ] {
+        let denied = call_hook(
+            false,
+            "PreToolUse",
+            json!({
+                "conversationId": cid_pipe,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": pr_cmd}}
+            }),
+        );
+        assert_eq!(denied["decision"], "deny", "must deny {}: {}", pr_cmd, denied);
+    }
+    // PrMerged clears stale failure latches & keeps phase=="done" AND suppresses mid-turn context-rot.
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 50,
+            "lastUserInput": "Pull request #100 (https://github.com/jclee941/demo/pull/100) was merged into main"
+        }),
+    );
+    let st_settled: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", cid_pipe, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_settled["state"]["phase"], "done", "{}", st_settled);
+    assert!(st_settled["state"]["last_verification_ok"].is_null(), "{}", st_settled);
+    let mid_harness = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 1,
+            "initialNumSteps": 60,
+            "lastUserInput": "Pull request #100 (https://github.com/jclee941/demo/pull/100) was merged into main"
+        }),
+    );
+    assert_eq!(mid_harness, json!({}), "mid-turn context-rot must be suppressed on harness notifications: {}", mid_harness);
+
+    // Non-review implementation invoke_subagent with "Do not edit" + "verify" must NOT trigger review.
+    let cid_impl_sub = "c-p9-impl-sub";
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_impl_sub,
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Role": "implementation",
+                    "Prompt": "Fix src/a.rs. Do not edit src/b.rs. Verify tests pass."
+                }
+            },
+            "toolResult": {"conversationId": "child-1"}
+        }),
+    );
+    let pr_impl_sub: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", cid_impl_sub, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(pr_impl_sub["pr"]["review_status"], "", "{}", pr_impl_sub);
+
+    // Missing-workspace PreToolUse honors global config (`pre_tool_guards: false` disables guard).
+    let cfg_off = run_bin(
+        &[
+            "config",
+            "set",
+            "--pre-tool-guards",
+            "false",
+            "--config",
+            global_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(cfg_off.status.success());
+    let no_ws_allow = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": "c-p9-no-ws",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin main"}}
+        }),
+    );
+    assert_eq!(no_ws_allow, json!({}), "missing-workspace hook must honor global pre_tool_guards=false: {}", no_ws_allow);
+    let _ = run_bin(
+        &[
+            "config",
+            "set",
+            "--pre-tool-guards",
+            "true",
+            "--config",
+            global_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+
     let pre_noise = call_hook(
         false,
         "PreInvocation",
