@@ -93,6 +93,19 @@ pub struct PostInvocationOutput {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PreToolUseOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_overrides: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PostToolUseOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overwrite_result: Option<String>,
@@ -111,6 +124,7 @@ pub const STRICT_SCHEMA_EVENTS: &[&str] = &[
     "PostInvocation",
     "PostToolUse",
     "PreInvocation",
+    "PreToolUse",
     "SessionStart",
     "Stop",
 ];
@@ -170,6 +184,17 @@ pub fn validate_hook_output(event: &str, value: &Value) -> Vec<String> {
                 errs
             }
             Err(e) => vec![format!("PostInvocation schema error: {}", e)],
+        },
+        "PreToolUse" => match serde_json::from_value::<PreToolUseOutput>(value.clone()) {
+            Ok(out) => {
+                if let Some(d) = out.decision.as_deref() {
+                    if !matches!(d, "allow" | "deny" | "ask" | "force_ask") {
+                        return vec![format!("invalid PreToolUse decision: {:?}", d)];
+                    }
+                }
+                Vec::new()
+            }
+            Err(e) => vec![format!("PreToolUse schema error: {}", e)],
         },
         "PostToolUse" => match serde_json::from_value::<PostToolUseOutput>(value.clone()) {
             Ok(_) => Vec::new(),
@@ -1407,6 +1432,29 @@ fn segment_has_non_exec_flag(bin: &str, raw_rest: &[String]) -> bool {
     false
 }
 
+fn ruff_args_are_verification(rest: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < rest.len() {
+        let t = rest[i].as_str();
+        if matches!(t, "--config" | "-c" | "--cache-dir") {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match t {
+            "check" => true,
+            "format" => rest[i + 1..]
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--check" | "--diff")),
+            _ => false,
+        };
+    }
+    false
+}
+
 fn segment_is_verification(segment: &str) -> bool {
     let Some(tokens) = tokenize_unquote_shell(segment) else {
         return false;
@@ -1601,20 +1649,22 @@ fn segment_is_verification(segment: &str) -> bool {
         .collect();
 
     if is_python_binary(&bin) {
-        return rest.windows(2).any(|w| {
-            w[0] == "-m"
-                && matches!(
-                    w[1].as_str(),
+        for (i, w) in rest.windows(2).enumerate() {
+            if w[0] == "-m" {
+                return match w[1].as_str() {
                     "unittest"
-                        | "pytest"
-                        | "mypy"
-                        | "ruff"
-                        | "flake8"
-                        | "pyright"
-                        | "py_compile"
-                        | "compileall"
-                )
-        });
+                    | "pytest"
+                    | "mypy"
+                    | "flake8"
+                    | "pyright"
+                    | "py_compile"
+                    | "compileall" => true,
+                    "ruff" => ruff_args_are_verification(&rest[i + 2..]),
+                    _ => false,
+                };
+            }
+        }
+        return false;
     }
 
     match bin.as_str() {
@@ -1645,7 +1695,8 @@ fn segment_is_verification(segment: &str) -> bool {
                 _ => false,
             }
         }
-        "pytest" | "mypy" | "ruff" | "flake8" | "pyright" | "ty" | "vitest" | "jest"
+        "ruff" => ruff_args_are_verification(&rest),
+        "pytest" | "mypy" | "flake8" | "pyright" | "ty" | "vitest" | "jest"
         | "eslint" | "tsc" | "shellcheck" | "golangci-lint" => true,
         "bun" => {
             let mut i = 0usize;
@@ -1834,7 +1885,7 @@ fn segment_is_verification(segment: &str) -> bool {
         }
         "biome" => rest
             .first()
-            .map(|s| matches!(s.as_str(), "check" | "lint"))
+            .map(|s| matches!(s.as_str(), "check" | "lint" | "ci"))
             .unwrap_or(false),
         "playwright" => rest.first().map(|s| s.as_str()) == Some("test"),
         "go" => rest
@@ -2734,9 +2785,21 @@ pub(crate) fn format_session_summary(
     if !state.mode.trim().is_empty() && state.mode != "idle" {
         parts.push(format!("mode={}", state.mode));
     }
+    let phase = if !state.phase.trim().is_empty() {
+        state.phase.trim()
+    } else {
+        state.compute_phase()
+    };
+    if !phase.is_empty() && phase != "explore" {
+        parts.push(format!("phase={}", phase));
+    }
     let pending = state.checklist.iter().filter(|i| !i.done).count();
     if pending > 0 {
         parts.push(format!("pending_items={}", pending));
+    }
+    if !state.plan_steps.is_empty() {
+        let done_steps = state.plan_steps.iter().filter(|s| s.done).count();
+        parts.push(format!("steps={}/{}", done_steps, state.plan_steps.len()));
     }
     if !state.plan_file.trim().is_empty() {
         if let Some(plan_path) =
@@ -2816,6 +2879,32 @@ pub(crate) fn collect_extra_stop_reasons(
                         truncate_chars(first_text, 80)
                     ));
                 }
+            }
+        }
+    }
+    if !state.turn_read_only && !state.plan_steps.is_empty() {
+        let has_dirty = state.dirty_files.iter().any(|s| {
+            let t = s.trim();
+            !t.is_empty()
+                && !cfg.is_path_ignored(t)
+                && !is_ephemeral_or_external_edit_path(t, artifact_dir, workspace_paths, cwd)
+        });
+        if has_dirty || !state.edited_this_turn.is_empty() || state.active {
+            let pending_steps: Vec<&crate::state::ChecklistItem> =
+                state.plan_steps.iter().filter(|s| !s.done).collect();
+            if !pending_steps.is_empty() {
+                let next_title = if !pending_steps[0].title.trim().is_empty() {
+                    pending_steps[0].title.trim()
+                } else if !pending_steps[0].id.trim().is_empty() {
+                    pending_steps[0].id.trim()
+                } else {
+                    "step"
+                };
+                reasons.push(format!(
+                    "{} unfinished step(s) in update_steps (next: {})",
+                    pending_steps.len(),
+                    truncate_chars(next_title, 80)
+                ));
             }
         }
     }
@@ -3064,7 +3153,8 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
             && !cfg.is_path_ignored(t)
             && !is_ephemeral_or_external_edit_path(t, artifact_dir, effective_ws, payload_cwd)
     });
-    let has_pending = state.checklist.iter().any(|i| !i.done);
+    let has_pending =
+        state.checklist.iter().any(|i| !i.done) || state.plan_steps.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
     let has_swarm = state.swarm.has_activity();
@@ -3096,14 +3186,234 @@ fn read_only_harness_classification(signal: &str) -> Classification {
     }
 }
 
+fn format_last_failed_cmd(state: &BoulderState) -> Option<&str> {
+    if state.last_verification_ok != Some(false) {
+        return None;
+    }
+    state
+        .verifications
+        .iter()
+        .rev()
+        .find(|v| !v.ok && !v.command.trim().is_empty())
+        .map(|v| v.command.as_str())
+}
+
+fn state_repo_hint(state: &BoulderState) -> Option<String> {
+    if !state.pr.repo.trim().is_empty() {
+        Some(state.pr.repo.trim().to_string())
+    } else {
+        state
+            .issues
+            .linked
+            .iter()
+            .find(|i| !i.repo.trim().is_empty())
+            .map(|i| i.repo.trim().to_string())
+    }
+}
+
+fn pre_invocation_inject(message: String) -> Value {
+    let out = PreInvocationOutput {
+        inject_steps: Some(vec![system_message_step(message)]),
+        termination_behavior: Some(String::new()),
+    };
+    serde_json::to_value(out).unwrap_or_else(|_| json!({}))
+}
+
+fn handle_pre_invocation_mid_turn(payload: &Value, state_dir: Option<&Path>) -> Value {
+    let cid = match payload.get("conversationId").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return json!({}),
+    };
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.load(cid);
+    if status != LoadStatus::Ok || state.paused {
+        return json!({});
+    }
+
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
+    let effective_ws = if !payload_ws.is_empty() {
+        payload_ws
+    } else {
+        effective_workspace_list(&state.workspace_paths, payload_cwd)
+    };
+    let cfg = load_project_config(&effective_ws, payload_cwd);
+    if cfg.disabled {
+        return json!({});
+    }
+    let artifact_dir = payload
+        .get("artifactDirectoryPath")
+        .and_then(|v| v.as_str());
+
+    // 1) Pending dynamic read-only -> active promotion hint.
+    if state.promotion_hint_pending {
+        let Some(_lock) = store.lock_for(cid) else {
+            return json!({});
+        };
+        let (mut locked_state, locked_status) = store.load(cid);
+        if locked_status != LoadStatus::Ok
+            || locked_state.paused
+            || !locked_state.promotion_hint_pending
+        {
+            return json!({});
+        }
+        locked_state.promotion_hint_pending = false;
+        let _ = store.save(&mut locked_state);
+        drop(_lock);
+
+        let mut parts = vec![
+            "[agentworkflow:promoted] Edit detected — turn promoted to active.".to_string(),
+        ];
+        if cfg.inject_workspace_context {
+            if let Some(ctx) = crate::context::format_workspace_context_hint(
+                &effective_ws,
+                payload_cwd,
+                locked_state.compute_phase(),
+                format_last_failed_cmd(&locked_state),
+            ) {
+                parts.push(ctx);
+            }
+        }
+        let repo_hint = state_repo_hint(&locked_state);
+        if let Some(ms) = build_milestone_directive_hint(
+            &cfg,
+            repo_hint.as_deref(),
+            &effective_ws,
+            payload_cwd,
+            state_dir,
+        ) {
+            parts.push(ms);
+        }
+        MetricsStore::new(state_dir)
+            .record_many(&[MetricEvent::PreInvocation, MetricEvent::PreInvocationInjected]);
+        return pre_invocation_inject(parts.join(" "));
+    }
+
+    // 2) Mid-turn quality scan on edited_this_turn (deduplicated by finding fingerprint).
+    if !cfg.disable_quality_guard && !state.edited_this_turn.is_empty() {
+        let scan_paths: Vec<String> = state
+            .edited_this_turn
+            .iter()
+            .filter(|p| {
+                let t = p.trim();
+                !t.is_empty()
+                    && !cfg.is_path_ignored(t)
+                    && !is_ephemeral_or_external_edit_path(
+                        t,
+                        artifact_dir,
+                        &effective_ws,
+                        payload_cwd,
+                    )
+            })
+            .map(|p| {
+                resolve_workspace_path(p, &effective_ws, payload_cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        if !scan_paths.is_empty() {
+            let findings = scan_files_for_issues(
+                &scan_paths,
+                QualityOptions {
+                    check_comment_slop: cfg.check_comment_slop,
+                },
+            );
+            if let Some(first) = findings.first() {
+                let fp = format!("{}:{}:{}", first.path, first.line, first.kind);
+                if fp != state.quality_warned_fingerprint {
+                    let Some(_lock) = store.lock_for(cid) else {
+                        return json!({});
+                    };
+                    let (mut locked_state, locked_status) = store.load(cid);
+                    if locked_status != LoadStatus::Ok
+                        || locked_state.paused
+                        || locked_state.quality_warned_fingerprint == fp
+                    {
+                        return json!({});
+                    }
+                    locked_state.quality_warned_fingerprint = fp;
+                    let _ = store.save(&mut locked_state);
+                    drop(_lock);
+
+                    MetricsStore::new(state_dir).record_many(&[
+                        MetricEvent::PreInvocation,
+                        MetricEvent::PreInvocationInjected,
+                    ]);
+                    return pre_invocation_inject(format!(
+                        "[agentworkflow:quality] {}:{} [{}] {} — fix before proceeding.",
+                        truncate_chars(&first.path, 80),
+                        first.line,
+                        first.kind,
+                        truncate_chars(&first.snippet, 80)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3) Context-rot health check (one-shot per turn when steps or transcript bytes exceed threshold).
+    if state.context_rot_warned_step == 0 {
+        let initial_steps = payload
+            .get("initialNumSteps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        let transcript_bytes = payload
+            .get("transcriptPath")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|tp| fs::metadata(tp).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let steps_exceeded = cfg
+            .effective_context_rot_steps()
+            .map(|t| initial_steps >= t)
+            .unwrap_or(false);
+        let bytes_exceeded = cfg
+            .effective_context_rot_bytes()
+            .map(|t| transcript_bytes >= t)
+            .unwrap_or(false);
+        if steps_exceeded || bytes_exceeded {
+            let Some(_lock) = store.lock_for(cid) else {
+                return json!({});
+            };
+            let (mut locked_state, locked_status) = store.load(cid);
+            if locked_status != LoadStatus::Ok
+                || locked_state.paused
+                || locked_state.context_rot_warned_step != 0
+            {
+                return json!({});
+            }
+            locked_state.context_rot_warned_step = initial_steps.max(1);
+            let _ = store.save(&mut locked_state);
+            drop(_lock);
+
+            let kib = transcript_bytes / 1024;
+            MetricsStore::new(state_dir).record_many(&[
+                MetricEvent::PreInvocation,
+                MetricEvent::PreInvocationInjected,
+            ]);
+            return pre_invocation_inject(format!(
+                "[agentworkflow:context-health] Long turn (steps={}, transcript={} KiB) — verify incremental edits, checkpoint/commit progress, or delegate remaining slices to avoid context rot.",
+                initial_steps, kib
+            ));
+        }
+    }
+
+    json!({})
+}
+
 pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value {
-    // Critical-path debounce: run only at turn start (integer invocationNum == 0).
     let inv_num = match payload.get("invocationNum") {
         Some(Value::Number(n)) => n.as_i64(),
         _ => None,
     };
-    if inv_num != Some(0) {
-        return json!({});
+    match inv_num {
+        Some(0) => {}
+        Some(n) if n > 0 => return handle_pre_invocation_mid_turn(payload, state_dir),
+        _ => return json!({}),
     }
 
     let cid = match payload.get("conversationId").and_then(|v| v.as_str()) {
@@ -3181,6 +3491,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
+        state.dynamic_promoted = false;
+        state.promotion_hint_pending = false;
+        state.context_rot_warned_step = 0;
+        state.quality_warned_fingerprint.clear();
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_input);
         state.last_user_input_hash = fingerprint_turn_input(&effective_input);
@@ -3193,23 +3507,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         let (classification, should_save, routing_input) = match notification {
             Some(HarnessNotification::PrMerged { number, url, repo }) => {
                 apply_pr_event(&mut state.pr, &PrToolEvent::PrMerged { number, url, repo });
+                state.reconcile_on_pr_settled(true);
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
-                let has_pending = state.checklist.iter().any(|i| !i.done);
-                let has_dirty = state.dirty_files.iter().any(|p| {
-                    let t = p.trim();
-                    !t.is_empty()
-                        && !cfg.is_path_ignored(t)
-                        && !is_ephemeral_or_external_edit_path(
-                            t,
-                            artifact_dir,
-                            &eff_ws,
-                            payload_cwd,
-                        )
-                });
-                if !has_pending && !has_dirty && state.swarm.unlanded_done_workers().is_empty() {
-                    state.active = false;
-                }
+                state.turn_is_harness_notification = true;
                 (
                     read_only_harness_classification("harness_pr_merged"),
                     true,
@@ -3218,8 +3519,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             }
             Some(HarnessNotification::PrClosed { number, url, repo }) => {
                 apply_pr_event(&mut state.pr, &PrToolEvent::PrClosed { number, url, repo });
+                state.reconcile_on_pr_settled(false);
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_harness_classification("harness_pr_closed"),
                     true,
@@ -3230,6 +3533,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                 if !has_failure {
                     state.turn_read_only = true;
                     state.turn_intent = "read_only".to_string();
+                    state.turn_is_harness_notification = true;
                     (
                         read_only_harness_classification("harness_pr_update"),
                         true,
@@ -3249,12 +3553,14 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                     };
                     state.turn_intent = c.intent.clone();
                     state.turn_read_only = false;
+                    state.turn_is_harness_notification = false;
                     (c, status == LoadStatus::Ok, effective_input.clone())
                 }
             }
             Some(HarnessNotification::SessionResume) => {
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_harness_classification("harness_session_resume"),
                     true,
@@ -3273,6 +3579,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                 );
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_harness_classification("harness_delegate_update"),
                     true,
@@ -3284,6 +3591,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                 let c = classify_effective_prompt(&body);
                 state.turn_intent = c.intent.clone();
                 state.turn_read_only = c.read_only;
+                state.turn_is_harness_notification = false;
                 let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
                 if c.should_boulder {
                     state.active = true;
@@ -3298,6 +3606,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             Some(HarnessNotification::HarnessNoise { .. }) => {
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_harness_classification("harness_noise"),
                     status == LoadStatus::Ok,
@@ -3308,6 +3617,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                 let c = classify_effective_prompt(&effective_input);
                 state.turn_intent = c.intent.clone();
                 state.turn_read_only = c.read_only;
+                state.turn_is_harness_notification = false;
                 let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
                 if c.should_boulder {
                     state.active = true;
@@ -3321,19 +3631,11 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             }
         };
 
+        state.phase = state.compute_phase().to_string();
         if should_save || !state.last_turn_id.is_empty() {
             let _ = store.save(&mut state);
         }
-        let state_repo = if !state.pr.repo.trim().is_empty() {
-            Some(state.pr.repo.trim().to_string())
-        } else {
-            state
-                .issues
-                .linked
-                .iter()
-                .find(|i| !i.repo.trim().is_empty())
-                .map(|i| i.repo.trim().to_string())
-        };
+        let state_repo = state_repo_hint(&state);
         (
             classification,
             state,
@@ -3351,6 +3653,16 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         metrics.record(MetricEvent::PreInvocation);
         return json!({});
     }
+    let context_hint = if cfg.inject_workspace_context {
+        crate::context::format_workspace_context_hint(
+            &effective_ws,
+            payload_cwd,
+            state_snapshot.compute_phase(),
+            format_last_failed_cmd(&state_snapshot),
+        )
+    } else {
+        None
+    };
     let template_hint = if cfg.inject_github_templates && !effective_ws.is_empty() {
         discover_github_templates(&effective_ws).format_directive_hint()
     } else {
@@ -3374,6 +3686,9 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     );
     let directive = if classification.intent == "single" {
         let mut parts = Vec::new();
+        if let Some(ctx) = context_hint {
+            parts.push(ctx);
+        }
         if let Some(hint) = template_hint {
             parts.push(hint);
         }
@@ -3396,6 +3711,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             state_dir,
         );
         let mut text = build_pre_invocation_directive(&classification, &routing_plan);
+        if let Some(ctx) = context_hint {
+            text.push(' ');
+            text.push_str(&ctx);
+        }
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
@@ -3421,6 +3740,710 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         termination_behavior: Some(String::new()),
     };
     serde_json::to_value(out).unwrap_or_else(|_| json!({}))
+}
+
+fn pre_tool_deny(reason: String) -> Value {
+    let out = PreToolUseOutput {
+        decision: Some("deny".to_string()),
+        reason: Some(reason),
+        permission_overrides: None,
+        overwrite: None,
+    };
+    serde_json::to_value(out).unwrap_or_else(|_| json!({}))
+}
+
+fn tokenize_shell_with_quote_flags(segment: &str) -> Option<Vec<(String, bool)>> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_token = false;
+    let mut was_quoted = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            if let Some(next) = chars.get(i + 1) {
+                if !in_double || matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    buf.push(*next);
+                } else {
+                    buf.push('\\');
+                    buf.push(*next);
+                }
+                in_token = true;
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            in_token = true;
+            was_quoted = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            in_token = true;
+            was_quoted = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if in_token {
+                tokens.push((std::mem::take(&mut buf), was_quoted));
+                in_token = false;
+                was_quoted = false;
+            }
+            i += 1;
+            continue;
+        }
+        buf.push(ch);
+        in_token = true;
+        i += 1;
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_token {
+        tokens.push((buf, was_quoted));
+    }
+    Some(tokens)
+}
+
+fn is_shell_redirect_op(tok: &str) -> bool {
+    if tok == "&>" || tok == "&>>" {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    matches!(
+        &tok[i..],
+        ">" | ">>" | "<" | "<<" | "<<<" | "<>" | ">|" | ">&" | "<&"
+    )
+}
+
+fn is_shell_attached_redirect(tok: &str) -> bool {
+    if tok.starts_with("&>") && tok.len() > 2 && tok != "&>>" {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let rest = &tok[i..];
+    for op in [">>&", ">>", ">|", ">&", "<&", "<>", ">", "<"] {
+        if let Some(after) = rest.strip_prefix(op) {
+            return !after.is_empty();
+        }
+    }
+    false
+}
+
+fn strip_shell_redirections(tokens: Vec<(String, bool)>) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip_next = false;
+    for (tok, quoted) in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !quoted {
+            if is_shell_redirect_op(&tok) {
+                skip_next = true;
+                continue;
+            }
+            if is_shell_attached_redirect(&tok) {
+                continue;
+            }
+        }
+        out.push(tok);
+    }
+    out
+}
+
+fn protected_branch_from_refspec(spec: &str) -> Option<&'static str> {
+    let dest = match spec.split_once(':') {
+        Some((_, rhs)) => rhs,
+        None => spec,
+    };
+    let dest = dest.strip_prefix('+').unwrap_or(dest);
+    let dest = dest.strip_prefix("refs/heads/").unwrap_or(dest);
+    match dest {
+        "main" => Some("main"),
+        "master" => Some("master"),
+        _ => None,
+    }
+}
+
+fn check_destructive_git_push(
+    args: &[String],
+    effective_ws: &[String],
+    payload_cwd: Option<&str>,
+) -> Option<String> {
+    let mut i = 0usize;
+    let mut git_c_dir: Option<&str> = None;
+    while i < args.len() {
+        let t = args[i].as_str();
+        if t == "-C" {
+            if let Some(dir) = args.get(i + 1) {
+                git_c_dir = Some(dir.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            t,
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if args.get(i).map(|s| s.as_str()) != Some("push") {
+        return None;
+    }
+
+    let push_args = &args[i + 1..];
+    let mut has_force = false;
+    let mut has_force_with_lease = false;
+    let mut after_dd = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut j = 0usize;
+    while j < push_args.len() {
+        let tok = push_args[j].as_str();
+        if !after_dd && tok == "--" {
+            after_dd = true;
+            j += 1;
+            continue;
+        }
+        if !after_dd {
+            if tok == "--force-with-lease" || tok.starts_with("--force-with-lease=") {
+                has_force_with_lease = true;
+                j += 1;
+                continue;
+            }
+            if tok == "--force" {
+                has_force = true;
+                j += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "--repo" | "--receive-pack" | "--exec" | "-o" | "--push-option"
+            ) {
+                j += 2;
+                continue;
+            }
+            if tok.starts_with("--") {
+                j += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                if tok[1..].contains('f') {
+                    has_force = true;
+                }
+                j += 1;
+                continue;
+            }
+        }
+        positionals.push(tok);
+        j += 1;
+    }
+
+    if !has_force || has_force_with_lease {
+        return None;
+    }
+
+    if positionals.len() >= 2 {
+        if let Some(branch) = positionals[1..]
+            .iter()
+            .find_map(|spec| protected_branch_from_refspec(spec))
+        {
+            return Some(format!(
+                "[agentworkflow:pre-tool] Refusing destructive `git push --force` to protected branch '{}' — use `--force-with-lease` or a feature branch.",
+                branch
+            ));
+        }
+        return None;
+    }
+
+    if positionals.len() == 1 {
+        if let Some(branch) = protected_branch_from_refspec(positionals[0]) {
+            return Some(format!(
+                "[agentworkflow:pre-tool] Refusing destructive `git push --force` to protected branch '{}' — use `--force-with-lease` or a feature branch.",
+                branch
+            ));
+        }
+    }
+
+    // Bare `git push --force` or `git push --force <remote>` without branch arg: check current HEAD branch.
+    let head_info = if let Some(dir) = git_c_dir {
+        crate::context::detect_git_head_info(&[dir.to_string()], payload_cwd)
+    } else {
+        crate::context::detect_git_head_info(effective_ws, payload_cwd)
+    };
+    if let Some(info) = head_info {
+        if matches!(info.branch.as_str(), "main" | "master") {
+            return Some(format!(
+                "[agentworkflow:pre-tool] Refusing bare `git push --force` while HEAD is on protected branch '{}' — use `--force-with-lease` or switch branches.",
+                info.branch
+            ));
+        }
+    }
+    None
+}
+
+fn is_dangerous_rm_target(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().all(|c| c == '/') {
+        return true;
+    }
+    if t.starts_with('/') && t.trim_start_matches('/') == "*" {
+        return true;
+    }
+    matches!(
+        t,
+        "~" | "~/"
+            | "~/*"
+            | "$HOME"
+            | "$HOME/"
+            | "$HOME/*"
+            | "${HOME}"
+            | "${HOME}/"
+            | "${HOME}/*"
+    )
+}
+
+fn check_destructive_rm(args: &[String]) -> Option<String> {
+    let mut has_recursive = false;
+    let mut has_force = false;
+    let mut after_dd = false;
+    let mut targets: Vec<&str> = Vec::new();
+    for raw in args {
+        let tok = raw.as_str();
+        if !after_dd && tok == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd {
+            if tok == "--recursive" {
+                has_recursive = true;
+                continue;
+            }
+            if tok == "--force" {
+                has_force = true;
+                continue;
+            }
+            if tok.starts_with("--") {
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                for ch in tok[1..].chars() {
+                    if ch == 'r' || ch == 'R' {
+                        has_recursive = true;
+                    } else if ch == 'f' {
+                        has_force = true;
+                    }
+                }
+                continue;
+            }
+        }
+        targets.push(tok);
+    }
+    if !(has_recursive && has_force) {
+        return None;
+    }
+    for target in targets {
+        if is_dangerous_rm_target(target) {
+            return Some(format!(
+                "[agentworkflow:pre-tool] Refusing destructive `rm -rf` targeting '{}'.",
+                truncate_chars(target, 64)
+            ));
+        }
+    }
+    None
+}
+
+fn detect_destructive_shell_command_depth(
+    cmd: &str,
+    effective_ws: &[String],
+    payload_cwd: Option<&str>,
+    depth: u8,
+) -> Option<String> {
+    if depth > 2 || cmd.trim().is_empty() {
+        return None;
+    }
+    for clause in split_top_level_clauses(cmd) {
+        let trimmed = clause.trim();
+        if (trimmed.starts_with('(') && trimmed.ends_with(')'))
+            || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        {
+            if let Some(inner) = trimmed.get(1..trimmed.len() - 1) {
+                if let Some(reason) = detect_destructive_shell_command_depth(
+                    inner,
+                    effective_ws,
+                    payload_cwd,
+                    depth + 1,
+                ) {
+                    return Some(reason);
+                }
+            }
+        }
+        for sub in split_clause_subcommands(trimmed) {
+            let Some(raw_tokens) = tokenize_shell_with_quote_flags(&sub) else {
+                continue;
+            };
+            let tokens = strip_shell_redirections(raw_tokens);
+            let mut idx = 0usize;
+            while idx < tokens.len() {
+                let start_idx = idx;
+                let tok = tokens[idx].as_str();
+                if is_env_assignment(tok) {
+                    idx += 1;
+                    continue;
+                }
+                let base = cmd_basename(tok);
+                match base.as_str() {
+                    "env" => {
+                        idx += 1;
+                        while idx < tokens.len() {
+                            let t = tokens[idx].as_str();
+                            if t == "--" {
+                                idx += 1;
+                                break;
+                            }
+                            if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
+                                idx = (idx + 2).min(tokens.len());
+                                continue;
+                            }
+                            if t.starts_with('-') && t.len() > 1 {
+                                idx += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    "command" | "exec" | "nohup" | "time" => {
+                        idx += 1;
+                        if tokens.get(idx).map(|s| s.as_str()) == Some("--") {
+                            idx += 1;
+                        }
+                    }
+                    "sudo" | "nice" => {
+                        idx += 1;
+                        while idx < tokens.len() {
+                            let t = tokens[idx].as_str();
+                            if t == "--" {
+                                idx += 1;
+                                break;
+                            }
+                            if matches!(t, "-u" | "-g" | "-C" | "-n") {
+                                idx = (idx + 2).min(tokens.len());
+                                continue;
+                            }
+                            if t.starts_with('-') && t.len() > 1 {
+                                idx += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    "timeout" => {
+                        idx += 1;
+                        while idx < tokens.len() {
+                            let t = tokens[idx].as_str();
+                            if t == "--" {
+                                idx += 1;
+                                break;
+                            }
+                            if matches!(t, "-k" | "--kill-after" | "-s" | "--signal") {
+                                idx = (idx + 2).min(tokens.len());
+                                continue;
+                            }
+                            if t.starts_with('-') && t.len() > 1 {
+                                idx += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if idx < tokens.len()
+                            && tokens[idx]
+                                .as_bytes()
+                                .first()
+                                .map(|b| b.is_ascii_digit())
+                                .unwrap_or(false)
+                        {
+                            idx += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                if idx == start_idx {
+                    break;
+                }
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+            let bin = cmd_basename(&tokens[idx]);
+            let rest = &tokens[idx + 1..];
+            match bin.as_str() {
+                "git" => {
+                    if let Some(reason) =
+                        check_destructive_git_push(rest, effective_ws, payload_cwd)
+                    {
+                        return Some(reason);
+                    }
+                }
+                "rm" => {
+                    if let Some(reason) = check_destructive_rm(rest) {
+                        return Some(reason);
+                    }
+                }
+                "sh" | "bash" | "zsh" => {
+                    let mut k = 0usize;
+                    while k < rest.len() {
+                        let t = rest[k].as_str();
+                        if t == "--" {
+                            break;
+                        }
+                        if matches!(t, "-c" | "-lc" | "-cl") {
+                            if let Some(script) = rest.get(k + 1) {
+                                if let Some(reason) = detect_destructive_shell_command_depth(
+                                    script,
+                                    effective_ws,
+                                    payload_cwd,
+                                    depth + 1,
+                                ) {
+                                    return Some(reason);
+                                }
+                            }
+                            break;
+                        }
+                        if t.starts_with('-') {
+                            k += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_update_steps(
+    tool_name: &str,
+    raw_args: Option<&Value>,
+    has_error: bool,
+) -> Option<Vec<crate::state::ChecklistItem>> {
+    if has_error || normalize_tool_name(tool_name) != "update_steps" {
+        return None;
+    }
+    let args_val = raw_args?;
+    let parsed_owned;
+    let obj = match args_val {
+        Value::Object(m) => m,
+        Value::String(s) => {
+            parsed_owned = serde_json::from_str::<Value>(s).ok()?;
+            parsed_owned.as_object()?
+        }
+        _ => return None,
+    };
+    let steps_arr = obj.get("steps").and_then(|v| v.as_array())?;
+    let mut items = Vec::with_capacity(steps_arr.len());
+    for (idx, step) in steps_arr.iter().enumerate() {
+        let Some(title) = step
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = step
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let done = matches!(status.as_str(), "done" | "skipped");
+        items.push(crate::state::ChecklistItem {
+            id: format!("step-{}", idx + 1),
+            title: title.to_string(),
+            done,
+        });
+    }
+    Some(items)
+}
+
+pub fn handle_pre_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value {
+    let tool_call = match payload.get("toolCall").and_then(|v| v.as_object()) {
+        Some(m) => m,
+        None => return json!({}),
+    };
+    let tool_name = tool_call
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if tool_name.trim().is_empty() {
+        return json!({});
+    }
+    let empty_args = Value::Object(serde_json::Map::new());
+    let raw_args = tool_call.get("args");
+    let args = raw_args.unwrap_or(&empty_args);
+
+    let store = BoulderStore::new(state_dir);
+    let cid = payload
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (state, status) = match cid {
+        Some(id) => store.load(id),
+        None => (BoulderState::default(), LoadStatus::Missing),
+    };
+    if status == LoadStatus::Corrupt {
+        return json!({});
+    }
+
+    let artifact_dir = payload
+        .get("artifactDirectoryPath")
+        .and_then(|v| v.as_str());
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
+    let (cfg, effective_ws) = if !payload_ws.is_empty() || payload_cwd.is_some() {
+        let eff = effective_workspace_list(&payload_ws, payload_cwd);
+        let c = load_project_config(&payload_ws, payload_cwd);
+        (c, eff)
+    } else if status == LoadStatus::Ok && !state.workspace_paths.is_empty() {
+        let c = load_project_config(&state.workspace_paths, None);
+        (c, state.workspace_paths.clone())
+    } else {
+        (ProjectConfig::default(), Vec::new())
+    };
+    if cfg.disabled || !cfg.pre_tool_guards {
+        return json!({});
+    }
+
+    // a. Unlanded Swarm Kill Guard.
+    if let Some(target) = crate::swarm::detect_swarm_kill_target(tool_name, raw_args) {
+        if let Some(w) = crate::swarm::find_unlanded_worker_for_kill(&state.swarm, &target) {
+            return pre_tool_deny(format!(
+                "[agentworkflow:pre-tool] Refusing to kill unlanded isolated worker '{}' ({}) — cherry-pick/merge/push its commits before killing so worktree commits are not permanently deleted.",
+                w.name, w.workspace
+            ));
+        }
+    }
+
+    // b. Destructive Shell Command Guard.
+    if let Some(cmd) = extract_shell_command_str(tool_name, args) {
+        if let Some(reason) =
+            detect_destructive_shell_command_depth(cmd, &effective_ws, payload_cwd, 0)
+        {
+            return pre_tool_deny(reason);
+        }
+    }
+
+    // c. PR Create Pre-Flight Guard.
+    if let Some((repo_opt, closes_refs)) = crate::pr::detect_pr_create_call(tool_name, args) {
+        if !state.turn_read_only && state.last_verification_ok == Some(false) {
+            return pre_tool_deny(
+                "[agentworkflow:pre-tool] Refusing PR creation: last verification failed; fix and re-run verification before opening PR."
+                    .to_string(),
+            );
+        }
+        if !cfg.disable_quality_guard && !state.edited_this_turn.is_empty() {
+            let scan_paths: Vec<String> = state
+                .edited_this_turn
+                .iter()
+                .filter(|p| {
+                    let t = p.trim();
+                    !t.is_empty()
+                        && !cfg.is_path_ignored(t)
+                        && !is_ephemeral_or_external_edit_path(
+                            t,
+                            artifact_dir,
+                            &effective_ws,
+                            payload_cwd,
+                        )
+                })
+                .map(|p| {
+                    resolve_workspace_path(p, &effective_ws, payload_cwd)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            if !scan_paths.is_empty() {
+                let findings = scan_files_for_issues(
+                    &scan_paths,
+                    QualityOptions {
+                        check_comment_slop: false,
+                    },
+                );
+                if let Some(conflict) = findings.iter().find(|f| f.kind == "merge_conflict") {
+                    return pre_tool_deny(format!(
+                        "[agentworkflow:pre-tool] Refusing PR creation: merge conflict marker in {}:{}; resolve before opening PR.",
+                        truncate_chars(&conflict.path, 80),
+                        conflict.line
+                    ));
+                }
+            }
+        }
+        if cfg.require_no_duplicates != Some(false) && !closes_refs.is_empty() {
+            let effective_repo = repo_opt
+                .or_else(|| detect_repo_from_git_config(&effective_ws, payload_cwd))
+                .or_else(|| state_repo_hint(&state));
+            if let Some(repo) = effective_repo.as_deref() {
+                if let Some(cache) = GithubWorkCacheStore::new(state_dir).load() {
+                    if let Some(snap) = cache.find_repo(repo) {
+                        if !snap.is_stale(now_secs(), cfg.effective_work_cache_ttl_secs()) {
+                            let own_pr_num =
+                                state.pr.number.or_else(|| parse_pr_number(&state.pr.url));
+                            for open_pr in snap.open_prs_iter() {
+                                if own_pr_num == Some(open_pr.number)
+                                    || state
+                                        .issues
+                                        .acked_duplicate_numbers
+                                        .contains(&open_pr.number)
+                                {
+                                    continue;
+                                }
+                                if let Some(&issue_num) = closes_refs
+                                    .iter()
+                                    .find(|n| open_pr.closes_issues.contains(n))
+                                {
+                                    return pre_tool_deny(format!(
+                                        "[agentworkflow:pre-tool] Refusing PR creation: open PR #{} already closes #{} (run `agentwf issue ack-dup {}` to acknowledge if intentional).",
+                                        open_pr.number, issue_num, open_pr.number
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    json!({})
 }
 
 pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value {
@@ -3495,8 +4518,13 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                     .get("lastUserInput")
                     .and_then(|v| v.as_str())
                     .map(extract_effective_user_prompt);
-                let (_, edit_status) =
-                    store.record_edit_with_input(cid, &paths, ws_opt, last_input.as_deref());
+                let (_, edit_status) = store.record_edit_with_options(
+                    cid,
+                    &paths,
+                    ws_opt,
+                    last_input.as_deref(),
+                    cfg.auto_promote_on_edit,
+                );
                 if edit_status == LoadStatus::Ok {
                     metrics.record(MetricEvent::PostToolEdit);
                 }
@@ -3506,11 +4534,20 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
     }
 
     let mut metric_events = Vec::new();
-    let verify_cmd = is_verification_tool_call(tool_name, args).or_else(|| {
-        extract_shell_command_str(tool_name, args)
-            .filter(|cmd| cfg.matches_extra_verify_command(cmd))
-            .map(|cmd| truncate_chars(cmd, 240))
-    });
+    let norm_tool = normalize_tool_name(tool_name);
+    let is_fast_run_checks =
+        norm_tool == "mcp_agy-fast_fast_run_checks" || norm_tool == "fast_run_checks";
+    let (verify_cmd, matched_extra) = if let Some(cmd) = is_verification_tool_call(tool_name, args)
+    {
+        (Some(cmd), false)
+    } else if let Some(cmd) = extract_shell_command_str(tool_name, args)
+        .filter(|cmd| cfg.matches_extra_verify_command(cmd))
+        .map(|cmd| truncate_chars(cmd, 240))
+    {
+        (Some(cmd), true)
+    } else {
+        (None, false)
+    };
     if let Some(cmd_summary) = verify_cmd {
         let shell_outcome = if is_shell {
             classify_shell_response(tool_response, has_error)
@@ -3524,11 +4561,18 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                 }
             }
             ShellOutcome::Terminal => {
-                let (_, ver_status) = store.record_verification(
+                let scope = if is_fast_run_checks || matched_extra {
+                    crate::context::VerifyScope::Universal
+                } else {
+                    let raw_cmd = extract_shell_command_str(tool_name, args).unwrap_or(&cmd_summary);
+                    crate::context::infer_verify_command_scope(raw_cmd)
+                };
+                let (_, ver_status) = store.record_verification_scoped(
                     cid,
                     &cmd_summary,
                     !has_error,
                     if has_error { &error_str } else { "" },
+                    &scope,
                 );
                 if ver_status == LoadStatus::Ok {
                     metric_events.push(if has_error {
@@ -3542,6 +4586,9 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
     }
 
     let raw_args = tool_call.get("args");
+    if let Some(steps) = extract_update_steps(tool_name, raw_args, has_error) {
+        let _ = store.record_plan_steps(cid, steps);
+    }
     let default_repo = detect_repo_from_git_config(&effective_ws, payload_cwd);
     let _ = crate::routing::maybe_update_catalog_from_tool_call(
         tool_name,
@@ -3587,16 +4634,30 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
+                    let (prev_pass, prev_fail) =
+                        (state.swarm.verifier_passed, state.swarm.verifier_failed);
                     let eff_ws = if payload_ws.is_empty() {
                         state.workspace_paths.as_slice()
                     } else {
                         payload_ws.as_slice()
                     };
                     apply_swarm_event_with_workspaces(&mut state.swarm, ev, eff_ws, payload_cwd);
+                    let newly_passed = !prev_pass && state.swarm.verifier_passed;
+                    let newly_failed = !prev_fail && state.swarm.verifier_failed;
+                    if newly_passed || newly_failed {
+                        let routing_cfg =
+                            crate::routing::load_effective_routing_config(&cfg.routing);
+                        crate::pr::apply_swarm_verdict_to_pr(
+                            &mut state.pr,
+                            state.swarm.verifier_passed,
+                            &routing_cfg.gemini_verifier,
+                        );
+                    }
                 }
                 if !payload_ws.is_empty() {
                     state.workspace_paths = payload_ws;
                 }
+                state.phase = state.compute_phase().to_string();
                 let _ = store.save(&mut state);
             }
         }
@@ -3690,6 +4751,18 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
+    // Guard 4a: harness notification immunity (eliminates stale post-merge / PR-update traps).
+    if state.turn_is_harness_notification && state.edited_this_turn.is_empty() {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
+            let _ = store.save(&mut state);
+        }
+        drop(_lock);
+        metrics.record(MetricEvent::StopTotal);
+        return json!({});
+    }
+
     let artifact_dir = payload
         .get("artifactDirectoryPath")
         .and_then(|v| v.as_str());
@@ -3740,6 +4813,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     {
         if state.pending_continuation {
             state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -3766,6 +4840,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     if effective >= max_c {
         if state.pending_continuation {
             state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -3817,6 +4892,7 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             state.pending_continuation = false;
             state.active_blockers.clear();
             clear_stop_blocker_progress(&mut state.swarm);
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -3831,10 +4907,16 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         ));
     }
     let escalation_hint = record_stop_blocker_progress(&mut state.swarm, &reasons);
+    if escalation_hint.is_some() {
+        if let Some(primary) = reasons.first() {
+            state.record_compound_note(primary);
+        }
+    }
     let next_count = effective + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
     state.active_blockers = reasons.clone();
+    state.phase = state.compute_phase().to_string();
     if let Some(esc) = escalation_hint {
         reasons.push(esc);
     }
@@ -3866,6 +4948,7 @@ pub fn dispatch_hook(event: &str, payload: &Value, state_dir: Option<&Path>) -> 
     match event.trim().to_ascii_lowercase().as_str() {
         "sessionstart" => handle_session_start(payload, state_dir),
         "preinvocation" => handle_pre_invocation(payload, state_dir),
+        "pretooluse" => handle_pre_tool_use(payload, state_dir),
         "posttooluse" => handle_post_tool_use(payload, state_dir),
         "stop" => handle_stop(payload, state_dir),
         _ => json!({}),
@@ -6741,5 +7824,818 @@ mod tests {
                 accepted
             );
         }
+    }
+
+    #[test]
+    fn pre_tool_use_schema_and_validation() {
+        assert!(STRICT_SCHEMA_EVENTS.contains(&"PreToolUse"));
+        assert!(validate_hook_output("PreToolUse", &json!({})).is_empty());
+        for valid in ["allow", "deny", "ask", "force_ask"] {
+            assert!(
+                validate_hook_output(
+                    "PreToolUse",
+                    &json!({"decision": valid, "reason": "policy"})
+                )
+                .is_empty(),
+                "valid decision {} should pass",
+                valid
+            );
+        }
+        assert!(validate_hook_output(
+            "PreToolUse",
+            &json!({
+                "decision": "allow",
+                "permissionOverrides": ["fs:write"],
+                "overwrite": {"cmd": "safe"}
+            })
+        )
+        .is_empty());
+        assert!(!validate_hook_output("PreToolUse", &json!({"decision": "block"})).is_empty());
+        assert!(
+            !validate_hook_output("PreToolUse", &json!({"unknownField": true})).is_empty()
+        );
+    }
+
+    #[test]
+    fn pre_tool_use_unlanded_swarm_kill_guard() {
+        let td = TestDir::new("pretool-kill");
+        let state_dir = td.0.join("state");
+        let repo = td.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let store = BoulderStore::new(Some(&state_dir));
+        let cid = "c-kill-guard";
+
+        let (mut st, _) = store.load(cid);
+        st.workspace_paths = vec![repo.to_string_lossy().into_owned()];
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-core".to_string(),
+            workspace: "share".to_string(),
+            status: "done".to_string(),
+            was_done: true,
+            landed: false,
+            commit_refs: vec!["abc1234".to_string()],
+            ..Default::default()
+        });
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-landed".to_string(),
+            workspace: "branch".to_string(),
+            status: "done".to_string(),
+            was_done: true,
+            landed: true,
+            ..Default::default()
+        });
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "monitor".to_string(),
+            workspace: "share".to_string(),
+            status: "done".to_string(),
+            was_done: true,
+            landed: false,
+            ..Default::default()
+        });
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-inherit".to_string(),
+            workspace: "inherit".to_string(),
+            status: "done".to_string(),
+            was_done: true,
+            landed: false,
+            ..Default::default()
+        });
+        store.save(&mut st).unwrap();
+
+        let denied = dispatch_hook(
+            "PreToolUse",
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "w-core"}}
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreToolUse", &denied).is_empty());
+        assert_eq!(denied["decision"], "deny");
+        let reason = denied["reason"].as_str().unwrap();
+        assert!(reason.contains("w-core"));
+        assert!(reason.contains("share"));
+
+        // Landed worker, inherit worker, and helper worker are allowed.
+        for name in ["w-landed", "w-inherit", "monitor", "unknown-worker"] {
+            let allowed = dispatch_hook(
+                "PreToolUse",
+                &json!({
+                    "conversationId": cid,
+                    "toolCall": {"name": "swarm", "args": {"action": "kill", "name": name}}
+                }),
+                Some(&state_dir),
+            );
+            assert_eq!(allowed, json!({}), "worker {} should be allowed", name);
+        }
+
+        // Disabled via pre_tool_guards: false allows kill.
+        fs::write(
+            repo.join(".agentworkflow.json"),
+            r#"{"pre_tool_guards": false}"#,
+        )
+        .unwrap();
+        let bypassed = dispatch_hook(
+            "PreToolUse",
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [repo.to_string_lossy().into_owned()],
+                "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "w-core"}}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(bypassed, json!({}));
+
+        // Corrupt state fails open.
+        fs::write(store.path_for("c-corrupt"), "{not-json").unwrap();
+        let corrupt_out = dispatch_hook(
+            "PreToolUse",
+            &json!({
+                "conversationId": "c-corrupt",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /"}}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(corrupt_out, json!({}));
+    }
+
+    #[test]
+    fn pre_tool_use_destructive_shell_guard() {
+        let td = TestDir::new("pretool-shell");
+        let state_dir = td.0.join("state");
+        let repo_main = td.0.join("repo-main");
+        fs::create_dir_all(repo_main.join(".git")).unwrap();
+        fs::write(repo_main.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let repo_feat = td.0.join("repo-feat");
+        fs::create_dir_all(repo_feat.join(".git")).unwrap();
+        fs::write(
+            repo_feat.join(".git").join("HEAD"),
+            "ref: refs/heads/feat/safe\n",
+        )
+        .unwrap();
+
+        for cmd in [
+            "git push --force origin main",
+            "git push -f origin master",
+            "git push -uf origin HEAD:refs/heads/main",
+            "cd /tmp && git push --force origin main",
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -Rf ~",
+            "rm -rf ~/*",
+            "rm --recursive --force $HOME",
+            "rm -r -f ${HOME}",
+            "echo ok; rm -rf /",
+        ] {
+            let out = handle_pre_tool_use(
+                &json!({
+                    "conversationId": "c-shell",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}
+                }),
+                Some(&state_dir),
+            );
+            assert!(validate_hook_output("PreToolUse", &out).is_empty());
+            assert_eq!(out["decision"], "deny", "should deny: {}", cmd);
+        }
+
+        // Bare force push denied on main, allowed on feature branch.
+        let bare_main = handle_pre_tool_use(
+            &json!({
+                "conversationId": "c-shell",
+                "workspacePaths": [repo_main.to_string_lossy().into_owned()],
+                "toolCall": {"name": "bash", "args": {"command": "git push -f"}}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(bare_main["decision"], "deny");
+
+        let bare_feat = handle_pre_tool_use(
+            &json!({
+                "conversationId": "c-shell",
+                "workspacePaths": [repo_feat.to_string_lossy().into_owned()],
+                "toolCall": {"name": "bash", "args": {"command": "git push -f"}}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(bare_feat, json!({}));
+
+        // Safe / quoted commands must NEVER false-trigger.
+        for safe_cmd in [
+            "git push --force-with-lease origin main",
+            "git push -f --force-with-lease origin main",
+            "git push --force origin feat/my-branch",
+            "echo \"rm -rf /\"",
+            "echo 'git push --force origin main'",
+            "git commit -m \"never run rm -rf / or git push -f origin main\"",
+            "rm -rf /tmp/agentwf-scratch",
+            "rm -f /",
+            "rm -r /",
+        ] {
+            let out = handle_pre_tool_use(
+                &json!({
+                    "conversationId": "c-shell",
+                    "workspacePaths": [repo_main.to_string_lossy().into_owned()],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}}
+                }),
+                Some(&state_dir),
+            );
+            assert_eq!(out, json!({}), "should allow safe cmd: {}", safe_cmd);
+        }
+    }
+
+    #[test]
+    fn pre_tool_use_pr_create_preflight_guard() {
+        let td = TestDir::new("pretool-pr");
+        let state_dir = td.0.join("state");
+        let repo = td.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(
+            repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/demo.git\n",
+        )
+        .unwrap();
+        let store = BoulderStore::new(Some(&state_dir));
+        let ws = repo.to_string_lossy().into_owned();
+        let cid = "c-pr-guard";
+
+        // 1. Failed verification denies PR creation.
+        let (mut st, _) = store.load(cid);
+        st.workspace_paths = vec![ws.clone()];
+        st.turn_read_only = false;
+        st.last_verification_ok = Some(false);
+        store.save(&mut st).unwrap();
+
+        let deny_ver = handle_pre_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title test --body \"Closes #42\""}
+                }
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(deny_ver["decision"], "deny");
+        assert!(deny_ver["reason"]
+            .as_str()
+            .unwrap()
+            .contains("last verification failed"));
+
+        // 2. Merge conflict marker in edited_this_turn denies PR creation.
+        let bad_file = repo.join("src_conflict.rs");
+        fs::write(&bad_file, "fn a() {}\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n").unwrap();
+        st.last_verification_ok = Some(true);
+        st.edited_this_turn = vec![bad_file.to_string_lossy().into_owned()];
+        store.save(&mut st).unwrap();
+
+        let deny_conflict = handle_pre_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {
+                    "name": "pull_request_create",
+                    "args": {"title": "fix", "body": "Closes #42"}
+                }
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(deny_conflict["decision"], "deny");
+        assert!(deny_conflict["reason"]
+            .as_str()
+            .unwrap()
+            .contains("merge conflict marker"));
+
+        // 3. Duplicate open PR closing same issue denies PR creation until acked.
+        fs::write(&bad_file, "fn a() {}\n").unwrap();
+        let work_cache = GithubWorkCacheStore::new(Some(&state_dir));
+        let _ = work_cache.upsert_repo(
+            "acme/demo",
+            Vec::new(),
+            vec![crate::dup::CachedGithubPr {
+                number: 77,
+                title: "Existing fix".to_string(),
+                state: "OPEN".to_string(),
+                closes_issues: vec![42],
+                ..Default::default()
+            }],
+        );
+
+        let deny_dup = handle_pre_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {
+                    "name": "pull_request_create",
+                    "args": {"title": "fix", "body": "Closes #42"}
+                }
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(deny_dup["decision"], "deny");
+        let dup_reason = deny_dup["reason"].as_str().unwrap();
+        assert!(dup_reason.contains("#77"));
+        assert!(dup_reason.contains("ack-dup"));
+
+        // Acknowledging #77 allows PR creation.
+        st.issues.acked_duplicate_numbers.push(77);
+        store.save(&mut st).unwrap();
+        let allow_acked = handle_pre_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "pull_request_create",
+                    "args": {"title": "fix", "body": "Closes #42"}
+                }
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(allow_acked, json!({}));
+    }
+
+    #[test]
+    fn verification_iron_law_ruff_biome_and_scoped_clearing() {
+        // ruff & biome rules
+        for accepted in [
+            "ruff check .",
+            "ruff format --check .",
+            "ruff format --diff src/",
+            "python3 -m ruff check .",
+            "python3 -m ruff format --check .",
+            "biome check src/",
+            "biome lint src/",
+            "biome ci src/",
+        ] {
+            assert!(
+                segment_is_verification(accepted),
+                "should accept verification: {}",
+                accepted
+            );
+        }
+        for rejected in [
+            "ruff format .",
+            "ruff format",
+            "ruff",
+            "python3 -m ruff format .",
+            "biome format src/",
+        ] {
+            assert!(
+                !segment_is_verification(rejected),
+                "should reject non-verification: {}",
+                rejected
+            );
+        }
+
+        // Scoped verification: cargo test clears .rs only, leaving .py dirty.
+        let td = TestDir::new("scoped-verify");
+        let state_dir = td.0.join("state");
+        let store = BoulderStore::new(Some(&state_dir));
+        let cid = "c-scoped";
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "app/main.py"}}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        let st_mid = store.load(cid).0;
+        assert_eq!(st_mid.dirty_files, vec!["app/main.py"]);
+
+        // Running pytest clears the remaining Python file.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(cid).0.dirty_files.is_empty());
+
+        // fast_run_checks uses Universal scope and clears mixed languages.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/a.rs"}}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "app/b.py"}}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "fast_run_checks", "args": {"commands": ["cargo test"]}},
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(cid).0.dirty_files.is_empty());
+    }
+
+    #[test]
+    fn update_steps_and_swarm_verifier_bridge_to_pr() {
+        let td = TestDir::new("steps-bridge");
+        let state_dir = td.0.join("state");
+        let repo = td.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            repo.join(".agentworkflow.json"),
+            r#"{"require_peer_review": true}"#,
+        )
+        .unwrap();
+        let ws = repo.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+        let cid = "c-steps-bridge";
+
+        // update_steps records structured plan_steps.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {
+                    "name": "update_steps",
+                    "args": {
+                        "steps": [
+                            {"title": "Implement core", "status": "done"},
+                            {"title": "Wire hooks", "status": "in_progress"},
+                            {"title": "Optional docs", "status": "skipped"}
+                        ]
+                    }
+                }
+            }),
+            Some(&state_dir),
+        );
+        let st = store.load(cid).0;
+        assert_eq!(st.plan_steps.len(), 3);
+        assert!(st.plan_steps[0].done);
+        assert!(!st.plan_steps[1].done);
+        assert!(st.plan_steps[2].done);
+
+        // SessionStart summary includes phase and steps=2/3.
+        let summary_out = handle_session_start(
+            &json!({"conversationId": cid, "workspacePaths": [ws.clone()]}),
+            Some(&state_dir),
+        );
+        let summary_msg = summary_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(summary_msg.contains("steps=2/3"), "summary: {}", summary_msg);
+        assert!(summary_msg.contains("phase="), "summary: {}", summary_msg);
+
+        // Mark active so Stop checks unfinished update_steps + require_peer_review.
+        let (mut st2, _) = store.load(cid);
+        st2.active = true;
+        store.save(&mut st2).unwrap();
+        let stop_blk = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_blk["decision"], "continue");
+        let stop_reason = stop_blk["reason"].as_str().unwrap();
+        assert!(stop_reason.contains("1 unfinished step(s) in update_steps (next: Wire hooks)"));
+
+        // Complete remaining step and bridge swarm @verifier PASS into state.pr.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {
+                    "name": "update_steps",
+                    "args": {
+                        "steps": [
+                            {"title": "Implement core", "status": "done"},
+                            {"title": "Wire hooks", "status": "done"}
+                        ]
+                    }
+                }
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "verifier", "brief": "review diff"}}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {"name": "read_board", "args": {}},
+                "toolResult": {
+                    "messages": [{"seq": 2, "from": "verifier", "text": "@coordinator [done] VERDICT: FAIL\nfound a bug"}]
+                }
+            }),
+            Some(&state_dir),
+        );
+        let st_failed = store.load(cid).0;
+        assert!(st_failed.swarm.verifier_failed);
+        assert_eq!(st_failed.pr.review_status, "changes_requested");
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {"name": "read_board", "args": {}},
+                "toolResult": {
+                    "messages": [{"seq": 3, "from": "verifier", "text": "@coordinator [done] VERDICT: PASS"}]
+                }
+            }),
+            Some(&state_dir),
+        );
+        let st_bridged = store.load(cid).0;
+        assert!(st_bridged.swarm.verifier_passed);
+        assert_eq!(st_bridged.pr.review_status, "approved");
+        assert_eq!(st_bridged.pr.review_provider, "gemini");
+        assert!(!st_bridged.pr.review_model.is_empty());
+
+        let stop_ok = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_ok, json!({}));
+    }
+
+    #[test]
+    fn workspace_context_injection_and_mid_turn_autopilot() {
+        let td = TestDir::new("midturn");
+        let state_dir = td.0.join("state");
+        let art_dir = td.0.join("art");
+        let repo = td.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/feat/wave2\n").unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            repo.join(".agentworkflow.json"),
+            r#"{"context_rot_step_threshold": 5, "context_rot_bytes_threshold": 1024}"#,
+        )
+        .unwrap();
+        let ws = repo.to_string_lossy().into_owned();
+        let art = art_dir.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+
+        // 1. Single prompt injects [context] hint with branch & verify command.
+        let cid_ctx = "c-ctx";
+        let out_ctx = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_ctx,
+                "artifactDirectoryPath": art.clone(),
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Fix typo in src/main.rs"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &out_ctx).is_empty());
+        let ctx_msg = out_ctx["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(ctx_msg.contains("[context]"), "msg: {}", ctx_msg);
+        assert!(ctx_msg.contains("branch=feat/wave2"), "msg: {}", ctx_msg);
+        assert!(ctx_msg.contains("verify=cargo test"), "msg: {}", ctx_msg);
+
+        // 2. Read-only turn -> edit dynamically promotes -> invocationNum: 1 injects [agentworkflow:promoted].
+        let cid_mid = "c-mid";
+        let q_out = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "artifactDirectoryPath": art.clone(),
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "이거 왜 안됨?"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(q_out, json!({}));
+        assert!(store.load(cid_mid).0.turn_read_only);
+
+        let edited_file = repo.join("src_todo.rs");
+        fs::write(&edited_file, "pub fn wip() { todo!(); }\n").unwrap();
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws.clone()],
+                "toolCall": {"name": "edit_file", "args": {"Path": edited_file.to_string_lossy().into_owned()}}
+            }),
+            Some(&state_dir),
+        );
+        let st_after_edit = store.load(cid_mid).0;
+        assert!(!st_after_edit.turn_read_only);
+        assert!(st_after_edit.dynamic_promoted);
+        assert!(st_after_edit.promotion_hint_pending);
+
+        let mid1 = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 1,
+                "initialNumSteps": 2
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &mid1).is_empty());
+        let mid1_msg = mid1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(mid1_msg.contains("[agentworkflow:promoted]"), "mid1: {}", mid1_msg);
+        assert!(mid1_msg.contains("[context]"), "mid1: {}", mid1_msg);
+        assert!(!store.load(cid_mid).0.promotion_hint_pending);
+
+        // 3. Next mid-turn invocation catches quality finding once and deduplicates it.
+        let mid2 = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 2,
+                "initialNumSteps": 3
+            }),
+            Some(&state_dir),
+        );
+        let mid2_msg = mid2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(mid2_msg.contains("[agentworkflow:quality]"), "mid2: {}", mid2_msg);
+
+        // Same finding is deduplicated -> silent {}.
+        let mid3 = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 3,
+                "initialNumSteps": 3
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(mid3, json!({}));
+
+        // 4. Context-rot fires once when steps >= threshold (or transcript bytes >= threshold).
+        let transcript = td.0.join("transcript.jsonl");
+        fs::write(&transcript, vec![b'x'; 2048]).unwrap();
+        let mid4 = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws.clone()],
+                "invocationNum": 4,
+                "initialNumSteps": 6,
+                "transcriptPath": transcript.to_string_lossy().into_owned()
+            }),
+            Some(&state_dir),
+        );
+        let mid4_msg = mid4["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            mid4_msg.contains("[agentworkflow:context-health]"),
+            "mid4: {}",
+            mid4_msg
+        );
+        assert!(mid4_msg.contains("steps=6"), "mid4: {}", mid4_msg);
+        assert!(mid4_msg.contains("transcript=2 KiB"), "mid4: {}", mid4_msg);
+        assert_eq!(store.load(cid_mid).0.context_rot_warned_step, 6);
+
+        // Subsequent mid-turn invocation is silent (debounced).
+        let mid5 = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_mid,
+                "workspacePaths": [ws],
+                "invocationNum": 5,
+                "initialNumSteps": 7,
+                "transcriptPath": transcript.to_string_lossy().into_owned()
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(mid5, json!({}));
+    }
+
+    #[test]
+    fn stop_guard4_harness_immunity_reconcile_and_compound_notes() {
+        let td = TestDir::new("guard4-notes");
+        let state_dir = td.0.join("state");
+        let art_dir = td.0.join("art");
+        let art = art_dir.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+
+        // 1. PrMerged reconciles unlanded isolated workers & dirty files and sets harness immunity.
+        let cid_m = "c-reconcile";
+        store
+            .init_boulder(cid_m, "Ship PR", &[], "ultrawork", 3, &[])
+            .unwrap();
+        let (mut st, _) = store.load(cid_m);
+        st.dirty_files = vec!["src/stale.rs".to_string()];
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-1".to_string(),
+            workspace: "share".to_string(),
+            status: "done".to_string(),
+            was_done: true,
+            landed: false,
+            ..Default::default()
+        });
+        store.save(&mut st).unwrap();
+
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid_m,
+                "artifactDirectoryPath": art.clone(),
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Pull request #99 (https://github.com/acme/demo/pull/99) was merged."
+            }),
+            Some(&state_dir),
+        );
+        let st_m = store.load(cid_m).0;
+        assert!(st_m.turn_is_harness_notification);
+        assert!(st_m.dirty_files.is_empty());
+        assert!(st_m.swarm.unlanded_done_workers().is_empty());
+        assert_eq!(st_m.phase, "done");
+        assert!(!st_m.active);
+
+        // 2. Non-failure PrUpdate with stale dirty files still exits cleanly via Guard 4 immunity.
+        let cid_upd = "c-pr-upd-immune";
+        store
+            .init_boulder(cid_upd, "Keep work", &["task".to_string()], "boulder", 3, &[])
+            .unwrap();
+        let (mut st_u, _) = store.load(cid_upd);
+        st_u.dirty_files = vec!["src/old.rs".to_string()];
+        st_u.pending_continuation = true;
+        store.save(&mut st_u).unwrap();
+
+        handle_pre_invocation(
+            &json!({
+                "conversationId": cid_upd,
+                "artifactDirectoryPath": art,
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "Update on pull request #15 (https://github.com/acme/demo/pull/15):\nComment added."
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(cid_upd).0.turn_is_harness_notification);
+        let stop_immune = handle_stop(
+            &json!({
+                "conversationId": cid_upd,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_immune, json!({}));
+
+        // 3. Repeated identical Stop blocker records compound_notes & updates phase.
+        let cid_notes = "c-notes";
+        store.record_edit(cid_notes, &["src/a.rs".to_string()], None);
+        let s1 = handle_stop(
+            &json!({"conversationId": cid_notes, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            Some(&state_dir),
+        );
+        assert_eq!(s1["decision"], "continue");
+        assert!(store.load(cid_notes).0.compound_notes.is_empty());
+
+        let s2 = handle_stop(
+            &json!({"conversationId": cid_notes, "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            Some(&state_dir),
+        );
+        assert_eq!(s2["decision"], "continue");
+        let st_n = store.load(cid_notes).0;
+        assert_eq!(st_n.compound_notes.len(), 1);
+        assert!(st_n.compound_notes[0].contains("src/a.rs"));
+        assert_eq!(st_n.phase, "verify");
     }
 }
