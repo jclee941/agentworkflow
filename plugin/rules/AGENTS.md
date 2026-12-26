@@ -18,3 +18,15 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
 - Clear plan checkboxes, unlanded workers, verifier failures, and quality findings; respect Stop hooks (`agentwf pause` only if externally blocked).
+
+## 4. GitHub Milestones (Strict Keep-Current)
+- Sync/check live open milestones (`agentwf milestone sync` or `gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100'`) when cache is missing or stale before filing or claiming issues/PRs.
+- Assign every actionable issue and PR to the active operational milestone (`gh api -X PATCH repos/{owner}/{repo}/issues/<n> -F milestone=<m>` or `agentwf milestone assign --apply`); PR milestone MUST match its `Closes #<n>` issue milestone.
+- Skip permanent ledger/state issues (`improvement-loop-ledger`, `improvement-loop-state`, or `milestone_exclude_issues`).
+- Keep milestones current: close completed (`open_issues == 0`: `agentwf milestone close --number <m>`); roll/migrate overdue (`due_on < today`: `agentwf milestone update --number <m> --due YYYY-MM-DD`); create next milestone when none fits (`agentwf milestone create`); run `agentwf milestone audit --strict` during triage/sweeps.
+- Auto-enforced on Stop whenever open milestones exist (`require_milestone` defaults to `auto`; set `false` only to opt out).
+
+## 5. GitHub Duplicate Issue & Active Work Guard
+- Before filing a new issue or opening a parallel PR, run `agentwf issue check-dup --title "..." --refresh` (or follow `[github-dup]` hints / `agentwf issue sync`).
+- Never file a duplicate open issue or open a second PR closing an issue (`Closes #<n>`) or modifying files already targeted by an open PR without coordinating or closing the duplicate.
+- Run `agentwf issue audit --strict` during triage sweeps; if a flagged match is intentionally distinct, run `agentwf issue ack-dup -c <id> --number <n>`.

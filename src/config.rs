@@ -7,10 +7,19 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_CONFIG_FILE: &str = ".agentworkflow.json";
+pub const DEFAULT_MILESTONE_CACHE_TTL_SECS: u64 = 21_600;
+pub const DEFAULT_WORK_CACHE_TTL_SECS: u64 = 3_600;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_milestone_exclude_labels() -> Vec<String> {
+    vec![
+        "improvement-loop-ledger".to_string(),
+        "improvement-loop-state".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -28,6 +37,17 @@ pub struct ProjectConfig {
     pub check_comment_slop: bool,
     pub disable_quality_guard: bool,
     pub require_swarm_verifier: bool,
+    pub require_milestone: Option<bool>,
+    #[serde(default = "default_true")]
+    pub inject_github_milestones: bool,
+    pub milestone_exclude_issues: Vec<u64>,
+    #[serde(default = "default_milestone_exclude_labels")]
+    pub milestone_exclude_labels: Vec<String>,
+    pub milestone_cache_ttl_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub check_github_duplicates: bool,
+    pub require_no_duplicates: Option<bool>,
+    pub work_cache_ttl_secs: Option<u64>,
     pub routing: crate::routing::RoutingOverride,
 }
 
@@ -45,6 +65,14 @@ impl Default for ProjectConfig {
             check_comment_slop: false,
             disable_quality_guard: false,
             require_swarm_verifier: false,
+            require_milestone: None,
+            inject_github_milestones: true,
+            milestone_exclude_issues: Vec::new(),
+            milestone_exclude_labels: default_milestone_exclude_labels(),
+            milestone_cache_ttl_secs: None,
+            check_github_duplicates: true,
+            require_no_duplicates: None,
+            work_cache_ttl_secs: None,
             routing: crate::routing::RoutingOverride::default(),
         }
     }
@@ -78,6 +106,23 @@ fn parse_config_str(raw: &str) -> ProjectConfig {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    cfg.milestone_exclude_issues.retain(|&n| n > 0);
+    cfg.milestone_exclude_issues.sort_unstable();
+    cfg.milestone_exclude_issues.dedup();
+    cfg.milestone_exclude_labels = cfg
+        .milestone_exclude_labels
+        .into_iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cfg.milestone_exclude_labels.sort();
+    cfg.milestone_exclude_labels.dedup();
+    if cfg.milestone_cache_ttl_secs == Some(0) {
+        cfg.milestone_cache_ttl_secs = None;
+    }
+    if cfg.work_cache_ttl_secs == Some(0) {
+        cfg.work_cache_ttl_secs = None;
+    }
     cfg.routing.normalize();
     cfg
 }
@@ -380,6 +425,28 @@ fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String])
 }
 
 impl ProjectConfig {
+    /// Returns whether milestone enforcement is active (`Some(v)` overrides; `None` auto-enforces
+    /// whenever the repository has open milestones in `_milestones_cache.json`).
+    pub fn effective_require_milestone(&self, has_cached_open_milestones: bool) -> bool {
+        self.require_milestone.unwrap_or(has_cached_open_milestones)
+    }
+
+    /// Returns the effective milestone cache TTL in seconds (`DEFAULT_MILESTONE_CACHE_TTL_SECS`
+    /// when unset or zero).
+    pub fn effective_milestone_cache_ttl_secs(&self) -> u64 {
+        self.milestone_cache_ttl_secs
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MILESTONE_CACHE_TTL_SECS)
+    }
+
+    /// Returns the effective GitHub work cache TTL in seconds (`DEFAULT_WORK_CACHE_TTL_SECS`
+    /// when unset or zero).
+    pub fn effective_work_cache_ttl_secs(&self) -> u64 {
+        self.work_cache_ttl_secs
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_WORK_CACHE_TTL_SECS)
+    }
+
     /// Returns `true` if `path` matches any configured entry in `ignore_dirty_paths`
     /// (normalized directory prefix like `"docs/"`, extension/suffix like `".md"`,
     /// exact basename like `"CHANGELOG.md"`, relative subpath, or simple `*` glob).
@@ -793,5 +860,152 @@ mod tests {
         );
         assert_eq!(configured.routing.category_providers.ops, None);
         assert_eq!(configured.routing.cache_ttl_secs, None);
+    }
+
+    #[test]
+    fn milestone_project_config_fields_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert_eq!(def.require_milestone, None);
+        assert!(!def.effective_require_milestone(false));
+        assert!(def.effective_require_milestone(true));
+        assert!(def.inject_github_milestones);
+        assert!(def.milestone_exclude_issues.is_empty());
+
+        // Backward compatibility when omitted (`None` = auto).
+        let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
+        assert_eq!(omitted.require_milestone, None);
+        assert!(!omitted.effective_require_milestone(false));
+        assert!(omitted.effective_require_milestone(true));
+        assert!(omitted.inject_github_milestones);
+        assert!(omitted.milestone_exclude_issues.is_empty());
+
+        // Explicit `null` also keeps `None` (auto).
+        let explicit_null = parse_config_str(r#"{"require_milestone": null}"#);
+        assert_eq!(explicit_null.require_milestone, None);
+        assert!(explicit_null.effective_require_milestone(true));
+
+        // Explicit `false` disables auto-enforcement even with cached open milestones.
+        let disabled_ms = parse_config_str(r#"{"require_milestone": false}"#);
+        assert_eq!(disabled_ms.require_milestone, Some(false));
+        assert!(!disabled_ms.effective_require_milestone(false));
+        assert!(!disabled_ms.effective_require_milestone(true));
+
+        // Explicit overrides + dedup/sort/positive-filter normalization.
+        let configured = parse_config_str(
+            r#"{
+                "require_milestone": true,
+                "inject_github_milestones": false,
+                "milestone_exclude_issues": [12, 0, 5, 12, 3, 0]
+            }"#,
+        );
+        assert_eq!(configured.require_milestone, Some(true));
+        assert!(configured.effective_require_milestone(false));
+        assert!(configured.effective_require_milestone(true));
+        assert!(!configured.inject_github_milestones);
+        assert_eq!(configured.milestone_exclude_issues, vec![3, 5, 12]);
+
+        // Invalid element type fails open cleanly.
+        let invalid = parse_config_str(r#"{"milestone_exclude_issues": ["bad"]}"#);
+        assert_eq!(invalid, ProjectConfig::default());
+    }
+
+    #[test]
+    fn milestone_exclude_labels_and_cache_ttl_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert_eq!(
+            def.milestone_exclude_labels,
+            vec![
+                "improvement-loop-ledger".to_string(),
+                "improvement-loop-state".to_string(),
+            ]
+        );
+        assert_eq!(def.milestone_cache_ttl_secs, None);
+        assert_eq!(
+            def.effective_milestone_cache_ttl_secs(),
+            DEFAULT_MILESTONE_CACHE_TTL_SECS
+        );
+        assert_eq!(DEFAULT_MILESTONE_CACHE_TTL_SECS, 21_600);
+
+        // Omitted fields keep defaults.
+        let omitted = parse_config_str(r#"{"require_milestone": true}"#);
+        assert_eq!(
+            omitted.milestone_exclude_labels,
+            def.milestone_exclude_labels
+        );
+        assert_eq!(omitted.milestone_cache_ttl_secs, None);
+        assert_eq!(omitted.effective_milestone_cache_ttl_secs(), 21_600);
+
+        // Explicit empty array overrides default exclude labels.
+        let empty_labels = parse_config_str(r#"{"milestone_exclude_labels": []}"#);
+        assert!(empty_labels.milestone_exclude_labels.is_empty());
+
+        // Custom labels are trimmed, lowercased, filtered, sorted, and deduped;
+        // cache TTL 0 normalizes to None (falling back to 21600).
+        let normalized = parse_config_str(
+            r#"{
+                "milestone_exclude_labels": ["  Custom-Label ", "", "alpha", "ALPHA", "   "],
+                "milestone_cache_ttl_secs": 0
+            }"#,
+        );
+        assert_eq!(
+            normalized.milestone_exclude_labels,
+            vec!["alpha".to_string(), "custom-label".to_string()]
+        );
+        assert_eq!(normalized.milestone_cache_ttl_secs, None);
+        assert_eq!(normalized.effective_milestone_cache_ttl_secs(), 21_600);
+
+        // Positive custom TTL is preserved.
+        let custom_ttl = parse_config_str(r#"{"milestone_cache_ttl_secs": 3600}"#);
+        assert_eq!(custom_ttl.milestone_cache_ttl_secs, Some(3600));
+        assert_eq!(custom_ttl.effective_milestone_cache_ttl_secs(), 3600);
+    }
+
+    #[test]
+    fn duplicate_work_config_fields_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert!(def.check_github_duplicates);
+        assert_eq!(def.require_no_duplicates, None);
+        assert_eq!(def.work_cache_ttl_secs, None);
+        assert_eq!(DEFAULT_WORK_CACHE_TTL_SECS, 3_600);
+        assert_eq!(def.effective_work_cache_ttl_secs(), 3_600);
+
+        // Omitted fields preserve defaults (`check_github_duplicates: true`, `require_no_duplicates: None`).
+        let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
+        assert!(omitted.check_github_duplicates);
+        assert_eq!(omitted.require_no_duplicates, None);
+        assert_eq!(omitted.work_cache_ttl_secs, None);
+        assert_eq!(omitted.effective_work_cache_ttl_secs(), 3_600);
+
+        // Explicit `null` keeps `None` (auto-enforce hard collisions when cache exists).
+        let explicit_null = parse_config_str(r#"{"require_no_duplicates": null}"#);
+        assert_eq!(explicit_null.require_no_duplicates, None);
+
+        // Explicit `Some(true)` (strict >=0.60) and `Some(false)` (opt-out) + `0` TTL normalization.
+        let strict = parse_config_str(
+            r#"{
+                "check_github_duplicates": false,
+                "require_no_duplicates": true,
+                "work_cache_ttl_secs": 0
+            }"#,
+        );
+        assert!(!strict.check_github_duplicates);
+        assert_eq!(strict.require_no_duplicates, Some(true));
+        assert_eq!(strict.work_cache_ttl_secs, None);
+        assert_eq!(strict.effective_work_cache_ttl_secs(), 3_600);
+
+        let opt_out = parse_config_str(
+            r#"{
+                "require_no_duplicates": false,
+                "work_cache_ttl_secs": 900
+            }"#,
+        );
+        assert!(opt_out.check_github_duplicates);
+        assert_eq!(opt_out.require_no_duplicates, Some(false));
+        assert_eq!(opt_out.work_cache_ttl_secs, Some(900));
+        assert_eq!(opt_out.effective_work_cache_ttl_secs(), 900);
+
+        // Invalid types fail open cleanly.
+        let invalid = parse_config_str(r#"{"work_cache_ttl_secs": "fast"}"#);
+        assert_eq!(invalid, ProjectConfig::default());
     }
 }

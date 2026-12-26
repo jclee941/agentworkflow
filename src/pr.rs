@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::github::{
+    extract_json_value_from_text, extract_milestone_from_obj, merge_milestone_pair,
+    parse_milestone_value,
+};
 use crate::hooks::final_clause_safe_and_segments;
 use crate::state::{now_secs, truncate_chars};
 
@@ -11,6 +15,7 @@ const MAX_PROVIDER_CHARS: usize = 64;
 const MAX_MODEL_CHARS: usize = 128;
 const MAX_REPO_CHARS: usize = 160;
 const MAX_TASK_ID_CHARS: usize = 128;
+const MAX_MILESTONE_CHARS: usize = 128;
 
 pub const PR_TOOL_NAMES: &[&str] = &[
     "pull_request_create",
@@ -42,6 +47,10 @@ pub struct PrTracking {
     pub review_model: String,
     pub review_task_id: String,
     pub auto_merge_enabled: bool,
+    #[serde(default)]
+    pub milestone: String,
+    #[serde(default)]
+    pub milestone_number: Option<u64>,
     pub updated_at: f64,
 }
 
@@ -59,6 +68,19 @@ pub enum PrToolEvent {
     PrCreated {
         url: Option<String>,
     },
+    PrLinked {
+        number: Option<u64>,
+        url: Option<String>,
+        repo: Option<String>,
+    },
+    PrObserved {
+        number: Option<u64>,
+        url: Option<String>,
+        repo: Option<String>,
+        state: Option<String>,
+        milestone_number: Option<u64>,
+        milestone_title: Option<String>,
+    },
     PrAutoMergeEnabled {
         number: Option<u64>,
         url: Option<String>,
@@ -68,6 +90,17 @@ pub enum PrToolEvent {
         number: Option<u64>,
         url: Option<String>,
         repo: Option<String>,
+    },
+    PrClosed {
+        number: Option<u64>,
+        url: Option<String>,
+        repo: Option<String>,
+    },
+    PrMilestoneSet {
+        number: Option<u64>,
+        repo: Option<String>,
+        milestone_number: Option<u64>,
+        milestone_title: Option<String>,
     },
     PeerReviewStarted {
         provider: String,
@@ -364,7 +397,331 @@ fn is_pr_url(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://")) && parse_pr_number(s).is_some()
 }
 
-fn detect_gh_pr_segment(segment: &str) -> Option<PrToolEvent> {
+fn extract_pr_number_field(obj: &Value) -> Option<u64> {
+    for key in ["number", "pr_number", "prNumber"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(n) = val.as_u64().filter(|&n| n >= 1) {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str() {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    if n >= 1 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_repo_field(obj: &Value) -> Option<String> {
+    for key in ["repo", "repository", "full_name", "nameWithOwner", "name_with_owner"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str() {
+                if let Some(norm) = normalize_repo(s) {
+                    return Some(norm);
+                }
+            } else if let Some(sub) = val.as_object() {
+                for sub_key in ["full_name", "nameWithOwner", "name_with_owner"] {
+                    if let Some(s) = sub.get(sub_key).and_then(|v| v.as_str()) {
+                        if let Some(norm) = normalize_repo(s) {
+                            return Some(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(owner), Some(repo)) = (
+        obj.get("owner").and_then(|v| v.as_str()),
+        obj.get("repo").and_then(|v| v.as_str()),
+    ) {
+        if !owner.trim().is_empty() && !repo.trim().is_empty() && !repo.contains('/') {
+            return normalize_repo(&format!("{}/{}", owner.trim(), repo.trim()));
+        }
+    }
+    None
+}
+
+fn extract_link_pr_url(obj: &Value) -> Option<String> {
+    for key in [
+        "url",
+        "pullRequestUrl",
+        "pull_request_url",
+        "prUrl",
+        "pr_url",
+        "html_url",
+        "htmlUrl",
+    ] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if is_pr_url(trimmed) {
+                return Some(truncate_chars(trimmed, MAX_URL_CHARS));
+            }
+        }
+    }
+    if let Some(arr) = obj.get("urls").and_then(|v| v.as_array()) {
+        for item in arr.iter().rev() {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if is_pr_url(trimmed) {
+                    return Some(truncate_chars(trimmed, MAX_URL_CHARS));
+                }
+            } else if item.is_object() {
+                if let Some(u) = extract_link_pr_url(item) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_shell_wrapper(map: &serde_json::Map<String, Value>) -> bool {
+    map.contains_key("exit_code")
+        || map.contains_key("returncode")
+        || map.contains_key("exitCode")
+        || map.contains_key("output")
+        || map.contains_key("stdout")
+        || map.contains_key("content")
+        || map.contains_key("structuredContent")
+        || map.contains_key("structured_content")
+}
+
+fn extract_json_object_from_response_inner(val: &Value, depth: u8) -> Option<Value> {
+    if depth > 3 {
+        return None;
+    }
+    match val {
+        Value::String(text) => extract_json_value_from_text(text).filter(|v| v.is_object()),
+        Value::Object(map) => {
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(obj) = extract_json_object_from_response_inner(child, depth + 1) {
+                        return Some(obj);
+                    }
+                }
+            }
+            if let Some(items) = map.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(obj) =
+                            extract_json_object_from_response_inner(text_val, depth + 1)
+                        {
+                            return Some(obj);
+                        }
+                    }
+                }
+            }
+            for key in ["output", "stdout", "result", "text", "message"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(obj) = extract_json_object_from_response_inner(child, depth + 1) {
+                        return Some(obj);
+                    }
+                }
+            }
+            if !looks_like_shell_wrapper(map) {
+                return Some(val.clone());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_gh_pr_view(
+    args: &[ShellToken],
+    mut repo: Option<String>,
+    response: Option<&Value>,
+) -> Vec<PrToolEvent> {
+    let mut arg_number: Option<u64> = None;
+    let mut arg_url: Option<String> = None;
+    let mut saw_positional = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return Vec::new();
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if matches!(t, "--json" | "--jq" | "-q" | "--template" | "-t") {
+            i += 2;
+            continue;
+        }
+        if !saw_positional && !t.starts_with('-') {
+            saw_positional = true;
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<u64>() {
+                    if n >= 1 {
+                        arg_number = Some(n);
+                    }
+                }
+            } else if is_pr_url(t) {
+                let clean = truncate_chars(t, MAX_URL_CHARS);
+                arg_number = parse_pr_number(&clean);
+                if repo.is_none() {
+                    repo = parse_pr_repo(&clean);
+                }
+                arg_url = Some(clean);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(obj) = response.and_then(|r| extract_json_object_from_response_inner(r, 0)) else {
+        return Vec::new();
+    };
+    let url = extract_optional_url(&obj)
+        .filter(|u| is_pr_url(u))
+        .or(arg_url);
+    let number = extract_pr_number_field(&obj)
+        .or_else(|| url.as_deref().and_then(parse_pr_number))
+        .or(arg_number);
+    let eff_repo = url
+        .as_deref()
+        .and_then(parse_pr_repo)
+        .or_else(|| extract_repo_field(&obj))
+        .or(repo);
+    let state = obj
+        .get("state")
+        .and_then(|v| v.as_str())
+        .and_then(parse_pr_state)
+        .map(str::to_string);
+    let (milestone_number, milestone_title) = extract_milestone_from_obj(&obj);
+
+    if number.is_none()
+        && url.is_none()
+        && state.is_none()
+        && milestone_number.is_none()
+        && milestone_title.is_none()
+    {
+        return Vec::new();
+    }
+
+    vec![PrToolEvent::PrObserved {
+        number,
+        url,
+        repo: eff_repo,
+        state,
+        milestone_number,
+        milestone_title,
+    }]
+}
+
+fn unwrap_command_subst_assignment(segment: &str) -> Option<String> {
+    let trimmed = segment.trim();
+    let eq_pos = trimmed.find('=')?;
+    let var_name = &trimmed[..eq_pos];
+    if var_name.is_empty()
+        || !var_name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut rhs = trimmed[eq_pos + 1..].trim();
+    if rhs.starts_with("\"$(") && rhs.ends_with(")\"") && rhs.len() >= 5 {
+        rhs = &rhs[1..rhs.len() - 1];
+    }
+    if !rhs.starts_with("$(") {
+        return None;
+    }
+
+    let chars: Vec<char> = rhs.chars().collect();
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut close_char_idx: Option<usize> = None;
+    let mut i = 2usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_char_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let close_idx = close_char_idx?;
+    let trailing: String = chars[close_idx + 1..].iter().collect();
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+    let inner: String = chars[2..close_idx].iter().collect();
+    let inner_trimmed = inner.trim();
+    if inner_trimmed.is_empty() {
+        return None;
+    }
+    Some(inner_trimmed.to_string())
+}
+
+fn detect_gh_pr_segment(segment: &str, response: Option<&Value>) -> Vec<PrToolEvent> {
+    if let Some(inner) = unwrap_command_subst_assignment(segment) {
+        let Some(inner_segs) = final_clause_safe_and_segments(&inner) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for inner_seg in inner_segs {
+            let evs = detect_gh_pr_segment_direct(&inner_seg, response, true);
+            out.extend(evs);
+        }
+        return out;
+    }
+    detect_gh_pr_segment_direct(segment, response, false)
+}
+
+fn detect_gh_pr_segment_direct(
+    segment: &str,
+    response: Option<&Value>,
+    create_only: bool,
+) -> Vec<PrToolEvent> {
     let raw_tokens = strip_redirections(tokenize_shell_segment(segment));
     let mut idx = 0usize;
     while idx < raw_tokens.len() {
@@ -381,7 +738,7 @@ fn detect_gh_pr_segment(segment: &str) -> Option<PrToolEvent> {
         break;
     }
     if idx >= raw_tokens.len() || cmd_basename(&raw_tokens[idx].text) != "gh" {
-        return None;
+        return Vec::new();
     }
     idx += 1;
 
@@ -410,25 +767,40 @@ fn detect_gh_pr_segment(segment: &str) -> Option<PrToolEvent> {
     }
 
     if raw_tokens.get(idx).map(|t| t.text.as_str()) != Some("pr") {
-        return None;
+        return Vec::new();
     }
-    let subcmd = raw_tokens.get(idx + 1).map(|t| t.text.as_str())?;
+    let Some(subcmd) = raw_tokens.get(idx + 1).map(|t| t.text.as_str()) else {
+        return Vec::new();
+    };
     let args = &raw_tokens[idx + 2..];
 
+    if create_only && subcmd != "create" {
+        return Vec::new();
+    }
+
     match subcmd {
-        "create" => parse_gh_pr_create(args),
-        "merge" => parse_gh_pr_merge(args, global_repo),
-        _ => None,
+        "create" => parse_gh_pr_create(args, global_repo, response),
+        "merge" => parse_gh_pr_merge(args, global_repo).into_iter().collect(),
+        "edit" => parse_gh_pr_edit(args, global_repo),
+        "close" => parse_gh_pr_close(args, global_repo).into_iter().collect(),
+        "view" => parse_gh_pr_view(args, global_repo, response),
+        _ => Vec::new(),
     }
 }
 
-fn parse_gh_pr_create(args: &[ShellToken]) -> Option<PrToolEvent> {
+fn parse_gh_pr_create(
+    args: &[ShellToken],
+    mut repo: Option<String>,
+    response: Option<&Value>,
+) -> Vec<PrToolEvent> {
     let mut url: Option<String> = None;
+    let mut milestone_number: Option<u64> = None;
+    let mut milestone_title: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--help" || t == "-h" || t == "--dry-run" {
-            return None;
+            return Vec::new();
         }
         if t == "--url" {
             if let Some(val) = args.get(i + 1).map(|tok| tok.text.trim()) {
@@ -444,6 +816,53 @@ fn parse_gh_pr_create(args: &[ShellToken]) -> Option<PrToolEvent> {
             if !trimmed.is_empty() {
                 url = Some(truncate_chars(trimmed, MAX_URL_CHARS));
             }
+            i += 1;
+            continue;
+        }
+        if t == "--milestone" || t == "-m" {
+            if let Some(val) = args.get(i + 1) {
+                let (m_num, m_title) = parse_milestone_value(&val.text);
+                if m_num.is_some() || m_title.is_some() {
+                    milestone_number = m_num;
+                    milestone_title = m_title;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--milestone=") {
+            let (m_num, m_title) = parse_milestone_value(val);
+            if m_num.is_some() || m_title.is_some() {
+                milestone_number = m_num;
+                milestone_title = m_title;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("-m").filter(|v| !v.is_empty()) {
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            let (m_num, m_title) = parse_milestone_value(val);
+            if m_num.is_some() || m_title.is_some() {
+                milestone_number = m_num;
+                milestone_title = m_title;
+            }
+            i += 1;
+            continue;
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
             i += 1;
             continue;
         }
@@ -465,14 +884,10 @@ fn parse_gh_pr_create(args: &[ShellToken]) -> Option<PrToolEvent> {
                 | "-a"
                 | "--reviewer"
                 | "-r"
-                | "--milestone"
-                | "-m"
                 | "--project"
                 | "-p"
                 | "--template"
                 | "-T"
-                | "--repo"
-                | "-R"
         ) {
             i += 2;
             continue;
@@ -482,7 +897,184 @@ fn parse_gh_pr_create(args: &[ShellToken]) -> Option<PrToolEvent> {
         }
         i += 1;
     }
-    Some(PrToolEvent::PrCreated { url })
+    if url.is_none() {
+        url = extract_pr_url_from_response(response);
+    }
+    let mut events = vec![PrToolEvent::PrCreated { url: url.clone() }];
+    if milestone_number.is_some() || milestone_title.is_some() {
+        let number = url.as_deref().and_then(parse_pr_number);
+        let eff_repo = repo.or_else(|| url.as_deref().and_then(parse_pr_repo));
+        events.push(PrToolEvent::PrMilestoneSet {
+            number,
+            repo: eff_repo,
+            milestone_number,
+            milestone_title,
+        });
+    }
+    events
+}
+
+fn parse_gh_pr_edit(args: &[ShellToken], mut repo: Option<String>) -> Vec<PrToolEvent> {
+    let mut number: Option<u64> = None;
+    let mut milestone_number: Option<u64> = None;
+    let mut milestone_title: Option<String> = None;
+    let mut saw_positional = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return Vec::new();
+        }
+        if t == "--milestone" || t == "-m" {
+            if let Some(val) = args.get(i + 1) {
+                let (m_num, m_title) = parse_milestone_value(&val.text);
+                if m_num.is_some() || m_title.is_some() {
+                    milestone_number = m_num;
+                    milestone_title = m_title;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--milestone=") {
+            let (m_num, m_title) = parse_milestone_value(val);
+            if m_num.is_some() || m_title.is_some() {
+                milestone_number = m_num;
+                milestone_title = m_title;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("-m").filter(|v| !v.is_empty()) {
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            let (m_num, m_title) = parse_milestone_value(val);
+            if m_num.is_some() || m_title.is_some() {
+                milestone_number = m_num;
+                milestone_title = m_title;
+            }
+            i += 1;
+            continue;
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t,
+            "--title"
+                | "-t"
+                | "--body"
+                | "-b"
+                | "--body-file"
+                | "-F"
+                | "--base"
+                | "-B"
+                | "--add-assignee"
+                | "--remove-assignee"
+                | "--add-label"
+                | "--remove-label"
+                | "--add-project"
+                | "--remove-project"
+                | "--add-reviewer"
+                | "--remove-reviewer"
+        ) {
+            i += 2;
+            continue;
+        }
+        if !saw_positional && !t.starts_with('-') {
+            saw_positional = true;
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<u64>() {
+                    if n >= 1 {
+                        number = Some(n);
+                    }
+                }
+            } else if is_pr_url(t) {
+                let clean = truncate_chars(t, MAX_URL_CHARS);
+                number = parse_pr_number(&clean);
+                if repo.is_none() {
+                    repo = parse_pr_repo(&clean);
+                }
+            }
+        }
+        i += 1;
+    }
+    if milestone_number.is_some() || milestone_title.is_some() {
+        vec![PrToolEvent::PrMilestoneSet {
+            number,
+            repo,
+            milestone_number,
+            milestone_title,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_gh_pr_close(args: &[ShellToken], mut repo: Option<String>) -> Option<PrToolEvent> {
+    let mut number: Option<u64> = None;
+    let mut url: Option<String> = None;
+    let mut saw_positional = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return None;
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if matches!(t, "--comment" | "-c") {
+            i += 2;
+            continue;
+        }
+        if !saw_positional && !t.starts_with('-') {
+            saw_positional = true;
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = t.parse::<u64>() {
+                    if n >= 1 {
+                        number = Some(n);
+                    }
+                }
+            } else if is_pr_url(t) {
+                let clean = truncate_chars(t, MAX_URL_CHARS);
+                number = parse_pr_number(&clean);
+                if repo.is_none() {
+                    repo = parse_pr_repo(&clean);
+                }
+                url = Some(clean);
+            }
+        }
+        i += 1;
+    }
+    Some(PrToolEvent::PrClosed { number, url, repo })
 }
 
 fn parse_gh_pr_merge(args: &[ShellToken], mut repo: Option<String>) -> Option<PrToolEvent> {
@@ -618,33 +1210,81 @@ fn extract_first_pr_url_from_text(text: &str) -> Option<String> {
     None
 }
 
-fn extract_pr_url_from_response(response: Option<&Value>) -> Option<String> {
-    let root = parse_json_object_value(response?)?;
-    for key in ["structuredContent", "structured_content"] {
-        if let Some(obj) = root.get(key).and_then(parse_json_object_value) {
-            if let Some(u) = extract_optional_url(&obj) {
-                return Some(u);
-            }
-        }
+fn extract_pr_url_from_response_inner(val: &Value, depth: u8) -> Option<String> {
+    if depth > 3 {
+        return None;
     }
-    if let Some(items) = root.get("content").and_then(|v| v.as_array()) {
-        for item in items {
-            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                if let Some(obj) = serde_json::from_str::<Value>(text)
-                    .ok()
-                    .filter(|v| v.is_object())
-                {
-                    if let Some(u) = extract_optional_url(&obj) {
-                        return Some(u);
-                    }
-                }
-                if let Some(u) = extract_first_pr_url_from_text(text) {
+    match val {
+        Value::String(text) => {
+            if let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+                if let Some(u) = extract_pr_url_from_response_inner(&obj, depth + 1) {
                     return Some(u);
                 }
             }
+            extract_first_pr_url_from_text(text)
         }
+        Value::Object(_) => {
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = val.get(key) {
+                    if let Some(u) = extract_pr_url_from_response_inner(child, depth + 1) {
+                        return Some(u);
+                    }
+                }
+            }
+            if let Some(items) = val.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(u) = extract_pr_url_from_response_inner(text_val, depth + 1) {
+                            return Some(u);
+                        }
+                    }
+                }
+            }
+            if let Some(u) = extract_optional_url(val) {
+                return Some(u);
+            }
+            for key in ["output", "stdout", "result", "text", "message"] {
+                if let Some(child) = val.get(key) {
+                    if let Some(u) = extract_pr_url_from_response_inner(child, depth + 1) {
+                        return Some(u);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
-    extract_optional_url(&root)
+}
+
+fn extract_pr_url_from_response(response: Option<&Value>) -> Option<String> {
+    extract_pr_url_from_response_inner(response?, 0)
+}
+
+fn extract_verdict_from_value(val: &Value, depth: u8) -> Option<bool> {
+    if depth > 2 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            if let Ok(nested @ Value::Object(_)) = serde_json::from_str::<Value>(s) {
+                if let Some(v) = extract_verdict_from_value(&nested, depth + 1) {
+                    return Some(v);
+                }
+            }
+            crate::swarm::find_last_verdict(s)
+        }
+        Value::Object(map) => {
+            for key in ["summary", "output", "result", "text", "message"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(v) = extract_verdict_from_value(child, depth + 1) {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn extract_task_id(val: &Value) -> Option<String> {
@@ -738,35 +1378,41 @@ fn extract_provider(args: &Value) -> String {
     truncate_chars(inferred, MAX_PROVIDER_CHARS)
 }
 
-/// Detect a PR lifecycle or cross-provider peer-review event from a completed tool call.
-/// Returns `None` on failed tool calls (`has_error == true`), malformed args, or unrelated commands.
-pub fn detect_pr_or_review_tool_call(
+/// Detect all PR lifecycle, milestone, or cross-provider peer-review events from a completed tool call.
+/// Returns an empty vector on failed tool calls (`has_error == true`), malformed args, or unrelated commands.
+pub fn detect_pr_or_review_tool_events(
     tool_name: &str,
     args: &Value,
     response: Option<&Value>,
     has_error: bool,
-) -> Option<PrToolEvent> {
+) -> Vec<PrToolEvent> {
     if has_error {
-        return None;
+        return Vec::new();
     }
     let norm = normalize_tool_name(tool_name);
 
     // Unwrap Antigravity deferred MCP wrapper (`mcp_t3-code_tool_call` / `tool_call`).
     if norm == "tool_call" {
-        let inner_name = args
+        let Some(inner_name) = args
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
         if normalize_tool_name(inner_name) == "tool_call" {
-            return None;
+            return Vec::new();
         }
         let parsed_inner_args = match args.get("arguments") {
-            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+            Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            },
             Some(v @ Value::Object(_)) => v.clone(),
             _ => Value::Object(serde_json::Map::new()),
         };
-        return detect_pr_or_review_tool_call(inner_name, &parsed_inner_args, response, false);
+        return detect_pr_or_review_tool_events(inner_name, &parsed_inner_args, response, false);
     }
 
     if is_shell_tool(&norm) {
@@ -776,16 +1422,16 @@ pub fn detect_pr_or_review_tool_call(
             .map(str::trim)
             .unwrap_or("");
         if cmd.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let segments = final_clause_safe_and_segments(cmd)?;
-        let mut last_event: Option<PrToolEvent> = None;
+        let Some(segments) = crate::swarm::errexit_safe_and_segments(cmd) else {
+            return Vec::new();
+        };
+        let mut events: Vec<PrToolEvent> = Vec::new();
         for seg in segments {
-            if let Some(ev) = detect_gh_pr_segment(&seg) {
-                last_event = Some(ev);
-            }
+            events.extend(detect_gh_pr_segment(&seg, response));
         }
-        return last_event;
+        return events;
     }
 
     let resp_obj = parse_response_obj(response);
@@ -797,7 +1443,53 @@ pub fn detect_pr_or_review_tool_call(
                 .and_then(extract_optional_url)
                 .or_else(|| extract_pr_url_from_response(response))
                 .or_else(|| extract_optional_url(args));
-            Some(PrToolEvent::PrCreated { url })
+            let mut events = vec![PrToolEvent::PrCreated { url: url.clone() }];
+            let r_ms = resp_obj
+                .as_ref()
+                .map(extract_milestone_from_obj)
+                .unwrap_or((None, None));
+            let a_ms = extract_milestone_from_obj(args);
+            let (ms_num, ms_title) = merge_milestone_pair(r_ms, a_ms);
+            if ms_num.is_some() || ms_title.is_some() {
+                let number = url
+                    .as_deref()
+                    .and_then(parse_pr_number)
+                    .or_else(|| resp_obj.as_ref().and_then(extract_pr_number_field))
+                    .or_else(|| extract_pr_number_field(args));
+                let repo = url
+                    .as_deref()
+                    .and_then(parse_pr_repo)
+                    .or_else(|| resp_obj.as_ref().and_then(extract_repo_field))
+                    .or_else(|| extract_repo_field(args));
+                events.push(PrToolEvent::PrMilestoneSet {
+                    number,
+                    repo,
+                    milestone_number: ms_num,
+                    milestone_title: ms_title,
+                });
+            }
+            events
+        }
+        "link_pull_request" | "link_pull_requests" | "watch_pull_request" => {
+            let url = resp_obj
+                .as_ref()
+                .and_then(extract_link_pr_url)
+                .or_else(|| extract_link_pr_url(args))
+                .or_else(|| extract_pr_url_from_response(response));
+            let number = url
+                .as_deref()
+                .and_then(parse_pr_number)
+                .or_else(|| resp_obj.as_ref().and_then(extract_pr_number_field))
+                .or_else(|| extract_pr_number_field(args));
+            let repo = url
+                .as_deref()
+                .and_then(parse_pr_repo)
+                .or_else(|| resp_obj.as_ref().and_then(extract_repo_field))
+                .or_else(|| extract_repo_field(args));
+            if url.is_none() && number.is_none() {
+                return Vec::new();
+            }
+            vec![PrToolEvent::PrLinked { number, url, repo }]
         }
         "delegate_task" => {
             let role = args
@@ -806,7 +1498,7 @@ pub fn detect_pr_or_review_tool_call(
                 .map(str::trim)
                 .unwrap_or("");
             if !role.eq_ignore_ascii_case("review") {
-                return None;
+                return Vec::new();
             }
             let mut provider = extract_provider(args);
             if provider.is_empty() {
@@ -824,11 +1516,11 @@ pub fn detect_pr_or_review_tool_call(
                 .as_ref()
                 .and_then(extract_task_id)
                 .or_else(|| extract_task_id(args));
-            Some(PrToolEvent::PeerReviewStarted {
+            vec![PrToolEvent::PeerReviewStarted {
                 provider,
                 model: (!model.is_empty()).then_some(model),
                 task_id,
-            })
+            }]
         }
         "task_status" => {
             let role = args
@@ -838,18 +1530,60 @@ pub fn detect_pr_or_review_tool_call(
             if let Some(role_str) = role {
                 let trimmed = role_str.trim();
                 if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("review") {
-                    return None;
+                    return Vec::new();
                 }
             }
             let status_keys = ["reviewStatus", "review_status", "verdict", "status"];
-            let raw_status = resp_obj
+            let direct_status = resp_obj
                 .as_ref()
-                .and_then(|r| status_keys.iter().find_map(|k| r.get(*k).and_then(|v| v.as_str())))
-                .or_else(|| status_keys.iter().find_map(|k| args.get(*k).and_then(|v| v.as_str())))?;
-            let status = parse_review_status(raw_status)?;
-            if !matches!(status, "approved" | "changes_requested") {
-                return None;
-            }
+                .and_then(|r| {
+                    status_keys
+                        .iter()
+                        .filter_map(|k| r.get(*k).and_then(|v| v.as_str()))
+                        .filter_map(parse_review_status)
+                        .find(|s| matches!(*s, "approved" | "changes_requested"))
+                })
+                .or_else(|| {
+                    status_keys
+                        .iter()
+                        .filter_map(|k| args.get(*k).and_then(|v| v.as_str()))
+                        .filter_map(parse_review_status)
+                        .find(|s| matches!(*s, "approved" | "changes_requested"))
+                });
+
+            let status = if let Some(s) = direct_status {
+                s
+            } else {
+                let is_finished = resp_obj.as_ref().map_or(false, |r| {
+                    let ws_done = r
+                        .get("workState")
+                        .or_else(|| r.get("work_state"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().eq_ignore_ascii_case("result_available"))
+                        .unwrap_or(false);
+                    let st_done = r
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().eq_ignore_ascii_case("completed"))
+                        .unwrap_or(false);
+                    ws_done || st_done
+                });
+                if !is_finished {
+                    return Vec::new();
+                }
+                let verdict = resp_obj.as_ref().and_then(|r| {
+                    ["summary", "output", "result"]
+                        .iter()
+                        .filter_map(|k| r.get(*k))
+                        .find_map(|v| extract_verdict_from_value(v, 0))
+                });
+                match verdict {
+                    Some(true) => "approved",
+                    Some(false) => "changes_requested",
+                    None => return Vec::new(),
+                }
+            };
+
             let mut provider = resp_obj
                 .as_ref()
                 .map(extract_provider)
@@ -866,15 +1600,38 @@ pub fn detect_pr_or_review_tool_call(
             }
             let task_id = extract_task_id(args)
                 .or_else(|| resp_obj.as_ref().and_then(extract_task_id));
-            Some(PrToolEvent::PeerReviewCompleted {
+            vec![PrToolEvent::PeerReviewCompleted {
                 provider,
                 model: (!model.is_empty()).then_some(model),
                 task_id,
                 status: status.to_string(),
-            })
+            }]
         }
-        _ => None,
+        _ => Vec::new(),
     }
+}
+
+/// Detect a PR lifecycle or cross-provider peer-review event from a completed tool call.
+/// Delegates to `detect_pr_or_review_tool_events`, preferring primary lifecycle/review events
+/// over trailing `PrMilestoneSet` when both occur in one command.
+pub fn detect_pr_or_review_tool_call(
+    tool_name: &str,
+    args: &Value,
+    response: Option<&Value>,
+    has_error: bool,
+) -> Option<PrToolEvent> {
+    let events = detect_pr_or_review_tool_events(tool_name, args, response, has_error);
+    if events.is_empty() {
+        return None;
+    }
+    if let Some(primary) = events
+        .iter()
+        .rev()
+        .find(|ev| !matches!(ev, PrToolEvent::PrMilestoneSet { .. }))
+    {
+        return Some(primary.clone());
+    }
+    events.into_iter().last()
 }
 
 fn target_conflicts(
@@ -959,12 +1716,87 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
             pr.review_provider.clear();
             pr.review_model.clear();
             pr.review_task_id.clear();
+            pr.milestone.clear();
+            pr.milestone_number = None;
             if let Some(raw_url) = url {
                 let trimmed = raw_url.trim();
                 if !trimmed.is_empty() {
                     pr.url = truncate_chars(trimmed, MAX_URL_CHARS);
                     pr.number = parse_pr_number(trimmed);
                     pr.repo = parse_pr_repo(trimmed).unwrap_or_default();
+                }
+            }
+            pr.updated_at = now_secs();
+        }
+        PrToolEvent::PrLinked { number, url, repo } => {
+            if target_conflicts(pr, *number, url.as_deref(), repo.as_deref()) {
+                pr.url.clear();
+                pr.number = None;
+                pr.repo.clear();
+                pr.state = "OPEN".to_string();
+                pr.auto_merge_enabled = false;
+                pr.review_status.clear();
+                pr.review_provider.clear();
+                pr.review_model.clear();
+                pr.review_task_id.clear();
+                pr.milestone.clear();
+                pr.milestone_number = None;
+                backfill_pr_target(pr, *number, url.as_deref(), repo.as_deref());
+            } else {
+                backfill_pr_target(pr, *number, url.as_deref(), repo.as_deref());
+                if pr.state.trim().is_empty() {
+                    pr.state = "OPEN".to_string();
+                }
+            }
+            pr.updated_at = now_secs();
+        }
+        PrToolEvent::PrObserved {
+            number,
+            url,
+            repo,
+            state,
+            milestone_number,
+            milestone_title,
+        } => {
+            if (pr.state.trim().is_empty() && pr.number.is_none())
+                || target_conflicts(pr, *number, url.as_deref(), repo.as_deref())
+            {
+                return;
+            }
+            backfill_pr_target(pr, *number, url.as_deref(), repo.as_deref());
+            let clean_title = milestone_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, MAX_MILESTONE_CHARS));
+            match (*milestone_number, clean_title) {
+                (Some(num), Some(title)) => {
+                    pr.milestone_number = Some(num);
+                    pr.milestone = title;
+                }
+                (Some(num), None) => {
+                    if pr.milestone_number != Some(num) {
+                        pr.milestone.clear();
+                    }
+                    pr.milestone_number = Some(num);
+                }
+                (None, Some(title)) => {
+                    if pr.milestone != title {
+                        pr.milestone_number = None;
+                    }
+                    pr.milestone = title;
+                }
+                (None, None) => {}
+            }
+            if let Some(norm_state) = state.as_deref().and_then(parse_pr_state) {
+                match norm_state {
+                    "MERGED" | "CLOSED" => pr.state = norm_state.to_string(),
+                    "OPEN" => {
+                        if pr.state.trim().is_empty() {
+                            pr.state = "OPEN".to_string();
+                        }
+                    }
+                    _ => {}
                 }
             }
             pr.updated_at = now_secs();
@@ -986,6 +1818,50 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
             }
             backfill_pr_target(pr, *number, url.as_deref(), repo.as_deref());
             pr.state = "MERGED".to_string();
+            pr.updated_at = now_secs();
+        }
+        PrToolEvent::PrClosed { number, url, repo } => {
+            if target_conflicts(pr, *number, url.as_deref(), repo.as_deref()) {
+                return;
+            }
+            backfill_pr_target(pr, *number, url.as_deref(), repo.as_deref());
+            pr.state = "CLOSED".to_string();
+            pr.updated_at = now_secs();
+        }
+        PrToolEvent::PrMilestoneSet {
+            number,
+            repo,
+            milestone_number,
+            milestone_title,
+        } => {
+            if target_conflicts(pr, *number, None, repo.as_deref()) {
+                return;
+            }
+            backfill_pr_target(pr, *number, None, repo.as_deref());
+            let clean_title = milestone_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, MAX_MILESTONE_CHARS));
+            match (*milestone_number, clean_title) {
+                (Some(num), Some(title)) => {
+                    pr.milestone_number = Some(num);
+                    pr.milestone = title;
+                }
+                (Some(num), None) => {
+                    if pr.milestone_number != Some(num) {
+                        pr.milestone.clear();
+                    }
+                    pr.milestone_number = Some(num);
+                }
+                (None, Some(title)) => {
+                    if pr.milestone != title {
+                        pr.milestone_number = None;
+                    }
+                    pr.milestone = title;
+                }
+                (None, None) => return,
+            }
             pr.updated_at = now_secs();
         }
         PrToolEvent::PeerReviewStarted {
@@ -1869,6 +2745,7 @@ mod tests {
             review_task_id: "t-7".to_string(),
             auto_merge_enabled: true,
             updated_at: 1.0,
+            ..PrTracking::default()
         };
         let reasons = evaluate_pr_gate(&pending_open_auto, &both);
         assert_eq!(reasons.len(), 2);
@@ -2144,5 +3021,665 @@ mod tests {
             },
         );
         assert_eq!(pr.review_model, "");
+    }
+
+    #[test]
+    fn detect_gh_pr_create_response_url_milestone_and_var_assignment() {
+        // Plain string response extracts PR URL when `--url` is omitted.
+        let ev = detect_pr_or_review_tool_call(
+            "run_command",
+            &json!({"CommandLine": "gh pr create --title \"feat: test\" --body \"ok\""}),
+            Some(&json!("https://github.com/owner/repo/pull/42\n")),
+            false,
+        );
+        assert_eq!(
+            ev,
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/42".to_string())
+            })
+        );
+
+        // JSON object `output` response + `--milestone 3` emits both PrCreated and PrMilestoneSet,
+        // while `detect_pr_or_review_tool_call` prefers PrCreated over trailing PrMilestoneSet.
+        let resp = json!({"output": "Creating PR...\nhttps://github.com/owner/repo/pull/43\n"});
+        let events = detect_pr_or_review_tool_events(
+            "run_command",
+            &json!({"CommandLine": "gh pr create --title \"feat\" --milestone 3"}),
+            Some(&resp),
+            false,
+        );
+        assert_eq!(
+            events,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/43".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(43),
+                    repo: Some("owner/repo".to_string()),
+                    milestone_number: Some(3),
+                    milestone_title: None,
+                },
+            ]
+        );
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr create --title \"feat\" --milestone 3"}),
+                Some(&resp),
+                false,
+            ),
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/43".to_string()),
+            })
+        );
+
+        // `VAR=$(gh pr create ...)` and quoted `VAR="$(gh pr create ...)"` unwrap cleanly,
+        // including quoted parentheses inside `--title`.
+        let var_events = detect_pr_or_review_tool_events(
+            "bash",
+            &json!({"command": "PR_URL=$(gh pr create --title \"feat(pr): (demo)\" -m \"v1.2\")"}),
+            Some(&json!("https://github.com/owner/repo/pull/44\n")),
+            false,
+        );
+        assert_eq!(
+            var_events,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/44".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(44),
+                    repo: Some("owner/repo".to_string()),
+                    milestone_number: None,
+                    milestone_title: Some("v1.2".to_string()),
+                },
+            ]
+        );
+
+        let quoted_var = detect_pr_or_review_tool_call(
+            "bash",
+            &json!({"command": "PR_URL=\"$(gh pr create --fill)\""}),
+            Some(&json!("https://github.com/owner/repo/pull/45")),
+            false,
+        );
+        assert_eq!(
+            quoted_var,
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/45".to_string()),
+            })
+        );
+
+        // Suppressed or masked command substitutions are rejected.
+        for bad in [
+            "PR_URL=$(gh pr create --fill || echo fallback)",
+            "PR_URL=$(gh pr create --fill | tail -n 1)",
+            "PR_URL=$(gh pr create --fill) || true",
+            "local PR_URL=$(gh pr create --fill)",
+        ] {
+            assert!(
+                detect_pr_or_review_tool_events(
+                    "run_command",
+                    &json!({"CommandLine": bad}),
+                    Some(&json!("https://github.com/owner/repo/pull/46")),
+                    false,
+                )
+                .is_empty(),
+                "expected empty for: {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn detect_gh_pr_edit_milestone_close_and_errexit_multi_clause() {
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr edit 42 --milestone 5"}),
+                None,
+                false,
+            ),
+            Some(PrToolEvent::PrMilestoneSet {
+                number: Some(42),
+                repo: None,
+                milestone_number: Some(5),
+                milestone_title: None,
+            })
+        );
+
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr edit https://github.com/owner/repo/pull/42 -m \"Release 1.0\""}),
+                None,
+                false,
+            ),
+            Some(PrToolEvent::PrMilestoneSet {
+                number: Some(42),
+                repo: Some("owner/repo".to_string()),
+                milestone_number: None,
+                milestone_title: Some("Release 1.0".to_string()),
+            })
+        );
+
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr edit 42 --title \"new title\""}),
+                None,
+                false,
+            ),
+            None
+        );
+
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr close https://github.com/owner/repo/pull/42 --comment \"superseded\""}),
+                None,
+                false,
+            ),
+            Some(PrToolEvent::PrClosed {
+                number: Some(42),
+                url: Some("https://github.com/owner/repo/pull/42".to_string()),
+                repo: Some("owner/repo".to_string()),
+            })
+        );
+
+        // `set -euo pipefail` multi-clause script with `VAR=$(gh pr create ...)` + `gh pr merge --auto`.
+        let multi = detect_pr_or_review_tool_events(
+            "run_command",
+            &json!({
+                "CommandLine": "set -euo pipefail\nPR_URL=$(gh pr create --title \"feat\" --milestone=2)\ngh pr merge \"$PR_URL\" --auto --squash"
+            }),
+            Some(&json!("https://github.com/owner/repo/pull/50\n")),
+            false,
+        );
+        assert_eq!(
+            multi,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/50".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(50),
+                    repo: Some("owner/repo".to_string()),
+                    milestone_number: Some(2),
+                    milestone_title: None,
+                },
+                PrToolEvent::PrAutoMergeEnabled {
+                    number: None,
+                    url: None,
+                    repo: None,
+                },
+            ]
+        );
+
+        // `set -e` followed by `gh pr edit --milestone` emits both events.
+        let create_and_edit = detect_pr_or_review_tool_events(
+            "run_command",
+            &json!({"CommandLine": "set -e\ngh pr create --fill\ngh pr edit 50 --milestone 4"}),
+            Some(&json!("https://github.com/owner/repo/pull/50")),
+            false,
+        );
+        assert_eq!(
+            create_and_edit,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/50".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(50),
+                    repo: None,
+                    milestone_number: Some(4),
+                    milestone_title: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_task_status_verdict_from_result_text() {
+        // workState == result_available + VERDICT: PASS in summary -> approved.
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "task_status",
+                &json!({"taskId": "rev-1"}),
+                Some(&json!({
+                    "taskId": "rev-1",
+                    "workState": "result_available",
+                    "provider": "antigravity",
+                    "summary": "All checks look clean.\nVERDICT: PASS"
+                })),
+                false,
+            ),
+            Some(PrToolEvent::PeerReviewCompleted {
+                provider: "antigravity".to_string(),
+                model: None,
+                task_id: Some("rev-1".to_string()),
+                status: "approved".to_string(),
+            })
+        );
+
+        // status == completed + VERDICT: FAIL in output -> changes_requested.
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "task_status",
+                &json!({"taskId": "rev-2"}),
+                Some(&json!({
+                    "taskId": "rev-2",
+                    "status": "completed",
+                    "output": "**VERDICT: FAIL**\nMissing edge case test"
+                })),
+                false,
+            ),
+            Some(PrToolEvent::PeerReviewCompleted {
+                provider: String::new(),
+                model: None,
+                task_id: Some("rev-2".to_string()),
+                status: "changes_requested".to_string(),
+            })
+        );
+
+        // Nested JSON string in `result`.
+        let nested_res = serde_json::to_string(&json!({
+            "summary": "@coordinator [done] VERDICT: PASS"
+        }))
+        .unwrap();
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "task_status",
+                &json!({"taskId": "rev-3"}),
+                Some(&json!({
+                    "workState": "result_available",
+                    "result": nested_res
+                })),
+                false,
+            ),
+            Some(PrToolEvent::PeerReviewCompleted {
+                provider: String::new(),
+                model: None,
+                task_id: Some("rev-3".to_string()),
+                status: "approved".to_string(),
+            })
+        );
+
+        // Never approve raw completed / result_available without an explicit standalone verdict.
+        for no_verdict in [
+            json!({"status": "completed", "summary": "Looks good to me!"}),
+            json!({"workState": "result_available", "output": "```\nVERDICT: PASS\n```"}),
+            json!({"workState": "running", "summary": "VERDICT: PASS"}),
+        ] {
+            assert_eq!(
+                detect_pr_or_review_tool_call(
+                    "task_status",
+                    &json!({"taskId": "rev-x"}),
+                    Some(&no_verdict),
+                    false,
+                ),
+                None,
+                "expected None for: {}",
+                no_verdict
+            );
+        }
+    }
+
+    #[test]
+    fn apply_pr_event_closed_and_milestone_transitions() {
+        let mut pr = PrTracking::default();
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/20".to_string()),
+            },
+        );
+
+        // Set milestone by title, then switch by number -> old title cleared.
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: Some(20),
+                repo: Some("owner/repo".to_string()),
+                milestone_number: None,
+                milestone_title: Some("마일스톤 1".to_string()),
+            },
+        );
+        assert_eq!(pr.milestone, "마일스톤 1");
+        assert_eq!(pr.milestone_number, None);
+
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: Some(20),
+                repo: None,
+                milestone_number: Some(7),
+                milestone_title: None,
+            },
+        );
+        assert_eq!(pr.milestone, "");
+        assert_eq!(pr.milestone_number, Some(7));
+
+        // Conflicting PR number is ignored for both milestone and close.
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: Some(99),
+                repo: None,
+                milestone_number: Some(9),
+                milestone_title: Some("Other".to_string()),
+            },
+        );
+        assert_eq!(pr.milestone_number, Some(7));
+        assert_eq!(pr.milestone, "");
+
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrClosed {
+                number: Some(99),
+                url: None,
+                repo: None,
+            },
+        );
+        assert_eq!(pr.state, "OPEN");
+
+        // Matching close sets state to CLOSED.
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrClosed {
+                number: Some(20),
+                url: None,
+                repo: Some("owner/repo".to_string()),
+            },
+        );
+        assert_eq!(pr.state, "CLOSED");
+
+        // Creating a new PR clears stale milestone fields.
+        apply_pr_event(&mut pr, &PrToolEvent::PrCreated { url: None });
+        assert_eq!(pr.state, "OPEN");
+        assert_eq!(pr.milestone, "");
+        assert_eq!(pr.milestone_number, None);
+
+        // Long Korean milestone title truncates cleanly on char boundary.
+        let long_ko = "릴리즈".repeat(60);
+        apply_pr_event(
+            &mut pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: None,
+                repo: None,
+                milestone_number: None,
+                milestone_title: Some(long_ko),
+            },
+        );
+        assert_eq!(pr.milestone.chars().count(), MAX_MILESTONE_CHARS);
+    }
+
+    #[test]
+    fn milestone_none_null_rejection_and_short_m_forms() {
+        for rejected in [
+            "gh pr edit 42 --milestone none",
+            "gh pr edit 42 --milestone=NONE",
+            "gh pr edit 42 -m null",
+            "gh pr edit 42 -m=Null",
+            "gh pr edit 42 -mnone",
+            "gh pr edit 42 -m0",
+        ] {
+            assert!(
+                detect_pr_or_review_tool_events(
+                    "run_command",
+                    &json!({"CommandLine": rejected}),
+                    None,
+                    false,
+                )
+                .is_empty(),
+                "must reject empty/sentinel milestone: {}",
+                rejected
+            );
+        }
+
+        // `gh pr create` with `-m=none` still emits PrCreated, NOT PrMilestoneSet.
+        let create_none = detect_pr_or_review_tool_events(
+            "run_command",
+            &json!({"CommandLine": "gh pr create --fill -m=none"}),
+            Some(&json!("https://github.com/owner/repo/pull/60")),
+            false,
+        );
+        assert_eq!(
+            create_none,
+            vec![PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/60".to_string()),
+            }]
+        );
+
+        // `-m=1` and `-m1` attached forms work on both create and edit.
+        let create_attached = detect_pr_or_review_tool_events(
+            "run_command",
+            &json!({"CommandLine": "gh pr create --fill -m1"}),
+            Some(&json!("https://github.com/owner/repo/pull/61")),
+            false,
+        );
+        assert_eq!(
+            create_attached,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/61".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(61),
+                    repo: Some("owner/repo".to_string()),
+                    milestone_number: Some(1),
+                    milestone_title: None,
+                },
+            ]
+        );
+
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr edit 61 -m=2"}),
+                None,
+                false,
+            ),
+            Some(PrToolEvent::PrMilestoneSet {
+                number: Some(61),
+                repo: None,
+                milestone_number: Some(2),
+                milestone_title: None,
+            })
+        );
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "run_command",
+                &json!({"CommandLine": "gh pr edit 61 -m3"}),
+                None,
+                false,
+            ),
+            Some(PrToolEvent::PrMilestoneSet {
+                number: Some(61),
+                repo: None,
+                milestone_number: Some(3),
+                milestone_title: None,
+            })
+        );
+    }
+
+    #[test]
+    fn pull_request_create_emits_milestone_set_alongside_pr_created() {
+        let events = detect_pr_or_review_tool_events(
+            "pull_request_create",
+            &json!({"title": "feat", "milestone": 4}),
+            Some(&json!({
+                "url": "https://github.com/owner/repo/pull/70",
+                "milestone": {"number": 4, "title": "v1.4"}
+            })),
+            false,
+        );
+        assert_eq!(
+            events,
+            vec![
+                PrToolEvent::PrCreated {
+                    url: Some("https://github.com/owner/repo/pull/70".to_string()),
+                },
+                PrToolEvent::PrMilestoneSet {
+                    number: Some(70),
+                    repo: Some("owner/repo".to_string()),
+                    milestone_number: Some(4),
+                    milestone_title: Some("v1.4".to_string()),
+                },
+            ]
+        );
+        // Primary event helper still returns PrCreated.
+        assert_eq!(
+            detect_pr_or_review_tool_call(
+                "pull_request_create",
+                &json!({"title": "feat", "milestone": 4}),
+                Some(&json!({"url": "https://github.com/owner/repo/pull/70"})),
+                false,
+            ),
+            Some(PrToolEvent::PrCreated {
+                url: Some("https://github.com/owner/repo/pull/70".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn link_pull_request_backfill_and_switching_via_tool_call() {
+        let ev = detect_pr_or_review_tool_call(
+            "mcp_t3-code_tool_call",
+            &json!({
+                "name": "link_pull_request",
+                "arguments": "{\"pullRequestUrl\": \"https://github.com/owner/repo/pull/88\"}"
+            }),
+            Some(&json!({"ok": true})),
+            false,
+        );
+        assert_eq!(
+            ev,
+            Some(PrToolEvent::PrLinked {
+                number: Some(88),
+                url: Some("https://github.com/owner/repo/pull/88".to_string()),
+                repo: Some("owner/repo".to_string()),
+            })
+        );
+
+        // `link_pull_requests` picks last valid PR URL in `urls` array.
+        let ev_multi = detect_pr_or_review_tool_call(
+            "tool_call",
+            &json!({
+                "name": "link_pull_requests",
+                "arguments": {
+                    "urls": [
+                        "https://github.com/owner/repo/pull/81",
+                        "https://github.com/owner/repo/pull/82",
+                        "not-a-pr-url"
+                    ]
+                }
+            }),
+            None,
+            false,
+        );
+        assert_eq!(
+            ev_multi,
+            Some(PrToolEvent::PrLinked {
+                number: Some(82),
+                url: Some("https://github.com/owner/repo/pull/82".to_string()),
+                repo: Some("owner/repo".to_string()),
+            })
+        );
+
+        // Backfills missing number/url/repo on an existing unnumbered OPEN PR while preserving milestone & review.
+        let mut pr = PrTracking {
+            state: "OPEN".to_string(),
+            milestone_number: Some(3),
+            review_status: "approved".to_string(),
+            auto_merge_enabled: true,
+            ..PrTracking::default()
+        };
+        apply_pr_event(&mut pr, &ev.clone().unwrap());
+        assert_eq!(pr.number, Some(88));
+        assert_eq!(pr.repo, "owner/repo");
+        assert_eq!(pr.url, "https://github.com/owner/repo/pull/88");
+        assert_eq!(pr.milestone_number, Some(3));
+        assert_eq!(pr.review_status, "approved");
+        assert!(pr.auto_merge_enabled);
+
+        // Linking a DIFFERENT PR resets stale review/auto-merge/milestone and binds the new PR.
+        apply_pr_event(&mut pr, &ev_multi.unwrap());
+        assert_eq!(pr.number, Some(82));
+        assert_eq!(pr.url, "https://github.com/owner/repo/pull/82");
+        assert_eq!(pr.state, "OPEN");
+        assert_eq!(pr.milestone_number, None);
+        assert_eq!(pr.review_status, "");
+        assert!(!pr.auto_merge_enabled);
+    }
+
+    #[test]
+    fn gh_pr_view_passive_observation_backfills_active_pr_and_ignores_browsing() {
+        let resp = json!({
+            "exit_code": 0,
+            "output": "Command output:\n{\"number\": 95, \"url\": \"https://github.com/owner/repo/pull/95\", \"state\": \"OPEN\", \"milestone\": {\"number\": 6, \"title\": \"M6\"}}"
+        });
+        let ev = detect_pr_or_review_tool_call(
+            "run_command",
+            &json!({"CommandLine": "gh pr view 95 --json number,url,state,milestone"}),
+            Some(&resp),
+            false,
+        );
+        assert_eq!(
+            ev,
+            Some(PrToolEvent::PrObserved {
+                number: Some(95),
+                url: Some("https://github.com/owner/repo/pull/95".to_string()),
+                repo: Some("owner/repo".to_string()),
+                state: Some("OPEN".to_string()),
+                milestone_number: Some(6),
+                milestone_title: Some("M6".to_string()),
+            })
+        );
+
+        // Read-only browsing when no active PR is tracked MUST NOT create a tracked PR.
+        let mut empty_pr = PrTracking::default();
+        apply_pr_event(&mut empty_pr, &ev.clone().unwrap());
+        assert_eq!(empty_pr, PrTracking::default());
+
+        // Matching active unnumbered PR gets backfilled with number/url/repo/milestone.
+        let mut active_pr = PrTracking {
+            state: "OPEN".to_string(),
+            ..PrTracking::default()
+        };
+        apply_pr_event(&mut active_pr, &ev.unwrap());
+        assert_eq!(active_pr.number, Some(95));
+        assert_eq!(active_pr.repo, "owner/repo");
+        assert_eq!(active_pr.milestone_number, Some(6));
+        assert_eq!(active_pr.milestone, "M6");
+        assert_eq!(active_pr.state, "OPEN");
+
+        // Observing MERGED updates state, and a later stale OPEN observation does NOT revert it.
+        apply_pr_event(
+            &mut active_pr,
+            &PrToolEvent::PrObserved {
+                number: Some(95),
+                url: None,
+                repo: Some("owner/repo".to_string()),
+                state: Some("MERGED".to_string()),
+                milestone_number: None,
+                milestone_title: None,
+            },
+        );
+        assert_eq!(active_pr.state, "MERGED");
+        assert_eq!(active_pr.milestone_number, Some(6));
+
+        apply_pr_event(
+            &mut active_pr,
+            &PrToolEvent::PrObserved {
+                number: Some(95),
+                url: None,
+                repo: Some("owner/repo".to_string()),
+                state: Some("OPEN".to_string()),
+                milestone_number: None,
+                milestone_title: None,
+            },
+        );
+        assert_eq!(active_pr.state, "MERGED");
     }
 }

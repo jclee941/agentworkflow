@@ -8,23 +8,38 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use crate::classifier::{
-    classify_effective_prompt, extract_effective_user_prompt, Classification,
+    classify_effective_prompt, detect_harness_notification, extract_effective_user_prompt,
+    Classification, HarnessNotification,
 };
 use crate::config::{load_project_config, ProjectConfig};
+use crate::dup::{
+    check_duplicates_against_snapshot, evaluate_duplicate_gate, extract_hash_issue_refs,
+    format_duplicate_cold_hint, format_duplicate_directive_hint,
+    maybe_update_work_cache_from_tool_call_with_repo, prompt_mentions_issue_or_pr_creation,
+    DuplicateGateContext, DuplicateQuery, GithubWorkCacheStore,
+};
 use crate::github::{
-    apply_issue_event, detect_issue_tool_call, discover_github_templates, evaluate_issue_gate,
+    apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
+    discover_github_templates, evaluate_issue_gate, evaluate_milestone_gate_full,
+    format_milestone_cold_hint, format_milestone_directive_hint_with_freshness,
+    maybe_update_milestone_cache_from_tool_call_with_repo, today_utc_ymd, IssueToolEvent,
+    MilestoneCacheStore, MilestoneGateContext,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::plan::load_plan_summary;
-use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
+use crate::pr::{
+    apply_pr_event, detect_pr_or_review_tool_events, evaluate_pr_gate, parse_pr_number,
+    PrGateConfig, PrToolEvent, PrTracking,
+};
 use crate::quality::{scan_files_for_issues, QualityOptions};
 use crate::state::{
-    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
-    truncate_chars, BoulderState, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
+    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, now_secs,
+    record_turn_debounce, truncate_chars, BoulderState, BoulderStore, LoadStatus,
+    DEFAULT_MAX_CONTINUATIONS,
 };
 use crate::swarm::{
     apply_swarm_event_with_workspaces, clear_stop_blocker_progress, detect_swarm_tool_call,
-    evaluate_swarm_gate, record_stop_blocker_progress,
+    evaluate_swarm_gate, record_stop_blocker_progress, SwarmToolEvent,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -573,6 +588,207 @@ fn clause_mentions_pipefail_off(clause: &str) -> bool {
     clause.contains("+o") && clause.contains("pipefail")
 }
 
+fn clause_mentions_errexit_off(clause: &str) -> bool {
+    if clause.contains("+o") && clause.contains("errexit") {
+        return true;
+    }
+    for tok in clause.split_whitespace() {
+        let trimmed =
+            tok.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == ')' || c == '}');
+        if trimmed.starts_with('+')
+            && !trimmed.starts_with("++")
+            && trimmed.len() > 1
+            && trimmed[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && trimmed[1..].contains('e')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split a single clause into top-level sub-commands across unquoted `&&`, `||`, `|`,
+/// and standalone `&` (preserving quotes, escapes, and `#` comments at word start).
+fn split_clause_subcommands(clause: &str) -> Vec<String> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut at_word_start = true;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && at_word_start {
+                break;
+            }
+            if ch == '|' {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+                buf.clear();
+                i += if chars.get(i + 1) == Some(&'|') { 2 } else { 1 };
+                at_word_start = true;
+                continue;
+            }
+            if ch == '&' {
+                if chars.get(i + 1) == Some(&'&') {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    i += 2;
+                    at_word_start = true;
+                    continue;
+                }
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_redir = matches!(prev, Some('>') | Some('<')) || next == Some('>');
+                if !is_redir {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    i += 1;
+                    at_word_start = true;
+                    continue;
+                }
+            }
+        }
+        buf.push(ch);
+        at_word_start = !in_single && !in_double && ch.is_whitespace();
+        i += 1;
+    }
+
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+/// Parse a standalone `set` builtin command for valid POSIX/Bash `errexit` toggles.
+/// Returns `Some(true)` for `-e`, `-euo`, `-eo`, `-o errexit`, etc.,
+/// `Some(false)` for `+e`, `+o errexit`, etc., or `None` for invalid bundles,
+/// compound constructs, or unrelated commands.
+fn parse_set_errexit_toggle(segment: &str) -> Option<bool> {
+    if has_compound_or_subst_syntax(segment) {
+        return None;
+    }
+    let trimmed = segment.trim_start();
+    if let Some(first_word) = trimmed.split_whitespace().next() {
+        if matches!(
+            first_word,
+            "if" | "elif"
+                | "else"
+                | "then"
+                | "fi"
+                | "while"
+                | "until"
+                | "for"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+        ) {
+            return None;
+        }
+    }
+    let tokens = tokenize_unquote_shell(segment)?;
+    if tokens.first().map(|s| s.as_str()) != Some("set") {
+        return None;
+    }
+    let mut result: Option<bool> = None;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o" || tok == "+o" {
+            let enable = tok.starts_with('-');
+            if let Some(opt) = tokens.get(i + 1) {
+                if opt == "errexit" {
+                    result = Some(enable);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1)
+            || (tok.starts_with('+') && !tok.starts_with("++") && tok.len() > 1)
+        {
+            let enable = tok.starts_with('-');
+            let flags = &tok[1..];
+            if flags.ends_with('o')
+                && flags[..flags.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic())
+            {
+                if flags[..flags.len() - 1].contains('e') {
+                    result = Some(enable);
+                }
+                if let Some(opt) = tokens.get(i + 1) {
+                    if opt == "errexit" {
+                        result = Some(enable);
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if flags.contains('o') {
+                return None;
+            }
+            if flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+                if flags.contains('e') {
+                    result = Some(enable);
+                }
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    result
+}
+
 /// Parse a standalone `set` builtin command for valid Bash `pipefail` toggles.
 /// Returns `Some(true)` ONLY for `-o pipefail` or `-<letters>o pipefail` (separate token),
 /// `Some(false)` for `+o pipefail` / `+<letters>o pipefail` (including quoted/escaped `"pipefail"`),
@@ -794,7 +1010,9 @@ fn split_top_level_pipe_stages(element: &str) -> Option<Vec<String>> {
 /// `#`-comment-aware POSIX shell parser for verification commands.
 /// Behaves like `final_clause_safe_and_segments`, except it permits `|` pipelines
 /// **only** while an unconditional `set -o pipefail` (or `-euo pipefail`, `-eo pipefail`,
-/// `-e -o pipefail`, etc.) is active and not later disabled by `set +o pipefail`.
+/// `-e -o pipefail`, etc.) is active and not later disabled by `set +o pipefail`,
+/// and retains prior-clause segments **only** while an unconditional `set -e` / `set -o errexit`
+/// is active and the clause has no `||`, `&`, leading `!`, or unguarded `|`.
 /// Rejects `||`, unguarded `|`, standalone `&` (still allows `2>&1`, `&>`, `<&`),
 /// leading `!`, dangling `&&`, empty pipeline stages, and `#`-commented tails.
 pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
@@ -802,35 +1020,111 @@ pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
     let (final_clause, prior_clauses) = clauses.split_last()?;
 
     let mut pipefail = false;
+    let mut errexit = false;
+    let mut cf_depth: usize = 0;
+    let mut collected: Vec<String> = Vec::new();
+
     for clause in prior_clauses {
-        if has_compound_or_subst_syntax(clause) {
+        let mut saw_cf_keyword = false;
+        for sub in split_clause_subcommands(clause) {
+            for word in sub.split_whitespace() {
+                match word {
+                    "if" | "for" | "while" | "until" | "case" => {
+                        cf_depth = cf_depth.saturating_add(1);
+                        saw_cf_keyword = true;
+                    }
+                    "fi" | "done" | "esac" => {
+                        cf_depth = cf_depth.saturating_sub(1);
+                        saw_cf_keyword = true;
+                    }
+                    "then" | "elif" | "else" | "do" => {
+                        saw_cf_keyword = true;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if saw_cf_keyword {
             if clause_mentions_pipefail_off(clause) {
                 pipefail = false;
             }
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
+            }
             continue;
         }
+
+        if cf_depth > 0 || has_compound_or_subst_syntax(clause) {
+            if clause_mentions_pipefail_off(clause) {
+                pipefail = false;
+            }
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
+            }
+            continue;
+        }
+
         if let Some(elems) = split_and_elements_keeping_pipes(clause) {
             let mut still_leading_set = true;
+            let mut clause_valid_for_collect = true;
+            let mut clause_segments: Vec<String> = Vec::new();
+
             for elem in elems {
                 let Some(stages) = split_top_level_pipe_stages(&elem) else {
                     still_leading_set = false;
+                    clause_valid_for_collect = false;
                     if clause_mentions_pipefail_off(&elem) {
                         pipefail = false;
+                    }
+                    if clause_mentions_errexit_off(&elem) {
+                        errexit = false;
                     }
                     continue;
                 };
                 if stages.len() == 1 {
-                    if let Some(toggle) = parse_set_pipefail_toggle(&stages[0]) {
-                        if !toggle {
+                    let stage = &stages[0];
+                    if stage.trim_start().starts_with('!') {
+                        still_leading_set = false;
+                        clause_valid_for_collect = false;
+                        if clause_mentions_pipefail_off(stage) {
                             pipefail = false;
-                        } else if still_leading_set {
-                            pipefail = true;
+                        }
+                        if clause_mentions_errexit_off(stage) {
+                            errexit = false;
+                        }
+                        continue;
+                    }
+                    let pf_toggle = parse_set_pipefail_toggle(stage);
+                    let er_toggle = parse_set_errexit_toggle(stage);
+                    if pf_toggle.is_some() || er_toggle.is_some() {
+                        if let Some(pf) = pf_toggle {
+                            if !pf {
+                                pipefail = false;
+                            } else if still_leading_set {
+                                pipefail = true;
+                            }
+                        }
+                        if let Some(er) = er_toggle {
+                            if !er {
+                                errexit = false;
+                            } else if still_leading_set {
+                                errexit = true;
+                            }
+                        }
+                        if pf_toggle == Some(false) || er_toggle == Some(false) {
+                            still_leading_set = false;
                         }
                     } else {
-                        if clause_mentions_pipefail_off(&stages[0]) {
+                        if clause_mentions_pipefail_off(stage) {
                             pipefail = false;
                         }
+                        if clause_mentions_errexit_off(stage) {
+                            errexit = false;
+                        }
                         still_leading_set = false;
+                        if errexit && clause_valid_for_collect {
+                            clause_segments.push(stage.clone());
+                        }
                     }
                 } else {
                     still_leading_set = false;
@@ -840,15 +1134,38 @@ pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
                     }) {
                         pipefail = false;
                     }
+                    if stages.iter().any(|st| {
+                        parse_set_errexit_toggle(st) == Some(false)
+                            || clause_mentions_errexit_off(st)
+                    }) {
+                        errexit = false;
+                    }
+                    if !pipefail
+                        || stages
+                            .iter()
+                            .any(|st| st.trim().is_empty() || st.trim_start().starts_with('!'))
+                    {
+                        clause_valid_for_collect = false;
+                    } else if errexit && clause_valid_for_collect {
+                        clause_segments.extend(stages);
+                    }
                 }
             }
-        } else if clause_mentions_pipefail_off(clause) {
-            pipefail = false;
+            if clause_valid_for_collect {
+                collected.extend(clause_segments);
+            }
+        } else {
+            if clause_mentions_pipefail_off(clause) {
+                pipefail = false;
+            }
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
+            }
         }
     }
 
     let elements = split_and_elements_keeping_pipes(final_clause)?;
-    let mut segments = Vec::new();
+    let mut final_segments = Vec::new();
     for elem in elements {
         let stages = split_top_level_pipe_stages(&elem)?;
         if stages.len() == 1 {
@@ -861,7 +1178,7 @@ pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
             } else if has_compound_or_subst_syntax(stage) && clause_mentions_pipefail_off(stage) {
                 pipefail = false;
             }
-            segments.push(stage.clone());
+            final_segments.push(stage.clone());
         } else {
             if !pipefail {
                 return None;
@@ -870,18 +1187,20 @@ pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
                 if stage.trim().is_empty() || stage.trim_start().starts_with('!') {
                     return None;
                 }
-                segments.push(stage);
+                final_segments.push(stage);
             }
         }
     }
-    if segments.is_empty() {
+    if final_segments.is_empty() {
         return None;
     }
-    Some(segments)
+    collected.extend(final_segments);
+    Some(collected)
 }
 
-/// Only accept commands whose final `;`/`\n` clause guarantees every `&&`-chained
-/// verification segment (or `pipefail`-guarded pipeline) actually ran and succeeded.
+/// Only accept commands whose final `;`/`\n` clause (or earlier `set -e`-guarded clauses)
+/// guarantees every `&&`-chained verification segment (or `pipefail`-guarded pipeline)
+/// actually ran and succeeded.
 fn final_clause_guarantees_verification(cmd: &str) -> bool {
     final_clause_verification_segments(cmd)
         .map(|segments| segments.iter().any(|s| segment_is_verification(s)))
@@ -908,23 +1227,225 @@ fn cmd_basename(tok: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn matches_verification_name(raw: &str, allow_colon: bool) -> bool {
+    const ROOTS: &[&str] = &[
+        "test",
+        "lint",
+        "typecheck",
+        "type-check",
+        "ci-typecheck",
+        "check",
+        "build",
+        "validate",
+        "verify",
+    ];
+    let lower = raw.to_ascii_lowercase();
+    ROOTS.iter().any(|root| {
+        if lower == *root {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix(root) {
+            let sep = rest.as_bytes().first().copied();
+            if allow_colon {
+                matches!(sep, Some(b':' | b'-' | b'_'))
+            } else {
+                matches!(sep, Some(b'-' | b'_'))
+            }
+        } else {
+            false
+        }
+    })
+}
+
+fn is_python_binary(bin: &str) -> bool {
+    if bin == "python" || bin == "python3" {
+        return true;
+    }
+    if let Some(rest) = bin.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 fn segment_is_verification(segment: &str) -> bool {
     let Some(tokens) = tokenize_unquote_shell(segment) else {
         return false;
     };
     let mut idx = 0usize;
     while idx < tokens.len() {
+        let start_idx = idx;
         let tok = tokens[idx].as_str();
         if is_env_assignment(tok) {
             idx += 1;
             continue;
         }
         let base = cmd_basename(tok);
-        if base == "env" || base == "command" || base == "exec" {
-            idx += 1;
-            continue;
+        match base.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx = (idx + 2).min(tokens.len());
+                        continue;
+                    }
+                    if t.starts_with('-') && t.len() > 1 {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "command" | "exec" => {
+                idx += 1;
+                if tokens.get(idx).map(|s| s.as_str()) == Some("--") {
+                    idx += 1;
+                }
+            }
+            "npx" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(t, "-y" | "--yes" | "-q" | "--quiet" | "--no" | "--no-install") {
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(t, "-p" | "--package") {
+                        idx = (idx + 2).min(tokens.len());
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "bunx" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(t, "-y" | "--yes" | "--bun") {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "uv" if tokens.get(idx + 1).map(|s| s.as_str()) == Some("run") => {
+                idx += 2;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        t,
+                        "--directory"
+                            | "-C"
+                            | "--python"
+                            | "-p"
+                            | "--group"
+                            | "--extra"
+                            | "--with"
+                            | "--with-editable"
+                            | "--with-requirements"
+                            | "--project"
+                            | "--package"
+                            | "--env-file"
+                            | "--index"
+                            | "--default-index"
+                            | "--find-links"
+                            | "-f"
+                            | "--python-preference"
+                            | "--resolution"
+                            | "--prerelease"
+                    ) {
+                        idx = (idx + 2).min(tokens.len());
+                        continue;
+                    }
+                    if t.starts_with('-') && t.len() > 1 {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "poetry" if tokens.get(idx + 1).map(|s| s.as_str()) == Some("run") => {
+                idx += 2;
+                if tokens.get(idx).map(|s| s.as_str()) == Some("--") {
+                    idx += 1;
+                }
+            }
+            "pnpm" | "yarn" | "npm"
+                if tokens.get(idx + 1).map(|s| s.as_str()) == Some("exec") =>
+            {
+                idx += 2;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        t,
+                        "-y" | "--yes" | "--no" | "-q" | "--quiet" | "-s" | "--silent"
+                    ) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "mise" if tokens.get(idx + 1).map(|s| s.as_str()) == Some("exec") => {
+                idx += 2;
+                if let Some(rel) = tokens[idx..].iter().position(|t| t == "--") {
+                    idx = idx + rel + 1;
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(t, "-k" | "--kill-after" | "-s" | "--signal") {
+                        idx = (idx + 2).min(tokens.len());
+                        continue;
+                    }
+                    if t.starts_with('-') && t.len() > 1 {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                // Consume duration argument (e.g. `30`, `30s`, `5m`, `1.5m`).
+                if idx < tokens.len()
+                    && tokens[idx]
+                        .as_bytes()
+                        .first()
+                        .map(|b| b.is_ascii_digit())
+                        .unwrap_or(false)
+                {
+                    idx += 1;
+                }
+            }
+            _ => {}
         }
-        break;
+        if idx == start_idx {
+            break;
+        }
     }
     if idx >= tokens.len() {
         return false;
@@ -935,49 +1456,235 @@ fn segment_is_verification(segment: &str) -> bool {
         .map(|t| t.to_ascii_lowercase())
         .collect();
 
+    if is_python_binary(&bin) {
+        return rest.windows(2).any(|w| {
+            w[0] == "-m"
+                && matches!(
+                    w[1].as_str(),
+                    "unittest"
+                        | "pytest"
+                        | "mypy"
+                        | "ruff"
+                        | "flake8"
+                        | "pyright"
+                        | "py_compile"
+                        | "compileall"
+                )
+        });
+    }
+
     match bin.as_str() {
-        "cargo" => rest
-            .first()
-            .map(|s| matches!(s.as_str(), "test" | "check" | "clippy" | "build"))
-            .unwrap_or(false),
-        "python" | "python3" | "python3.12" | "python3.11" | "python3.13" => {
-            rest.windows(2).any(|w| {
-                w[0] == "-m"
-                    && matches!(
-                        w[1].as_str(),
-                        "unittest"
-                            | "pytest"
-                            | "mypy"
-                            | "ruff"
-                            | "flake8"
-                            | "pyright"
-                            | "py_compile"
-                            | "compileall"
-                    )
-            })
-        }
-        "pytest" | "mypy" | "ruff" | "flake8" | "pyright" | "vitest" | "jest" | "eslint"
-        | "tsc" => true,
-        "npm" | "pnpm" | "yarn" => {
-            let sub = if rest.first().map(|s| s.as_str()) == Some("run") {
-                rest.get(1)
-            } else {
-                rest.first()
-            };
-            sub.map(|s| matches!(s.as_str(), "test" | "lint" | "typecheck" | "check" | "build"))
+        "cargo" => {
+            let sub = rest
+                .first()
+                .filter(|s| s.starts_with('+'))
+                .and_then(|_| rest.get(1))
+                .or_else(|| rest.first());
+            sub.map(|s| matches!(s.as_str(), "test" | "check" | "clippy" | "build" | "nextest"))
                 .unwrap_or(false)
         }
-        "biome" => rest.first().map(|s| s.as_str()) == Some("check"),
+        "pytest" | "mypy" | "ruff" | "flake8" | "pyright" | "ty" | "vitest" | "jest"
+        | "eslint" | "tsc" | "shellcheck" | "golangci-lint" => true,
+        "bun" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let t = rest[i].as_str();
+                if matches!(t, "--cwd" | "--filter") {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if rest.get(i).map(|s| s.as_str()) == Some("run") {
+                i += 1;
+            }
+            rest.get(i)
+                .map(|s| matches_verification_name(s, true))
+                .unwrap_or(false)
+        }
+        "npm" | "pnpm" | "yarn" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let t = rest[i].as_str();
+                if matches!(t, "--filter" | "--prefix" | "--dir" | "--cwd" | "-c") {
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    t,
+                    "-r" | "--recursive" | "-s" | "--silent" | "--if-present"
+                ) || t.starts_with("--filter=")
+                    || t.starts_with("--prefix=")
+                    || t.starts_with("--dir=")
+                    || t.starts_with("--cwd=")
+                {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if rest.get(i).map(|s| s.as_str()) == Some("run") {
+                i += 1;
+                while i < rest.len()
+                    && matches!(rest[i].as_str(), "-s" | "--silent" | "--if-present")
+                {
+                    i += 1;
+                }
+            }
+            rest.get(i)
+                .map(|s| matches_verification_name(s, true))
+                .unwrap_or(false)
+        }
+        "make" | "just" => {
+            let raw_rest = &tokens[idx + 1..];
+            let mut i = 0usize;
+            let mut after_dd = false;
+            while i < raw_rest.len() {
+                let t = raw_rest[i].as_str();
+                if !after_dd {
+                    if t == "--" {
+                        after_dd = true;
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        t,
+                        "-C" | "--directory"
+                            | "-f"
+                            | "--file"
+                            | "--makefile"
+                            | "--justfile"
+                            | "-d"
+                            | "--working-directory"
+                            | "-I"
+                            | "--include-dir"
+                            | "-o"
+                            | "-W"
+                            | "--jobs"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if t == "-j" {
+                        if raw_rest
+                            .get(i + 1)
+                            .map(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                            .unwrap_or(false)
+                        {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if matches_verification_name(t, false) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        "deno" => rest
+            .first()
+            .map(|s| matches!(s.as_str(), "test" | "check" | "lint"))
+            .unwrap_or(false),
+        "node" => {
+            let raw_rest = &tokens[idx + 1..];
+            let mut i = 0usize;
+            while i < raw_rest.len() {
+                let t = raw_rest[i].as_str();
+                if t == "--"
+                    || t == "-e"
+                    || t == "--eval"
+                    || t == "-p"
+                    || t == "--print"
+                    || t.starts_with("--eval=")
+                    || t.starts_with("--print=")
+                {
+                    break;
+                }
+                if t == "--test" || t == "--check" || t == "-c" {
+                    return true;
+                }
+                if matches!(
+                    t,
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "-C"
+                        | "--conditions"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--input-type"
+                        | "--title"
+                        | "--max-old-space-size"
+                        | "--inspect"
+                        | "--inspect-brk"
+                        | "--watch-path"
+                        | "--test-name-pattern"
+                        | "--test-reporter"
+                        | "--test-reporter-destination"
+                        | "--test-shard"
+                        | "--test-concurrency"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') && t.len() > 1 {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            false
+        }
+        "helm" => rest
+            .first()
+            .map(|s| matches!(s.as_str(), "lint" | "template"))
+            .unwrap_or(false),
+        "terraform" | "tofu" => {
+            let mut i = 0usize;
+            while i < rest.len() && rest[i].starts_with("-chdir=") {
+                i += 1;
+            }
+            rest.get(i)
+                .map(|s| matches!(s.as_str(), "validate" | "test"))
+                .unwrap_or(false)
+        }
+        "bash" | "sh" => {
+            for t in &rest {
+                if t == "-c" || t == "--" || !t.starts_with('-') {
+                    break;
+                }
+                if t == "-n" {
+                    return true;
+                }
+            }
+            false
+        }
+        "biome" => rest
+            .first()
+            .map(|s| matches!(s.as_str(), "check" | "lint"))
+            .unwrap_or(false),
         "playwright" => rest.first().map(|s| s.as_str()) == Some("test"),
         "go" => rest
             .first()
             .map(|s| matches!(s.as_str(), "test" | "vet" | "build"))
             .unwrap_or(false),
-        "make" => rest
-            .first()
-            .map(|s| matches!(s.as_str(), "test" | "check" | "lint" | "build"))
-            .unwrap_or(false),
-        "mvn" | "gradle" => rest.first().map(|s| s.as_str()) == Some("test"),
+        "mvn" | "gradle" => rest
+            .iter()
+            .filter(|s| !s.starts_with('-'))
+            .any(|s| matches!(s.as_str(), "test" | "check")),
         _ => false,
     }
 }
@@ -1029,6 +1736,476 @@ pub fn is_verification_tool_call(tool_name: &str, args: &Value) -> Option<String
         }
     }
     None
+}
+
+fn parse_error_field(val: Option<&Value>) -> (bool, String) {
+    match val {
+        None | Some(Value::Null) => (false, String::new()),
+        Some(Value::String(s)) => (!s.trim().is_empty(), s.trim().to_string()),
+        Some(Value::Bool(b)) => (*b, if *b { "true".to_string() } else { String::new() }),
+        Some(other) => (true, other.to_string()),
+    }
+}
+
+fn detect_shell_header_exit_error(text: &str) -> Option<String> {
+    const PHRASES: &[&str] = &[
+        "command exited with code",
+        "exited with code",
+        "exit status",
+        "exit code",
+    ];
+    let mut non_empty_seen = 0usize;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("command output:") || trimmed.starts_with("---") {
+            break;
+        }
+        non_empty_seen += 1;
+        if non_empty_seen > 3 {
+            break;
+        }
+        let bytes = lower.as_bytes();
+        for phrase in PHRASES {
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(phrase) {
+                let pos = search_from + rel;
+                let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+                let mut after = pos + phrase.len();
+                if before_ok {
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if after < bytes.len() && (bytes[after] == b':' || bytes[after] == b'=') {
+                        after += 1;
+                        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                            after += 1;
+                        }
+                    }
+                    if after > pos + phrase.len() && after < bytes.len() {
+                        let num_start = after;
+                        if bytes[after] == b'-' {
+                            after += 1;
+                        }
+                        let digits_start = after;
+                        while after < bytes.len() && bytes[after].is_ascii_digit() {
+                            after += 1;
+                        }
+                        let boundary_ok =
+                            after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                        if after > digits_start && boundary_ok {
+                            if let Ok(code) = lower[num_start..after].parse::<i64>() {
+                                if code != 0 {
+                                    return Some(format!("exit code {}", code));
+                                }
+                            }
+                        }
+                    }
+                }
+                search_from = pos + phrase.len();
+            }
+        }
+    }
+    None
+}
+
+fn detect_error_in_response_value(val: &Value, is_shell: bool, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match val {
+        Value::Object(obj) => {
+            let mut saw_zero_exit = false;
+            for key in ["exit_code", "returncode", "exitCode"] {
+                if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
+                    if code != 0 {
+                        return Some(format!("exit code {}", code));
+                    }
+                    saw_zero_exit = true;
+                }
+            }
+            if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
+                for key in ["exit_code", "returncode", "exitCode"] {
+                    if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
+                        if code != 0 {
+                            return Some(format!("exit code {}", code));
+                        }
+                        saw_zero_exit = true;
+                    }
+                }
+            }
+            for key in ["is_error", "isError"] {
+                if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                    return Some(format!("{}=true", key));
+                }
+            }
+            for key in ["success", "ok"] {
+                if obj.get(key).and_then(|v| v.as_bool()) == Some(false) {
+                    return Some(format!("{}=false", key));
+                }
+            }
+            if let Some(status) = obj.get("status").and_then(|v| v.as_str()) {
+                let lower = status.trim().to_ascii_lowercase();
+                if lower == "failed" || lower == "error" {
+                    return Some(format!("status={}", lower));
+                }
+            }
+            for key in ["error", "tool_error"] {
+                if obj.contains_key(key) {
+                    let (has_err, msg) = parse_error_field(obj.get(key));
+                    if has_err {
+                        return Some(msg);
+                    }
+                }
+            }
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = obj.get(key) {
+                    if let Some(msg) = detect_error_in_response_value(
+                        child,
+                        is_shell && !saw_zero_exit,
+                        depth + 1,
+                    ) {
+                        return Some(msg);
+                    }
+                }
+            }
+            if let Some(items) = obj.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(msg) = detect_error_in_response_value(
+                            text_val,
+                            is_shell && !saw_zero_exit,
+                            depth + 1,
+                        ) {
+                            return Some(msg);
+                        }
+                    }
+                }
+            }
+            if is_shell && !saw_zero_exit {
+                for key in ["output", "stdout"] {
+                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                        if let Some(msg) = detect_shell_header_exit_error(s) {
+                            return Some(msg);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                    return detect_error_in_response_value(&parsed, is_shell, depth + 1);
+                }
+            }
+            if is_shell {
+                detect_shell_header_exit_error(s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detect tool-level or result-level errors across Antigravity & Codex payloads.
+pub(crate) fn detect_tool_result_error(
+    payload: &Value,
+    tool_response: Option<&Value>,
+    is_shell: bool,
+) -> (bool, String) {
+    let (err_flag, err_msg) = parse_error_field(payload.get("error"));
+    if err_flag {
+        return (true, err_msg);
+    }
+    let (terr_flag, terr_msg) = parse_error_field(payload.get("tool_error"));
+    if terr_flag {
+        return (true, terr_msg);
+    }
+    if let Some(resp) = tool_response {
+        if let Some(msg) = detect_error_in_response_value(resp, is_shell, 0) {
+            return (true, msg);
+        }
+    }
+    (false, String::new())
+}
+
+fn normalize_lexical_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let is_abs = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if !is_abs {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+fn path_is_under(norm_path: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    if norm_root == "/" {
+        return norm_path.starts_with('/');
+    }
+    norm_path == norm_root
+        || (norm_path.starts_with(norm_root)
+            && norm_path.as_bytes().get(norm_root.len()) == Some(&b'/'))
+}
+
+/// Return `true` when `path` is empty, an Antigravity artifact/brain scratch path,
+/// or an absolute path outside all effective workspace roots.
+pub(crate) fn is_ephemeral_or_external_edit_path(
+    path: &str,
+    artifact_dir: Option<&str>,
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+) -> bool {
+    let norm = normalize_lexical_path(path);
+    if norm.is_empty() {
+        return true;
+    }
+
+    if let Some(art) = artifact_dir {
+        let norm_art = normalize_lexical_path(art);
+        if !norm_art.is_empty() && path_is_under(&norm, &norm_art) {
+            return true;
+        }
+    }
+    for marker in [
+        "/antigravity-acp/brain/",
+        "/antigravity/brain/",
+        "/antigravity-cli/brain/",
+        "/antigravity-ide/brain/",
+    ] {
+        if norm.contains(marker) {
+            return true;
+        }
+    }
+
+    let roots: Vec<String> = effective_workspace_list(workspace_paths, cwd)
+        .into_iter()
+        .map(|r| normalize_lexical_path(&r))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if !roots.is_empty() && norm.starts_with('/') {
+        return !roots.iter().any(|root| path_is_under(&norm, root));
+    }
+
+    false
+}
+
+pub(crate) fn build_milestone_directive_hint(
+    cfg: &ProjectConfig,
+    state_repo: Option<&str>,
+    effective_ws: &[String],
+    cwd: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Option<String> {
+    if !cfg.inject_github_milestones {
+        return None;
+    }
+    let repo = state_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| detect_repo_from_git_config(effective_ws, cwd))?;
+    let cache = MilestoneCacheStore::new(state_dir).load();
+    let entry = cache.as_ref().and_then(|c| c.find_repo(&repo));
+    let ttl = cfg.effective_milestone_cache_ttl_secs();
+    let now = now_secs();
+    match entry {
+        Some(e) if e.has_open_milestones() => {
+            let is_stale = e.is_stale(now, ttl);
+            let eff_req = cfg.effective_require_milestone(true);
+            format_milestone_directive_hint_with_freshness(
+                &repo,
+                &e.milestones,
+                &today_utc_ymd(),
+                eff_req,
+                is_stale,
+            )
+        }
+        Some(e) if !e.is_stale(now, ttl) => {
+            if cfg.require_milestone == Some(true) {
+                Some(format_milestone_cold_hint(&repo, true))
+            } else {
+                None
+            }
+        }
+        _ => Some(format_milestone_cold_hint(
+            &repo,
+            cfg.require_milestone == Some(true),
+        )),
+    }
+}
+
+pub(crate) fn build_duplicate_directive_hint(
+    cfg: &ProjectConfig,
+    prompt: &str,
+    state_repo: Option<&str>,
+    state: &BoulderState,
+    effective_ws: &[String],
+    cwd: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Option<String> {
+    if !cfg.check_github_duplicates {
+        return None;
+    }
+    let repo = state_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| detect_repo_from_git_config(effective_ws, cwd))?;
+    let cache = GithubWorkCacheStore::new(state_dir).load();
+    if let Some(snap) = cache.as_ref().and_then(|c| c.find_repo(&repo)) {
+        let is_stale = snap.is_stale(now_secs(), cfg.effective_work_cache_ttl_secs());
+        let mut issue_refs: Vec<u64> = state
+            .issues
+            .linked
+            .iter()
+            .map(|i| i.number)
+            .filter(|&n| n >= 1)
+            .collect();
+        issue_refs.extend(
+            state
+                .issues
+                .pr_closes_refs
+                .iter()
+                .copied()
+                .filter(|&n| n >= 1),
+        );
+        issue_refs.extend(extract_hash_issue_refs(prompt));
+        issue_refs.sort_unstable();
+        issue_refs.dedup();
+
+        let dirty_files: Vec<String> = state
+            .dirty_files
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| {
+                !s.is_empty()
+                    && !cfg.is_path_ignored(s)
+                    && !is_ephemeral_or_external_edit_path(s, None, effective_ws, cwd)
+            })
+            .map(|s| s.to_string())
+            .collect();
+
+        let exclude_issue_numbers: Vec<u64> = state
+            .issues
+            .linked
+            .iter()
+            .map(|i| i.number)
+            .filter(|&n| n >= 1)
+            .collect();
+
+        let exclude_pr_numbers: Vec<u64> = state
+            .pr
+            .number
+            .or_else(|| parse_pr_number(&state.pr.url))
+            .filter(|&n| n >= 1)
+            .into_iter()
+            .collect();
+
+        let candidates = check_duplicates_against_snapshot(
+            snap,
+            &DuplicateQuery {
+                title: prompt,
+                body: "",
+                issue_refs: &issue_refs,
+                files: &dirty_files,
+                exclude_issue_numbers: &exclude_issue_numbers,
+                exclude_pr_numbers: &exclude_pr_numbers,
+                acked_numbers: &state.issues.acked_duplicate_numbers,
+                workspace_paths: effective_ws,
+                min_score: 0.38,
+            },
+        );
+        format_duplicate_directive_hint(&repo, &candidates, is_stale)
+    } else if prompt_mentions_issue_or_pr_creation(prompt) || cfg.require_no_duplicates == Some(true)
+    {
+        Some(format_duplicate_cold_hint(&repo))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn maybe_mirror_milestone_to_pr(pr: &mut PrTracking, ev: &IssueToolEvent) {
+    let IssueToolEvent::MilestoneAssigned {
+        target_number,
+        repo,
+        url,
+        milestone_number,
+        milestone_title,
+    } = ev
+    else {
+        return;
+    };
+    if url
+        .as_deref()
+        .and_then(crate::github::parse_issue_url)
+        .is_some()
+    {
+        return;
+    }
+    let url_pr_num = url
+        .as_deref()
+        .and_then(crate::github::parse_pr_url)
+        .map(|(_, n)| n);
+    let pr_num = pr.number.or_else(|| parse_pr_number(&pr.url));
+    let matches_pr = matches!((*target_number, pr_num), (Some(n), Some(pn)) if n == pn)
+        || (url_pr_num.is_some()
+            && (pr_num.is_none() || pr_num == url_pr_num)
+            && pr.state == "OPEN");
+    if matches_pr {
+        apply_pr_event(
+            pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: target_number.or(url_pr_num),
+                repo: repo.clone(),
+                milestone_number: *milestone_number,
+                milestone_title: milestone_title.clone(),
+            },
+        );
+    }
+}
+
+fn is_shell_tool_name(tool_name: &str) -> bool {
+    let norm = normalize_tool_name(tool_name);
+    matches!(
+        norm.as_str(),
+        "run_command" | "bash" | "shell" | "shell_command" | "exec_command" | "local_shell_call"
+    )
 }
 
 fn system_message_step(text: String) -> InjectStep {
@@ -1110,6 +2287,7 @@ pub(crate) fn resolve_plan_path_within_workspaces(
 
 pub(crate) fn format_session_summary(
     state: &BoulderState,
+    artifact_dir: Option<&str>,
     workspace_paths: &[String],
     cwd: Option<&str>,
 ) -> String {
@@ -1136,13 +2314,34 @@ pub(crate) fn format_session_summary(
     if !state.issues.linked.is_empty() {
         parts.push(format!("issues={}", state.issues.linked.len()));
     }
+    if let Some(n) = state
+        .issues
+        .milestone_number
+        .filter(|&n| n >= 1)
+        .or_else(|| state.pr.milestone_number.filter(|&n| n >= 1))
+    {
+        parts.push(format!("milestone=#{}", n));
+    } else {
+        let ms_title = if !state.issues.milestone.trim().is_empty() {
+            state.issues.milestone.trim()
+        } else {
+            state.pr.milestone.trim()
+        };
+        if !ms_title.is_empty() {
+            parts.push(format!("milestone={}", truncate_chars(ms_title, 40)));
+        }
+    }
     if let Some(swarm_part) = state.swarm.format_summary_part() {
         parts.push(swarm_part);
     }
     let dirty = state
         .dirty_files
         .iter()
-        .filter(|p| !p.trim().is_empty())
+        .filter(|p| {
+            let t = p.trim();
+            !t.is_empty()
+                && !is_ephemeral_or_external_edit_path(t, artifact_dir, workspace_paths, cwd)
+        })
         .count();
     if dirty > 0 {
         parts.push(format!("dirty_files={}", dirty));
@@ -1156,8 +2355,10 @@ pub(crate) fn format_session_summary(
 pub(crate) fn collect_extra_stop_reasons(
     state: &BoulderState,
     cfg: &ProjectConfig,
+    artifact_dir: Option<&str>,
     workspace_paths: &[String],
     cwd: Option<&str>,
+    state_dir: Option<&Path>,
     allow_async_wait: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -1186,7 +2387,11 @@ pub(crate) fn collect_extra_stop_reasons(
         let scan_paths: Vec<String> = state
             .edited_this_turn
             .iter()
-            .filter(|p| !p.trim().is_empty())
+            .filter(|p| {
+                let t = p.trim();
+                !t.is_empty()
+                    && !is_ephemeral_or_external_edit_path(t, artifact_dir, workspace_paths, cwd)
+            })
             .map(|p| {
                 resolve_workspace_path(p, workspace_paths, cwd)
                     .to_string_lossy()
@@ -1212,6 +2417,81 @@ pub(crate) fn collect_extra_stop_reasons(
     }
     if let Some(issue_reason) = evaluate_issue_gate(&state.issues, cfg.require_issue_link) {
         reasons.push(issue_reason);
+    }
+    let resolved_repo = if cfg.require_milestone != Some(false)
+        || cfg.require_no_duplicates != Some(false)
+    {
+        if !state.pr.repo.trim().is_empty() {
+            Some(state.pr.repo.trim().to_string())
+        } else {
+            state
+                .issues
+                .linked
+                .iter()
+                .find(|i| !i.repo.trim().is_empty())
+                .map(|i| i.repo.trim().to_string())
+                .or_else(|| detect_repo_from_git_config(workspace_paths, cwd))
+        }
+    } else {
+        None
+    };
+    if cfg.require_milestone != Some(false) {
+        let ms_repo = resolved_repo.as_deref();
+        let ms_cache = ms_repo.and_then(|_| MilestoneCacheStore::new(state_dir).load());
+        let ms_entry = ms_repo.and_then(|r| ms_cache.as_ref().and_then(|c| c.find_repo(r)));
+        let has_open = ms_entry.map(|e| e.has_open_milestones()).unwrap_or(false);
+        let eff_req = cfg.effective_require_milestone(has_open);
+        if let Some(ms_reason) = evaluate_milestone_gate_full(&MilestoneGateContext {
+            issues: &state.issues,
+            pr_state: &state.pr.state,
+            pr_number: state.pr.number.or_else(|| parse_pr_number(&state.pr.url)),
+            pr_repo: &state.pr.repo,
+            pr_milestone_number: state.pr.milestone_number,
+            pr_milestone: &state.pr.milestone,
+            require_milestone: eff_req,
+            exclude_issues: &cfg.milestone_exclude_issues,
+            exclude_labels: &cfg.milestone_exclude_labels,
+            repo_hint: ms_repo,
+            cached_milestones: ms_entry.map(|e| e.milestones.as_slice()).unwrap_or(&[]),
+        }) {
+            reasons.push(ms_reason);
+        }
+    }
+    if cfg.require_no_duplicates != Some(false) {
+        if let Some(repo) = resolved_repo.as_deref() {
+            if let Some(cache) = GithubWorkCacheStore::new(state_dir).load() {
+                if let Some(snap) = cache.find_repo(repo) {
+                    let eff_ws = effective_workspace_list(workspace_paths, cwd);
+                    let dirty_files: Vec<&str> = state
+                        .dirty_files
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !cfg.is_path_ignored(s)
+                                && !is_ephemeral_or_external_edit_path(
+                                    s,
+                                    artifact_dir,
+                                    workspace_paths,
+                                    cwd,
+                                )
+                        })
+                        .collect();
+                    if let Some(dup_reason) = evaluate_duplicate_gate(&DuplicateGateContext {
+                        issues: &state.issues,
+                        pr_state: &state.pr.state,
+                        pr_number: state.pr.number.or_else(|| parse_pr_number(&state.pr.url)),
+                        dirty_files: &dirty_files,
+                        workspace_paths: &eff_ws,
+                        snapshot: snap,
+                        require_no_duplicates: cfg.require_no_duplicates,
+                        repo_hint: Some(repo),
+                    }) {
+                        reasons.push(dup_reason);
+                    }
+                }
+            }
+        }
     }
     reasons.extend(evaluate_swarm_gate(
         &state.swarm,
@@ -1306,10 +2586,22 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
     if status != LoadStatus::Ok {
         return json!({});
     }
-    let has_dirty = state
-        .dirty_files
-        .iter()
-        .any(|p| !p.trim().is_empty() && !cfg.is_path_ignored(p));
+    let artifact_dir = payload
+        .get("artifactDirectoryPath")
+        .and_then(|v| v.as_str());
+    let payload_ws = extract_workspace_paths(payload);
+    let payload_cwd = extract_cwd(payload);
+    let effective_ws = if payload_ws.is_empty() {
+        state.workspace_paths.as_slice()
+    } else {
+        payload_ws.as_slice()
+    };
+    let has_dirty = state.dirty_files.iter().any(|p| {
+        let t = p.trim();
+        !t.is_empty()
+            && !cfg.is_path_ignored(t)
+            && !is_ephemeral_or_external_edit_path(t, artifact_dir, effective_ws, payload_cwd)
+    });
     let has_pending = state.checklist.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
@@ -1317,20 +2609,29 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
     if !(state.active || has_dirty || has_pending || has_plan || has_issues || has_swarm) {
         return json!({});
     }
-    let payload_ws = extract_workspace_paths(payload);
-    let effective_ws = if payload_ws.is_empty() {
-        state.workspace_paths.as_slice()
-    } else {
-        payload_ws.as_slice()
-    };
     let out = SessionStartOutput {
         inject_steps: Some(vec![system_message_step(format_session_summary(
             &state,
+            artifact_dir,
             effective_ws,
-            extract_cwd(payload),
+            payload_cwd,
         ))]),
     };
     serde_json::to_value(out).unwrap_or_else(|_| json!({}))
+}
+
+fn read_only_harness_classification(signal: &str) -> Classification {
+    Classification {
+        intent: "read_only".to_string(),
+        category: "research".to_string(),
+        read_only: true,
+        should_swarm: false,
+        should_boulder: false,
+        ultrawork: false,
+        estimated_slices: 0,
+        signals: vec![signal.to_string()],
+        confidence: 1.0,
+    }
 }
 
 pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value {
@@ -1370,7 +2671,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let turn_key = make_turn_key(payload, &effective_input);
 
     let store = BoulderStore::new(state_dir);
-    let (classification, paused, effective_ws, cfg) = {
+    let (classification, state_snapshot, effective_ws, cfg, state_repo, routing_input) = {
         let Some(_lock) = store.lock_for(cid) else {
             return json!({});
         };
@@ -1399,7 +2700,6 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
             return json!({});
         }
 
-        let classification = classify_effective_prompt(&effective_input);
         state.continuation_count = 0;
         state.pending_continuation = false;
         state.edited_this_turn.clear();
@@ -1407,34 +2707,159 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_input);
         state.last_user_input_hash = fingerprint_turn_input(&effective_input);
-        state.turn_intent = classification.intent.clone();
-        state.turn_read_only = classification.read_only;
-
         if !payload_ws.is_empty() {
             state.workspace_paths = payload_ws;
         }
 
-        let mut should_save =
-            status == LoadStatus::Ok || classification.should_boulder || classification.read_only;
-        if classification.should_boulder {
-            state.active = true;
-            state.mode = classification.intent.clone();
-            if state.goal.trim().is_empty() {
-                state.goal = truncate_chars(effective_input.trim(), 200);
+        let notification = detect_harness_notification(&effective_input);
+        let (classification, should_save, routing_input) = match notification {
+            Some(HarnessNotification::PrMerged { number, url, repo }) => {
+                apply_pr_event(&mut state.pr, &PrToolEvent::PrMerged { number, url, repo });
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                let has_pending = state.checklist.iter().any(|i| !i.done);
+                let has_dirty = state.dirty_files.iter().any(|p| {
+                    let t = p.trim();
+                    !t.is_empty()
+                        && !cfg.is_path_ignored(t)
+                        && !is_ephemeral_or_external_edit_path(
+                            t,
+                            artifact_dir,
+                            &eff_ws,
+                            payload_cwd,
+                        )
+                });
+                if !has_pending && !has_dirty && state.swarm.unlanded_done_workers().is_empty() {
+                    state.active = false;
+                }
+                (
+                    read_only_harness_classification("harness_pr_merged"),
+                    true,
+                    effective_input.clone(),
+                )
             }
-            should_save = true;
-        }
+            Some(HarnessNotification::PrClosed { number, url, repo }) => {
+                apply_pr_event(&mut state.pr, &PrToolEvent::PrClosed { number, url, repo });
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_harness_classification("harness_pr_closed"),
+                    true,
+                    effective_input.clone(),
+                )
+            }
+            Some(HarnessNotification::PrUpdate { has_failure, .. }) => {
+                if !has_failure {
+                    state.turn_read_only = true;
+                    state.turn_intent = "read_only".to_string();
+                    (
+                        read_only_harness_classification("harness_pr_update"),
+                        true,
+                        effective_input.clone(),
+                    )
+                } else {
+                    let c = Classification {
+                        intent: "single".to_string(),
+                        category: "ops".to_string(),
+                        read_only: false,
+                        should_swarm: false,
+                        should_boulder: false,
+                        ultrawork: false,
+                        estimated_slices: 1,
+                        signals: vec!["harness_pr_update_failure".to_string()],
+                        confidence: 0.9,
+                    };
+                    state.turn_intent = c.intent.clone();
+                    state.turn_read_only = false;
+                    (c, status == LoadStatus::Ok, effective_input.clone())
+                }
+            }
+            Some(HarnessNotification::SessionResume) => {
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_harness_classification("harness_session_resume"),
+                    true,
+                    effective_input.clone(),
+                )
+            }
+            Some(HarnessNotification::DelegatedTaskUpdate { task_id, status: st }) => {
+                apply_swarm_event_with_workspaces(
+                    &mut state.swarm,
+                    SwarmToolEvent::DelegateUpdated {
+                        task_id,
+                        status: st,
+                    },
+                    &eff_ws,
+                    payload_cwd,
+                );
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_harness_classification("harness_delegate_update"),
+                    true,
+                    effective_input.clone(),
+                )
+            }
+            Some(HarnessNotification::InterThreadMessage { body }) => {
+                let c = classify_effective_prompt(&body);
+                state.turn_intent = c.intent.clone();
+                state.turn_read_only = c.read_only;
+                let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
+                if c.should_boulder {
+                    state.active = true;
+                    state.mode = c.intent.clone();
+                    if state.goal.trim().is_empty() {
+                        state.goal = truncate_chars(body.trim(), 200);
+                    }
+                    save = true;
+                }
+                (c, save, body)
+            }
+            None => {
+                let c = classify_effective_prompt(&effective_input);
+                state.turn_intent = c.intent.clone();
+                state.turn_read_only = c.read_only;
+                let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
+                if c.should_boulder {
+                    state.active = true;
+                    state.mode = c.intent.clone();
+                    if state.goal.trim().is_empty() {
+                        state.goal = truncate_chars(effective_input.trim(), 200);
+                    }
+                    save = true;
+                }
+                (c, save, effective_input.clone())
+            }
+        };
 
         if should_save {
             let _ = store.save(&mut state);
         }
-        (classification, state.paused, eff_ws, cfg)
+        let state_repo = if !state.pr.repo.trim().is_empty() {
+            Some(state.pr.repo.trim().to_string())
+        } else {
+            state
+                .issues
+                .linked
+                .iter()
+                .find(|i| !i.repo.trim().is_empty())
+                .map(|i| i.repo.trim().to_string())
+        };
+        (
+            classification,
+            state,
+            eff_ws,
+            cfg,
+            state_repo,
+            routing_input,
+        )
     };
 
     record_turn_debounce(artifact_dir, cid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || paused {
+    if classification.read_only || state_snapshot.paused {
         metrics.record(MetricEvent::PreInvocation);
         return json!({});
     }
@@ -1443,12 +2868,42 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     } else {
         None
     };
+    let milestone_hint = build_milestone_directive_hint(
+        &cfg,
+        state_repo.as_deref(),
+        &effective_ws,
+        payload_cwd,
+        state_dir,
+    );
+    let duplicate_hint = build_duplicate_directive_hint(
+        &cfg,
+        &routing_input,
+        state_repo.as_deref(),
+        &state_snapshot,
+        &effective_ws,
+        payload_cwd,
+        state_dir,
+    );
     let directive = if classification.intent == "single" {
-        template_hint
+        let mut parts = Vec::new();
+        if let Some(hint) = template_hint {
+            parts.push(hint);
+        }
+        if let Some(ms) = milestone_hint {
+            parts.push(ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            parts.push(dup);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
     } else {
         let routing_plan = crate::routing::resolve_routing(
             &classification.category,
-            &effective_input,
+            &routing_input,
             &cfg.routing,
             state_dir,
         );
@@ -1456,6 +2911,14 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
+        }
+        if let Some(ms) = milestone_hint {
+            text.push(' ');
+            text.push_str(&ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            text.push(' ');
+            text.push_str(&dup);
         }
         Some(text)
     };
@@ -1488,24 +2951,31 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
     let empty_args = Value::Object(serde_json::Map::new());
     let args = tool_call.get("args").unwrap_or(&empty_args);
 
-    let (has_error, error_str) = match payload.get("error") {
-        None | Some(Value::Null) => (false, String::new()),
-        Some(Value::String(s)) => (!s.is_empty(), s.clone()),
-        Some(Value::Bool(b)) => (*b, if *b { "true".to_string() } else { String::new() }),
-        Some(other) => (true, other.to_string()),
-    };
+    let tool_response = payload
+        .get("toolResult")
+        .or_else(|| payload.get("tool_response"))
+        .or_else(|| payload.get("result"))
+        .or_else(|| payload.get("response"));
+    let is_shell = is_shell_tool_name(tool_name);
+    let (has_error, error_str) = detect_tool_result_error(payload, tool_response, is_shell);
 
+    let artifact_dir = payload
+        .get("artifactDirectoryPath")
+        .and_then(|v| v.as_str());
     let payload_ws = extract_workspace_paths(payload);
     let payload_cwd = extract_cwd(payload);
     let store = BoulderStore::new(state_dir);
-    let cfg = if !payload_ws.is_empty() || payload_cwd.is_some() {
-        load_project_config(&payload_ws, payload_cwd)
+    let (cfg, effective_ws) = if !payload_ws.is_empty() || payload_cwd.is_some() {
+        let eff = effective_workspace_list(&payload_ws, payload_cwd);
+        let c = load_project_config(&payload_ws, payload_cwd);
+        (c, eff)
     } else {
         let (st, st_status) = store.load(cid);
         if st_status == LoadStatus::Ok && !st.workspace_paths.is_empty() {
-            load_project_config(&st.workspace_paths, None)
+            let c = load_project_config(&st.workspace_paths, None);
+            (c, st.workspace_paths)
         } else {
-            ProjectConfig::default()
+            (ProjectConfig::default(), Vec::new())
         }
     };
     if cfg.disabled {
@@ -1517,7 +2987,15 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         if !has_error {
             let paths: Vec<String> = extract_edited_paths(args)
                 .into_iter()
-                .filter(|p| !cfg.is_path_ignored(p))
+                .filter(|p| {
+                    !cfg.is_path_ignored(p)
+                        && !is_ephemeral_or_external_edit_path(
+                            p,
+                            artifact_dir,
+                            &effective_ws,
+                            payload_cwd,
+                        )
+                })
                 .collect();
             if !paths.is_empty() {
                 let ws_opt = if payload_ws.is_empty() {
@@ -1561,12 +3039,8 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         }
     }
 
-    let tool_response = payload
-        .get("toolResult")
-        .or_else(|| payload.get("tool_response"))
-        .or_else(|| payload.get("result"))
-        .or_else(|| payload.get("response"));
     let raw_args = tool_call.get("args");
+    let default_repo = detect_repo_from_git_config(&effective_ws, payload_cwd);
     let _ = crate::routing::maybe_update_catalog_from_tool_call(
         tool_name,
         raw_args,
@@ -1574,17 +3048,40 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         has_error,
         state_dir,
     );
-    let pr_event = detect_pr_or_review_tool_call(tool_name, args, tool_response, has_error);
-    let issue_event = detect_issue_tool_call(tool_name, raw_args, tool_response, has_error);
+    let _ = maybe_update_milestone_cache_from_tool_call_with_repo(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let _ = maybe_update_work_cache_from_tool_call_with_repo(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let pr_events = detect_pr_or_review_tool_events(tool_name, args, tool_response, has_error);
+    let issue_events = detect_issue_tool_events_with_repo(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        default_repo.as_deref(),
+    );
     let swarm_event = detect_swarm_tool_call(tool_name, raw_args, tool_response, has_error);
-    if pr_event.is_some() || issue_event.is_some() || swarm_event.is_some() {
+    if !pr_events.is_empty() || !issue_events.is_empty() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(cid) {
             let (mut state, status) = store.load(cid);
             if status != LoadStatus::Corrupt {
-                if let Some(ev) = pr_event {
-                    apply_pr_event(&mut state.pr, &ev);
+                for ev in &pr_events {
+                    apply_pr_event(&mut state.pr, ev);
                 }
-                if let Some(ev) = issue_event {
+                for ev in issue_events {
+                    maybe_mirror_milestone_to_pr(&mut state.pr, &ev);
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
@@ -1667,15 +3164,54 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
+    let artifact_dir = payload
+        .get("artifactDirectoryPath")
+        .and_then(|v| v.as_str());
+    let effective_ws = if payload_ws.is_empty() {
+        state.workspace_paths.as_slice()
+    } else {
+        payload_ws.as_slice()
+    };
     let dirty_files: Vec<&str> = state
         .dirty_files
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !cfg.is_path_ignored(s))
+        .filter(|s| {
+            !s.is_empty()
+                && !cfg.is_path_ignored(s)
+                && !is_ephemeral_or_external_edit_path(s, artifact_dir, effective_ws, payload_cwd)
+        })
         .collect();
-    // Guard 4: read-only turn with no dirty files and no active Boulder exits immediately,
-    // even when fullyIdle=false.
-    if state.turn_read_only && dirty_files.is_empty() && !state.active {
+    let background_running = payload.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false);
+    let pending_items: Vec<&crate::state::ChecklistItem> =
+        state.checklist.iter().filter(|i| !i.done).collect();
+    let extra_reasons = collect_extra_stop_reasons(
+        &state,
+        &cfg,
+        artifact_dir,
+        effective_ws,
+        payload_cwd,
+        state_dir,
+        background_running,
+    );
+    let pr_reasons = if cfg.require_peer_review || cfg.require_pr_merged {
+        let pr_cfg = PrGateConfig {
+            require_peer_review: cfg.require_peer_review,
+            require_pr_merged: cfg.require_pr_merged,
+        };
+        evaluate_pr_gate(&state.pr, &pr_cfg)
+    } else {
+        Vec::new()
+    };
+
+    // Guard 4: read-only turn with no dirty files, no pending items, and no extra/PR blockers
+    // exits immediately even if state.active == true and fullyIdle == false.
+    if state.turn_read_only
+        && dirty_files.is_empty()
+        && pending_items.is_empty()
+        && extra_reasons.is_empty()
+        && pr_reasons.is_empty()
+    {
         drop(_lock);
         metrics.record(MetricEvent::StopTotal);
         return json!({});
@@ -1704,10 +3240,6 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     }
 
     // Guard 6: clean idle allowed to stop immediately.
-    let background_running = payload.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false);
-    let pending_items: Vec<&crate::state::ChecklistItem> =
-        state.checklist.iter().filter(|i| !i.done).collect();
-
     let mut reasons = Vec::new();
     if !dirty_files.is_empty() {
         reasons.push(format_dirty_files_reason(
@@ -1729,25 +3261,8 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             truncate_chars(next_title, 80)
         ));
     }
-    let effective_ws = if payload_ws.is_empty() {
-        state.workspace_paths.as_slice()
-    } else {
-        payload_ws.as_slice()
-    };
-    reasons.extend(collect_extra_stop_reasons(
-        &state,
-        &cfg,
-        effective_ws,
-        payload_cwd,
-        background_running,
-    ));
-    if cfg.require_peer_review || cfg.require_pr_merged {
-        let pr_cfg = PrGateConfig {
-            require_peer_review: cfg.require_peer_review,
-            require_pr_merged: cfg.require_pr_merged,
-        };
-        reasons.extend(evaluate_pr_gate(&state.pr, &pr_cfg));
-    }
+    reasons.extend(extra_reasons);
+    reasons.extend(pr_reasons);
     // Async-wait awareness: allow Turn 1 to park on swarm_wait / async delegates
     // when no local edits, pending items, or gate blockers remain.
     if background_running && !(state.swarm.has_in_flight_async() && reasons.is_empty()) {
@@ -2653,5 +4168,1464 @@ mod tests {
             false,
         );
         assert_eq!(off_plan.mode, crate::routing::EffectiveMode::Gemini);
+    }
+
+    #[test]
+    fn defect1_detect_tool_result_error_and_post_tool_use_guards() {
+        // Top-level error / tool_error checks.
+        assert_eq!(detect_tool_result_error(&json!({}), None, false), (false, String::new()));
+        assert_eq!(
+            detect_tool_result_error(&json!({"error": "", "tool_error": null}), None, true),
+            (false, String::new())
+        );
+        assert_eq!(
+            detect_tool_result_error(&json!({"error": false}), None, false),
+            (false, String::new())
+        );
+        assert!(detect_tool_result_error(&json!({"error": "boom"}), None, false).0);
+        assert!(detect_tool_result_error(&json!({"tool_error": "denied"}), None, false).0);
+
+        // Structured object & metadata & stringified JSON & MCP content[i].text.
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"exit_code": 1})), true).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"returncode": 2})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"exitCode": 127})), false).0);
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"metadata": {"exit_code": 101}})),
+            true
+        )
+        .0);
+        assert!(!detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"exit_code": 0, "output": "Command exited with code 1"})),
+            true
+        )
+        .0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"isError": true})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"is_error": true})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"success": false})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"ok": false})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"status": "FAILED"})), false).0);
+        assert!(detect_tool_result_error(&json!({}), Some(&json!({"status": "error"})), false).0);
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"error": "write failed"})),
+            false
+        )
+        .0);
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!("{\"isError\": true}")),
+            false
+        )
+        .0);
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"content": [{"type": "text", "text": "{\"success\": false}"}]})),
+            false
+        )
+        .0);
+
+        // Shell plain-text header checks (first 3 non-empty lines, stop at Command output: / ---).
+        for err_text in [
+            "Command exited with code 1.\n\nCommand output:\nfail",
+            "Exited with code 2\n",
+            "Exit status 127",
+            "Exit code: 3",
+            "작업 실패\nCommand exited with code 101.\n",
+        ] {
+            assert!(
+                detect_tool_result_error(&json!({}), Some(&json!(err_text)), true).0,
+                "expected shell error for: {:?}",
+                err_text
+            );
+            assert!(
+                !detect_tool_result_error(&json!({}), Some(&json!(err_text)), false).0,
+                "non-shell must not match plain text: {:?}",
+                err_text
+            );
+        }
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"output": "Command exited with code 2.\n\nCommand output:\nerr"})),
+            true
+        )
+        .0);
+        assert!(detect_tool_result_error(
+            &json!({}),
+            Some(&json!({"content": [{"type": "text", "text": "Exit status 1\nCommand output:\nfail"}]})),
+            true
+        )
+        .0);
+
+        for ok_text in [
+            "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1",
+            "---\nCommand exited with code 1",
+            "Command output:\nExit status 2",
+            "line 1\nline 2\nline 3\nCommand exited with code 1",
+            "exit code 0",
+            "noexit code 1",
+        ] {
+            assert!(
+                !detect_tool_result_error(&json!({}), Some(&json!(ok_text)), true).0,
+                "expected ok for: {:?}",
+                ok_text
+            );
+        }
+
+        // End-to-end PostToolUse: failed edit not recorded; failed shell verification keeps dirty.
+        let td = TestDir::new("defect1");
+        let store = BoulderStore::new(Some(&td.0));
+        let cid = "c-d1";
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/bad.rs"}},
+                "toolResult": {"isError": true}
+            }),
+            Some(&td.0),
+        );
+        assert!(store.load(cid).0.dirty_files.is_empty());
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/good.rs"}},
+                "toolResult": {"success": true}
+            }),
+            Some(&td.0),
+        );
+        assert_eq!(store.load(cid).0.dirty_files, vec!["src/good.rs"]);
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": "Command exited with code 101.\n\nCommand output:\ntest failed"
+            }),
+            Some(&td.0),
+        );
+        let st = store.load(cid).0;
+        assert_eq!(st.last_verification_ok, Some(false));
+        assert_eq!(st.dirty_files, vec!["src/good.rs"]);
+
+        // Code 0 with body mentioning "Command exited with code 1" clears dirty files.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                "toolResult": "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1"
+            }),
+            Some(&td.0),
+        );
+        let st_ok = store.load(cid).0;
+        assert_eq!(st_ok.last_verification_ok, Some(true));
+        assert!(st_ok.dirty_files.is_empty());
+    }
+
+    #[test]
+    fn defect2_ephemeral_and_external_paths_filtered_on_write_and_read() {
+        let ws = vec!["/tmp/test-workspace".to_string()];
+        let art = Some("/tmp/test-workspace/artifacts");
+
+        // Priority 1: empty path.
+        assert!(is_ephemeral_or_external_edit_path("", art, &ws, None));
+        assert!(is_ephemeral_or_external_edit_path("   ", art, &ws, None));
+
+        // Priority 2: artifact_dir and brain markers (always true, even inside workspace).
+        assert!(is_ephemeral_or_external_edit_path(
+            "/tmp/test-workspace/artifacts/plan.md",
+            art,
+            &ws,
+            None
+        ));
+        assert!(is_ephemeral_or_external_edit_path(
+            "/tmp/test-workspace/src/../artifacts/./notes.md",
+            art,
+            &ws,
+            None
+        ));
+        for brain in [
+            "/var/data/antigravity-acp/brain/conv1/task.md",
+            "/var/data/antigravity/brain/conv1/task.md",
+            "/var/data/antigravity-cli/brain/conv1/task.md",
+            "/var/data/antigravity-ide/brain/conv1/task.md",
+        ] {
+            assert!(is_ephemeral_or_external_edit_path(brain, None, &ws, None));
+        }
+
+        // Priority 3: inside workspace root -> false (even under /tmp/); outside -> true.
+        assert!(!is_ephemeral_or_external_edit_path(
+            "/tmp/test-workspace/src/hooks.rs",
+            art,
+            &ws,
+            None
+        ));
+        assert!(is_ephemeral_or_external_edit_path(
+            "/tmp/test-workspace-other/src/hooks.rs",
+            art,
+            &ws,
+            None
+        ));
+        assert!(is_ephemeral_or_external_edit_path(
+            "/tmp/pr-body.md",
+            art,
+            &ws,
+            None
+        ));
+        assert!(is_ephemeral_or_external_edit_path(
+            "/opt/user/.agents/rules.md",
+            art,
+            &ws,
+            None
+        ));
+
+        // Priority 4: relative path or empty workspace roots -> false.
+        assert!(!is_ephemeral_or_external_edit_path("src/hooks.rs", art, &ws, None));
+        assert!(!is_ephemeral_or_external_edit_path("/tmp/pr-body.md", None, &[], None));
+
+        // End-to-end PostToolUse filters external/ephemeral paths.
+        let td = TestDir::new("defect2");
+        let ws_dir = td.0.join("repo");
+        let art_dir = td.0.join("art");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&art_dir).unwrap();
+        let ws_str = ws_dir.to_string_lossy().into_owned();
+        let art_str = art_dir.to_string_lossy().into_owned();
+        let cid = "c-d2";
+
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws_str],
+                "artifactDirectoryPath": art_str,
+                "toolCall": {"name": "write_file", "args": {"Path": "/tmp/pr-body.md"}}
+            }),
+            Some(&td.0),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws_str],
+                "artifactDirectoryPath": art_str,
+                "toolCall": {"name": "write_file", "args": {"Path": format!("{}/scratch.md", art_str)}}
+            }),
+            Some(&td.0),
+        );
+        assert!(BoulderStore::new(Some(&td.0)).load(cid).0.dirty_files.is_empty());
+
+        // Pre-existing state containing only ephemeral/external dirty paths auto-heals in Stop & SessionStart.
+        let store = BoulderStore::new(Some(&td.0));
+        store.record_edit(
+            "c-d2-heal",
+            &[
+                "/tmp/pr-body.md".to_string(),
+                "/var/data/antigravity-acp/brain/cid/notes.md".to_string(),
+            ],
+            Some(&[ws_str.clone()]),
+        );
+        assert_eq!(
+            handle_session_start(
+                &json!({"conversationId": "c-d2-heal", "workspacePaths": [ws_str]}),
+                Some(&td.0)
+            ),
+            json!({})
+        );
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": "c-d2-heal",
+                    "workspacePaths": [ws_str],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&td.0)
+            ),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn defect3_errexit_multiclause_and_expanded_verification_parser() {
+        // parse_set_errexit_toggle
+        assert_eq!(parse_set_errexit_toggle("set -e"), Some(true));
+        assert_eq!(parse_set_errexit_toggle("set -euo pipefail"), Some(true));
+        assert_eq!(parse_set_errexit_toggle("set -eo pipefail"), Some(true));
+        assert_eq!(parse_set_errexit_toggle("set -o errexit"), Some(true));
+        assert_eq!(parse_set_errexit_toggle("set +e"), Some(false));
+        assert_eq!(parse_set_errexit_toggle("set +o errexit"), Some(false));
+        assert_eq!(parse_set_errexit_toggle("set -e +e"), Some(false));
+        assert_eq!(parse_set_errexit_toggle("set -o pipefail"), None);
+        assert_eq!(parse_set_errexit_toggle("set -eopipefail"), None);
+        assert_eq!(parse_set_errexit_toggle("(set -e)"), None);
+        assert_eq!(parse_set_errexit_toggle("set -- -e"), None);
+
+        // Multi-clause under errexit accepted.
+        for ok in [
+            "set -euo pipefail\ncargo test\ngit status",
+            "set -e\ncargo check\necho done",
+            "set -euo pipefail\ncargo test 2>&1 | tail -5\ngit status",
+            "set -o errexit\npytest tests/\ngit diff --stat",
+            "set -e; set -o pipefail; cargo clippy | tail -5; echo ok",
+        ] {
+            assert!(
+                final_clause_guarantees_verification(ok),
+                "expected errexit verification accepted: {}",
+                ok
+            );
+        }
+
+        // Unsafe or disabled errexit rejected.
+        for bad in [
+            "set -o pipefail; set +e; cargo test; echo done",
+            "set -e; set +o errexit; cargo test; echo done",
+            "set -e; cargo test | tail -5; git status",
+            "set -e; cargo test || true; git status",
+            "set -e; ! cargo test; git status",
+            "true || set -e; cargo test; echo done",
+            "if true; then set -e; fi; cargo test; echo done",
+            "(set -e); cargo test; echo done",
+            "cargo test; echo done",
+            "set -o pipefail; cargo test | tail -5; echo done",
+        ] {
+            assert!(
+                !final_clause_guarantees_verification(bad),
+                "expected verification rejected: {}",
+                bad
+            );
+        }
+
+        // Expanded prefix unwrapping & verification tools.
+        for cmd in [
+            "npx -y playwright test",
+            "bunx vitest run",
+            "uv run --directory backend --with pytest pytest tests/",
+            "uv run -C app --python 3.12 ruff check .",
+            "poetry run mypy src/",
+            "pnpm exec tsc --noEmit",
+            "yarn exec eslint src/",
+            "npm exec -- jest",
+            "mise exec -- cargo nextest run",
+            "timeout 60s cargo test",
+            "timeout -k 5 30 ty check",
+            "cargo +nightly clippy --all-targets",
+            "python3.12 -m py_compile app.py",
+            "shellcheck scripts/deploy.sh",
+            "golangci-lint run",
+            "bun test",
+            "bun run type-check",
+            "npm run test:unit",
+            "pnpm --filter web run ci-typecheck",
+            "yarn validate_schema",
+            "make -C subdir ci-typecheck",
+            "make -j 4 validate-gitops-render",
+            "make -j test-full",
+            "just --justfile Justfile verify_all",
+            "deno test",
+            "deno check mod.ts",
+            "deno lint",
+            "node --test",
+            "node --check index.js",
+            "node -c index.js",
+            "helm lint charts/app",
+            "helm template charts/app",
+            "terraform validate",
+            "tofu -chdir=infra test",
+            "bash -n scripts/run.sh",
+            "sh -n scripts/run.sh",
+            "biome lint src/",
+            "mvn -B check",
+            "gradle test",
+        ] {
+            assert!(
+                final_clause_guarantees_verification(cmd),
+                "expected verification tool recognized: {}",
+                cmd
+            );
+        }
+
+        for non_verify in [
+            "make -C test clean",
+            "make clean",
+            "npm install",
+            "bun dev",
+            "bash -c \"test -n foo\"",
+            "echo pytest",
+            "git checkout main",
+            "cargo fmt",
+        ] {
+            assert!(
+                !final_clause_guarantees_verification(non_verify),
+                "expected non-verification command rejected: {}",
+                non_verify
+            );
+        }
+    }
+
+    #[test]
+    fn defect5_harness_notifications_and_guard4_active_readonly_stop() {
+        let td = TestDir::new("defect5");
+        let state_dir = td.0.join("state");
+        let art_dir = td.0.join("art");
+        let art_str = art_dir.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+
+        // 1. PrMerged updates state.pr, clears active when clean, preserves goal, returns {}, and debounces.
+        let cid = "c-merged";
+        store
+            .init_boulder(cid, "Original Goal", &[], "ultrawork", 3, &[])
+            .unwrap();
+        let (mut st, _) = store.load(cid);
+        st.pr.number = Some(42);
+        st.pr.repo = "owner/repo".to_string();
+        st.pr.state = "OPEN".to_string();
+        store.save(&mut st).unwrap();
+
+        let out = handle_pre_invocation(
+            &json!({
+                "conversationId": cid,
+                "artifactDirectoryPath": art_str,
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "lastUserInput": "Pull request #42 (https://github.com/owner/repo/pull/42) was merged."
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(out, json!({}));
+        let st_after = store.load(cid).0;
+        assert_eq!(st_after.pr.state, "MERGED");
+        assert_eq!(st_after.goal, "Original Goal");
+        assert!(st_after.turn_read_only);
+        assert_eq!(st_after.turn_intent, "read_only");
+        assert!(!st_after.active);
+
+        // 2. PrClosed updates state.pr, preserves goal, sets read_only.
+        let cid_closed = "c-closed";
+        store
+            .init_boulder(cid_closed, "Keep Goal", &[], "boulder", 3, &[])
+            .unwrap();
+        assert_eq!(
+            handle_pre_invocation(
+                &json!({
+                    "conversationId": cid_closed,
+                    "artifactDirectoryPath": art_str,
+                    "invocationNum": 0,
+                    "initialNumSteps": 1,
+                    "lastUserInput": "Pull request #17 (https://github.com/owner/repo/pull/17) was closed."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        let st_closed = store.load(cid_closed).0;
+        assert_eq!(st_closed.pr.state, "CLOSED");
+        assert_eq!(st_closed.goal, "Keep Goal");
+        assert!(st_closed.turn_read_only);
+
+        // 3. Guard 4 fix: active=true + turn_read_only=true + fullyIdle=false + no blockers exits immediately!
+        assert!(st_closed.active);
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid_closed,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": false
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+
+        // 4. PrUpdate without failure -> read_only; with failure -> single/ops (no auto_swarm, no goal overwrite).
+        let cid_upd = "c-upd";
+        store
+            .init_boulder(cid_upd, "Main Goal", &[], "boulder", 3, &[])
+            .unwrap();
+        assert_eq!(
+            handle_pre_invocation(
+                &json!({
+                    "conversationId": cid_upd,
+                    "artifactDirectoryPath": art_str,
+                    "invocationNum": 0,
+                    "initialNumSteps": 2,
+                    "lastUserInput": "Update on pull request #12 (https://github.com/owner/repo/pull/12):\nNew review comment on src/a.rs and src/b.rs."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        assert!(store.load(cid_upd).0.turn_read_only);
+
+        let fail_out = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_upd,
+                "artifactDirectoryPath": art_str,
+                "invocationNum": 0,
+                "initialNumSteps": 3,
+                "lastUserInput": "Update on pull request #12 (https://github.com/owner/repo/pull/12):\nChecks failed on src/a.rs and src/b.rs."
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(fail_out, json!({}));
+        let st_fail = store.load(cid_upd).0;
+        assert_eq!(st_fail.goal, "Main Goal");
+        assert_eq!(st_fail.turn_intent, "single");
+        assert!(!st_fail.turn_read_only);
+
+        // 5. SessionResume preserves goal/mode and sets read_only.
+        let cid_res = "c-resume";
+        store
+            .init_boulder(cid_res, "Resume Goal", &[], "ultrawork", 3, &[])
+            .unwrap();
+        assert_eq!(
+            handle_pre_invocation(
+                &json!({
+                    "conversationId": cid_res,
+                    "artifactDirectoryPath": art_str,
+                    "invocationNum": 0,
+                    "initialNumSteps": 4,
+                    "lastUserInput": "Continue where you left off. Your last turn was cut short."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        let st_res = store.load(cid_res).0;
+        assert_eq!(st_res.goal, "Resume Goal");
+        assert_eq!(st_res.mode, "ultrawork");
+        assert!(st_res.turn_read_only);
+
+        // 6. DelegatedTaskUpdate updates delegate status and preserves goal.
+        let cid_del = "c-del";
+        store
+            .init_boulder(cid_del, "Delegate Goal", &[], "auto_swarm", 3, &[])
+            .unwrap();
+        let (mut st_del, _) = store.load(cid_del);
+        st_del.swarm.delegates.push(crate::swarm::DelegatedChild {
+            task_id: "del-99".to_string(),
+            title: "worker".to_string(),
+            role: "implement".to_string(),
+            isolation: "worktree".to_string(),
+            provider: "opencode".to_string(),
+            model: "deepseek".to_string(),
+            status: "running".to_string(),
+            owned_paths: vec![],
+            updated_at: 0.0,
+        });
+        store.save(&mut st_del).unwrap();
+
+        assert_eq!(
+            handle_pre_invocation(
+                &json!({
+                    "conversationId": cid_del,
+                    "artifactDirectoryPath": art_str,
+                    "invocationNum": 0,
+                    "initialNumSteps": 5,
+                    "lastUserInput": "Delegated task del-99 completed successfully."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        let st_del_after = store.load(cid_del).0;
+        assert_eq!(st_del_after.goal, "Delegate Goal");
+        assert_eq!(st_del_after.swarm.delegates[0].status, "completed");
+        assert!(st_del_after.turn_read_only);
+
+        // 7. InterThreadMessage classifies inner body and uses body for goal (never wrapper prefix).
+        let cid_it = "c-inter";
+        let it_out = handle_pre_invocation(
+            &json!({
+                "conversationId": cid_it,
+                "artifactDirectoryPath": art_str,
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "[T3 Code: the agent in T3 thread abc sent this message]\n1. src/a.rs\n2. src/b.rs\n구현해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(it_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("auto-swarm"));
+        let st_it = store.load(cid_it).0;
+        assert!(!st_it.goal.contains("[T3 Code:"));
+        assert!(st_it.goal.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn github_milestone_hooks_end_to_end() {
+        let td = TestDir::new("milestone");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"require_milestone": true, "inject_github_milestones": true, "milestone_exclude_issues": [99]}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let cid = "c-ms";
+
+        // 1. Passive cache update via `gh api repos/owner/repo/milestones`.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api repos/owner/repo/milestones"}
+                },
+                "toolResult": [
+                    {
+                        "number": 3,
+                        "title": "v1.0 마일스톤",
+                        "state": "open",
+                        "due_on": "2020-01-01T00:00:00Z",
+                        "open_issues": 2,
+                        "closed_issues": 5
+                    }
+                ]
+            }),
+            Some(&state_dir),
+        );
+        let cache = MilestoneCacheStore::new(Some(&state_dir)).load().unwrap();
+        assert!(cache.find_repo("owner/repo").is_some());
+
+        // 2. PreInvocation injects `[milestone]` hint even for a `single` intent prompt.
+        let pre = handle_pre_invocation(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &pre).is_empty());
+        let pre_msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(pre_msg.contains("[milestone]"), "pre_msg: {}", pre_msg);
+        assert!(pre_msg.contains("required"), "pre_msg: {}", pre_msg);
+        assert!(pre_msg.contains("#3"), "pre_msg: {}", pre_msg);
+
+        // 3. Link issue #10 and open PR #20 (both missing milestone -> Stop blocks).
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue create --title bug --body body"}
+                },
+                "toolResult": "https://github.com/owner/repo/issues/10"
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title fix --body \"Closes #10\""}
+                },
+                "toolResult": "https://github.com/owner/repo/pull/20"
+            }),
+            Some(&state_dir),
+        );
+        let stop_blocked = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_blocked["decision"], "continue");
+        let reason = stop_blocked["reason"].as_str().unwrap();
+        assert!(reason.contains("milestone required"), "reason: {}", reason);
+        assert!(reason.contains("#10"), "reason: {}", reason);
+        assert!(reason.contains("PR #20"), "reason: {}", reason);
+
+        // 4. Assign milestone #3 to issue #10 -> must NOT mirror onto PR #20.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/owner/repo/issues/10 -F milestone=3"}
+                },
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        let st_mid = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_mid.issues.linked[0].milestone_number, Some(3));
+        assert_eq!(st_mid.pr.milestone_number, None);
+
+        // 5. Assign milestone #3 to PR #20 via issues/20 REST endpoint -> mirrors onto state.pr!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/owner/repo/issues/20 -F milestone=3"}
+                },
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        let st_done = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_done.pr.milestone_number, Some(3));
+
+        // 6. SessionStart summary includes `milestone=#3`.
+        let ss = handle_session_start(
+            &json!({"conversationId": cid, "workspacePaths": [ws]}),
+            Some(&state_dir),
+        );
+        let ss_msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(ss_msg.contains("milestone=#3"), "ss_msg: {}", ss_msg);
+
+        // 7. Stop now passes!
+        let stop_ok = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_ok, json!({}));
+    }
+
+    #[test]
+    fn milestone_auto_enforce_opt_out_cold_stale_and_parity() {
+        let td = TestDir::new("ms-auto");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Cold cache (no .agentworkflow.json, no _milestones_cache.json) emits cold hint.
+        let pre_cold = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let cold_msg = pre_cold["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(cold_msg.contains("cache missing"), "cold_msg: {}", cold_msg);
+        assert!(
+            !cold_msg.contains("required |"),
+            "auto mode cold hint should not claim required before cache exists: {}",
+            cold_msg
+        );
+
+        // 2. Seed open milestones into cache -> auto-enforce activates WITHOUT `.agentworkflow.json`!
+        let ms_store = MilestoneCacheStore::new(Some(&state_dir));
+        assert!(ms_store.upsert_repo_nonblocking(
+            "owner/repo",
+            vec![
+                crate::github::MilestoneInfo {
+                    number: 1,
+                    title: "M1".to_string(),
+                    state: "open".to_string(),
+                    due_on: String::new(),
+                    open_issues: 1,
+                    closed_issues: 0,
+                    description: String::new(),
+                },
+                crate::github::MilestoneInfo {
+                    number: 2,
+                    title: "M2".to_string(),
+                    state: "open".to_string(),
+                    due_on: String::new(),
+                    open_issues: 1,
+                    closed_issues: 0,
+                    description: String::new(),
+                },
+            ],
+        ));
+
+        let cid = "c-auto";
+        // Open PR #30 with `Closes #10` and milestone #1 while issue #10 has milestone #2 -> parity block!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue create --title bug --body body --milestone 2"}
+                },
+                "toolResult": "https://github.com/owner/repo/issues/10"
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title fix --body \"Closes #10\" --milestone 1"}
+                },
+                "toolResult": "https://github.com/owner/repo/pull/30"
+            }),
+            Some(&state_dir),
+        );
+
+        let stop_mismatch = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_mismatch["decision"], "continue");
+        let reason = stop_mismatch["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("mismatch") || reason.contains("PR #30"),
+            "expected PR <-> Closes mismatch: {}",
+            reason
+        );
+
+        // 3. Explicit `require_milestone: false` disables auto-enforce cleanly.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"require_milestone": false}"#,
+        )
+        .unwrap();
+        let stop_opt_out = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_opt_out, json!({}));
+
+        // 4. Stale cache directive hint when updated_at is older than TTL.
+        fs::remove_file(repo_dir.join(".agentworkflow.json")).unwrap();
+        let cache_path = state_dir.join(crate::github::MILESTONES_CACHE_FILE);
+        let mut cache_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache_val["repos"][0]["updated_at"] = json!(1.0);
+        fs::write(&cache_path, serde_json::to_string(&cache_val).unwrap()).unwrap();
+        let pre_stale = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-stale",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let stale_msg = pre_stale["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(stale_msg.contains("stale:"), "stale_msg: {}", stale_msg);
+        assert!(stale_msg.contains("required"), "stale_msg: {}", stale_msg);
+    }
+
+    #[test]
+    fn unnumbered_issue_does_not_bypass_open_pr_and_link_pr_placeholder_flow() {
+        let td = TestDir::new("ms-mirror");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        assert!(MilestoneCacheStore::new(Some(&state_dir)).upsert_repo_nonblocking(
+            "owner/repo",
+            vec![crate::github::MilestoneInfo {
+                number: 4,
+                title: "M4".to_string(),
+                state: "open".to_string(),
+                due_on: String::new(),
+                open_issues: 1,
+                closed_issues: 0,
+                description: String::new(),
+            }],
+        ));
+
+        let cid = "c-mirror";
+        // Create unnumbered OPEN PR (no URL in response).
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "pull_request_create",
+                    "args": {"title": "feat: new"}
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        // Create unnumbered issue with milestone=4 -> MUST NOT mirror onto unrelated open PR!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "create_issue",
+                    "args": {"title": "unrelated issue", "milestone": 4}
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        let st_mid = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_mid.pr.milestone_number, None);
+
+        // Stop still blocks because open PR has no milestone.
+        let blocked = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blocked["decision"], "continue");
+
+        // Backfill PR #55 via `tool_call(link_pull_request)`, then assign via `gh api repos/{owner}/{repo}/issues/55`!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_tool_call",
+                    "args": {
+                        "name": "link_pull_request",
+                        "arguments": "{\"pullRequestUrl\": \"https://github.com/owner/repo/pull/55\"}"
+                    }
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/{owner}/{repo}/issues/55 -F milestone=4"}
+                },
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        let st_after = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_after.pr.number, Some(55));
+        assert_eq!(st_after.pr.milestone_number, Some(4));
+
+        // Stop now passes!
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn node_flag_parsing_and_errexit_chained_control_flow() {
+        // Node verifier flag parsing: reject script flags after positional / `-e` / `--`, accept leading flags.
+        assert!(!segment_is_verification("node scripts/app.js -c cfg.json"));
+        assert!(!segment_is_verification("node -e \"console.log(1)\" -- -c"));
+        assert!(!segment_is_verification("node -C development app.js"));
+        assert!(!segment_is_verification("node -- -c"));
+        assert!(segment_is_verification("node --test tests/a.test.js"));
+        assert!(segment_is_verification("node -r dotenv/config --check app.js"));
+        assert!(segment_is_verification("node --env-file .env -c app.js"));
+
+        // `cd repo && if [ -f run.sh ]; then pytest; fi; echo done` must NOT treat conditional `pytest` as verified.
+        let conditional = "set -e\ncd repo && if [ -f run.sh ]; then\n  pytest\nfi\necho done";
+        assert!(!final_clause_guarantees_verification(conditional));
+        let segs = final_clause_verification_segments(conditional).unwrap();
+        assert_eq!(segs, vec!["echo done".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_directive_korean_english_collision_and_stale_hint() {
+        let td = TestDir::new("dup-dir");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        // Silence milestone hints so assertions focus on `[github-dup]`.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        let cache_store = GithubWorkCacheStore::new(Some(&state_dir));
+        cache_store
+            .upsert_repo(
+                "owner/repo",
+                vec![crate::dup::CachedGithubIssue {
+                    number: 12,
+                    title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+                    state: "open".to_string(),
+                    labels: vec!["enhancement".to_string()],
+                    assignees: Vec::new(),
+                    milestone_number: None,
+                    updated_at: String::new(),
+                }],
+                vec![crate::dup::CachedGithubPr {
+                    number: 44,
+                    title: "feat(hooks): duplicate issue and work detection".to_string(),
+                    state: "open".to_string(),
+                    draft: false,
+                    head_ref: "feat/dup-hooks".to_string(),
+                    closes_issues: vec![12],
+                    assignees: vec!["alice".to_string()],
+                    labels: Vec::new(),
+                    files: vec!["src/hooks.rs".to_string(), "src/codex.rs".to_string()],
+                    updated_at: String::new(),
+                }],
+            )
+            .unwrap();
+
+        // 1. Single-slice Korean overlapping prompt referencing #12 triggers `[github-dup]` with work-collision PR#44.
+        let pre_ko = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-ko",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "#12 중복이슈 및 중복작업 감지 훅 통합 구현해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &pre_ko).is_empty());
+        let msg_ko = pre_ko["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_ko.contains("[github-dup]"), "msg_ko: {}", msg_ko);
+        assert!(msg_ko.contains("PR#44(work-collision)"), "msg_ko: {}", msg_ko);
+        assert!(msg_ko.contains("#12(dup-issue)"), "msg_ko: {}", msg_ko);
+        assert!(!msg_ko.contains("(stale)"), "fresh cache should not be stale: {}", msg_ko);
+
+        // 2. Multi-slice English overlapping prompt also appends `[github-dup]` alongside swarm directive.
+        let pre_en = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-en",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Implement duplicate issue and work detection in parallel:\n1. src/hooks.rs\n2. src/codex.rs"
+            }),
+            Some(&state_dir),
+        );
+        let msg_en = pre_en["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_en.contains("[github-dup]"), "msg_en: {}", msg_en);
+        assert!(msg_en.contains("PR#44"), "msg_en: {}", msg_en);
+
+        // 3. Stale work cache adds `(stale)` and `--refresh` guidance.
+        let cache_path = state_dir.join(crate::dup::GITHUB_WORK_CACHE_FILE);
+        let mut cache_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache_val["repos"][0]["updated_at"] = json!(1.0);
+        fs::write(&cache_path, serde_json::to_string(&cache_val).unwrap()).unwrap();
+
+        let pre_stale = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-stale",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "#12 중복 이슈 감지 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let msg_stale = pre_stale["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_stale.contains("(stale)"), "msg_stale: {}", msg_stale);
+        assert!(
+            msg_stale.contains("check-dup --refresh"),
+            "msg_stale: {}",
+            msg_stale
+        );
+
+        // 4. Session's own linked assigned/in-progress issue must NOT self-warn active-claim or dup-issue,
+        //    while still warning on a competing open PR#44 targeting that issue.
+        cache_store
+            .upsert_repo(
+                "owner/repo",
+                vec![crate::dup::CachedGithubIssue {
+                    number: 12,
+                    title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+                    state: "open".to_string(),
+                    labels: vec!["in-progress".to_string()],
+                    assignees: vec!["bob".to_string()],
+                    milestone_number: None,
+                    updated_at: String::new(),
+                }],
+                vec![crate::dup::CachedGithubPr {
+                    number: 44,
+                    title: "feat(hooks): duplicate issue and work detection".to_string(),
+                    state: "open".to_string(),
+                    draft: false,
+                    head_ref: "feat/dup-hooks".to_string(),
+                    closes_issues: vec![12],
+                    assignees: vec!["alice".to_string()],
+                    labels: Vec::new(),
+                    files: vec!["src/hooks.rs".to_string(), "src/codex.rs".to_string()],
+                    updated_at: String::new(),
+                }],
+            )
+            .unwrap();
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut linked_state, _) = store.load("c-dup-self");
+        linked_state.issues.linked.push(crate::github::LinkedIssue {
+            number: 12,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/12".to_string(),
+            title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+            status: "open".to_string(),
+            board_added: false,
+            labels: Vec::new(),
+            milestone: String::new(),
+            milestone_number: None,
+            updated_at: 1.0,
+        });
+        store.save(&mut linked_state).unwrap();
+
+        let pre_self = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-self",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "#12 중복 이슈 및 중복 작업 감지 훅 통합 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let msg_self = pre_self["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_self.contains("PR#44(work-collision)"), "msg_self: {}", msg_self);
+        assert!(
+            !msg_self.contains("active-claim") && !msg_self.contains("#12(dup-issue)"),
+            "own linked issue must not self-match: {}",
+            msg_self
+        );
+    }
+
+    #[test]
+    fn duplicate_cold_cache_hint_only_on_issue_pr_intent_or_strict_config() {
+        let td = TestDir::new("dup-cold");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Cold cache + unrelated single-file edit stays completely silent (no noise).
+        let pre_quiet = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-quiet",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(pre_quiet, json!({}));
+
+        // 2. Cold cache + explicit issue/PR creation intent emits cold hint.
+        let pre_intent = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-intent",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "버그 리포트 새 이슈 생성해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &pre_intent).is_empty());
+        let intent_msg = pre_intent["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            intent_msg.contains("[github-dup] work cache missing for owner/repo"),
+            "intent_msg: {}",
+            intent_msg
+        );
+
+        // 3. Cold cache + `require_no_duplicates: true` emits cold hint even on unrelated edits.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false, "require_no_duplicates": true}"#,
+        )
+        .unwrap();
+        let pre_strict = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-strict",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let strict_msg = pre_strict["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            strict_msg.contains("[github-dup] work cache missing for owner/repo"),
+            "strict_msg: {}",
+            strict_msg
+        );
+    }
+
+    #[test]
+    fn duplicate_post_tool_use_work_cache_and_stop_gate_ack_and_opt_out() {
+        let td = TestDir::new("dup-stop");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Passive PostToolUse work-cache update from `Command output:` header-prefixed JSON.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": "c-cache",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue list --json number,title,state,labels"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 5, \"title\": \"Fix duplicate PR stop gate validation\", \"state\": \"OPEN\", \"labels\": []}]"
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": "c-cache",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr list --json number,title,state,body,files"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 77, \"title\": \"fix(hooks): address #5\", \"state\": \"OPEN\", \"body\": \"Closes #5\", \"files\": [{\"path\": \"src/hooks.rs\"}, {\"path\": \"src/codex.rs\"}]}]"
+            }),
+            Some(&state_dir),
+        );
+        let cache = GithubWorkCacheStore::new(Some(&state_dir)).load().unwrap();
+        let snap = cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 1);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].number, 77);
+        assert_eq!(snap.prs[0].closes_issues, vec![5]);
+        assert_eq!(snap.prs[0].files, vec!["src/hooks.rs", "src/codex.rs"]);
+
+        // 2. Stop auto-block on duplicate open PR closing the same linked issue (#5).
+        let cid_pr = "c-stop-pr";
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut st_pr, _) = store.load(cid_pr);
+        st_pr.workspace_paths = vec![ws.clone()];
+        st_pr.issues.linked.push(crate::github::LinkedIssue {
+            number: 5,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/5".to_string(),
+            title: "Fix duplicate PR stop gate validation".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st_pr).unwrap();
+
+        let blk_pr = handle_stop(
+            &json!({
+                "conversationId": cid_pr,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_pr["decision"], "continue");
+        let pr_reason = blk_pr["reason"].as_str().unwrap();
+        assert!(pr_reason.contains("open PR #77"), "pr_reason: {}", pr_reason);
+
+        // Ack PR #77 unblocks Stop cleanly.
+        let (mut st_pr_ack, _) = store.load(cid_pr);
+        st_pr_ack.issues.acked_duplicate_numbers.push(77);
+        st_pr_ack.continuation_count = 0;
+        store.save(&mut st_pr_ack).unwrap();
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid_pr,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+
+        // 3. Stop auto-block on >= 2 overlapping dirty files with open PR #77.
+        let cid_files = "c-stop-files";
+        store.record_edit(
+            cid_files,
+            &[
+                format!("{}/src/hooks.rs", ws),
+                format!("{}/src/codex.rs", ws),
+            ],
+            Some(&[ws.clone()]),
+        );
+        let blk_files = handle_stop(
+            &json!({
+                "conversationId": cid_files,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_files["decision"], "continue");
+        let files_reason = blk_files["reason"].as_str().unwrap();
+        assert!(
+            files_reason.contains("open PR #77 overlaps 2 dirty files"),
+            "files_reason: {}",
+            files_reason
+        );
+
+        // 4. Stop auto-block on newly filed duplicate issue (#20 duplicating older open issue #5).
+        let cid_issue = "c-stop-issue";
+        let (mut st_issue, _) = store.load(cid_issue);
+        st_issue.workspace_paths = vec![ws.clone()];
+        st_issue.issues.linked.push(crate::github::LinkedIssue {
+            number: 20,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/20".to_string(),
+            title: "Fix duplicate PR stop gate validation".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st_issue).unwrap();
+
+        let blk_issue = handle_stop(
+            &json!({
+                "conversationId": cid_issue,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_issue["decision"], "continue");
+        let issue_reason = blk_issue["reason"].as_str().unwrap();
+        assert!(
+            issue_reason.contains("linked issue #20") && issue_reason.contains("#5"),
+            "issue_reason: {}",
+            issue_reason
+        );
+
+        // 5. Explicit `require_no_duplicates: false` opts out cleanly.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false, "require_no_duplicates": false}"#,
+        )
+        .unwrap();
+        let (mut st_issue_reset, _) = store.load(cid_issue);
+        st_issue_reset.continuation_count = 0;
+        store.save(&mut st_issue_reset).unwrap();
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid_issue,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
     }
 }

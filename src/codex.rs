@@ -8,24 +8,33 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use crate::classifier::{
-    classify_effective_prompt, extract_effective_user_prompt, Classification,
+    classify_effective_prompt, detect_harness_notification, extract_effective_user_prompt,
+    Classification, HarnessNotification,
 };
 use crate::config::{load_project_config, ProjectConfig};
-use crate::github::{apply_issue_event, detect_issue_tool_call, discover_github_templates};
+use crate::dup::maybe_update_work_cache_from_tool_call_with_repo;
+use crate::github::{
+    apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
+    discover_github_templates, maybe_update_milestone_cache_from_tool_call_with_repo,
+    IssueToolEvent,
+};
 use crate::hooks::{
-    collect_extra_stop_reasons, effective_workspace_list,
-    extract_edited_paths, extract_shell_command_str, format_dirty_files_reason,
-    format_session_summary, is_edit_tool, is_verification_tool_call,
+    build_duplicate_directive_hint, build_milestone_directive_hint, collect_extra_stop_reasons,
+    detect_tool_result_error, effective_workspace_list, extract_edited_paths,
+    extract_shell_command_str, format_dirty_files_reason, format_session_summary, is_edit_tool,
+    is_ephemeral_or_external_edit_path, is_verification_tool_call, maybe_mirror_milestone_to_pr,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
-use crate::pr::{apply_pr_event, detect_pr_or_review_tool_call, evaluate_pr_gate, PrGateConfig};
+use crate::pr::{
+    apply_pr_event, detect_pr_or_review_tool_events, evaluate_pr_gate, PrGateConfig, PrToolEvent,
+};
 use crate::state::{
     fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
     truncate_chars, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
 };
 use crate::swarm::{
     apply_swarm_event_with_workspaces, clear_stop_blocker_progress, detect_swarm_tool_call,
-    record_stop_blocker_progress,
+    record_stop_blocker_progress, SwarmToolEvent,
 };
 
 pub const CODEX_HOOK_EVENTS: &[&str] = &[
@@ -172,74 +181,16 @@ fn extract_cwd(payload: &Value) -> Option<&str> {
     non_empty_str(payload, "cwd")
 }
 
-fn parse_error_field(val: Option<&Value>) -> (bool, String) {
-    match val {
-        None | Some(Value::Null) => (false, String::new()),
-        Some(Value::String(s)) => (!s.trim().is_empty(), s.clone()),
-        Some(Value::Bool(b)) => (*b, if *b { "true".to_string() } else { String::new() }),
-        Some(other) => (true, other.to_string()),
-    }
+fn extract_codex_tool_response(payload: &Value) -> Option<&Value> {
+    payload
+        .get("toolResult")
+        .or_else(|| payload.get("tool_response"))
+        .or_else(|| payload.get("result"))
+        .or_else(|| payload.get("response"))
 }
 
-fn detect_response_error_in_obj(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    for key in ["exit_code", "returncode", "exitCode"] {
-        if let Some(code) = obj.get(key).and_then(|v| v.as_i64()) {
-            if code != 0 {
-                return Some(format!("exit code {}", code));
-            }
-        }
-    }
-    if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
-        for key in ["exit_code", "returncode", "exitCode"] {
-            if let Some(code) = meta.get(key).and_then(|v| v.as_i64()) {
-                if code != 0 {
-                    return Some(format!("exit code {}", code));
-                }
-            }
-        }
-    }
-    for key in ["is_error", "isError"] {
-        if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
-            return Some(format!("{}=true", key));
-        }
-    }
-    for key in ["success", "ok"] {
-        if obj.get(key).and_then(|v| v.as_bool()) == Some(false) {
-            return Some(format!("{}=false", key));
-        }
-    }
-    if obj.contains_key("error") {
-        let (has_err, msg) = parse_error_field(obj.get("error"));
-        if has_err {
-            return Some(msg);
-        }
-    }
-    None
-}
-
-fn detect_codex_tool_error(payload: &Value) -> (bool, String) {
-    let (err_flag, err_msg) = parse_error_field(payload.get("error"));
-    if err_flag {
-        return (true, err_msg);
-    }
-    let (terr_flag, terr_msg) = parse_error_field(payload.get("tool_error"));
-    if terr_flag {
-        return (true, terr_msg);
-    }
-    if let Some(resp) = payload.get("tool_response") {
-        if let Some(obj) = resp.as_object() {
-            if let Some(msg) = detect_response_error_in_obj(obj) {
-                return (true, msg);
-            }
-        } else if let Some(s) = resp.as_str() {
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
-                if let Some(msg) = detect_response_error_in_obj(&obj) {
-                    return (true, msg);
-                }
-            }
-        }
-    }
-    (false, String::new())
+fn detect_codex_tool_error(payload: &Value, is_shell: bool) -> (bool, String) {
+    detect_tool_result_error(payload, extract_codex_tool_response(payload), is_shell)
 }
 
 fn is_codex_edit_tool(tool_name: &str) -> bool {
@@ -467,50 +418,137 @@ fn detect_codex_extra_verification(
     }
 }
 
-fn detect_codex_pr_event(
+fn detect_codex_pr_events(
     tool_name: &str,
     tool_input: Option<&Value>,
     tool_response: Option<&Value>,
     has_error: bool,
-) -> Option<crate::pr::PrToolEvent> {
+) -> Vec<PrToolEvent> {
     if has_error {
-        return None;
+        return Vec::new();
     }
     if is_codex_shell_tool(tool_name) {
-        let normalized = extract_shell_command_args(tool_input)?;
-        return detect_pr_or_review_tool_call("shell", &normalized, tool_response, false);
+        let Some(normalized) = extract_shell_command_args(tool_input) else {
+            return Vec::new();
+        };
+        return detect_pr_or_review_tool_events("shell", &normalized, tool_response, false);
     }
     let empty = Value::Object(serde_json::Map::new());
     match tool_input {
-        Some(Value::String(raw)) => {
-            let parsed = serde_json::from_str::<Value>(raw).ok()?;
-            detect_pr_or_review_tool_call(tool_name, &parsed, tool_response, false)
-        }
-        Some(val) => detect_pr_or_review_tool_call(tool_name, val, tool_response, false),
-        None => detect_pr_or_review_tool_call(tool_name, &empty, tool_response, false),
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(parsed) => detect_pr_or_review_tool_events(tool_name, &parsed, tool_response, false),
+            Err(_) => Vec::new(),
+        },
+        Some(val) => detect_pr_or_review_tool_events(tool_name, val, tool_response, false),
+        None => detect_pr_or_review_tool_events(tool_name, &empty, tool_response, false),
     }
 }
 
-fn detect_codex_issue_event(
+fn detect_codex_issue_events(
     tool_name: &str,
     tool_input: Option<&Value>,
     tool_response: Option<&Value>,
     has_error: bool,
-) -> Option<crate::github::IssueToolEvent> {
+    default_repo: Option<&str>,
+) -> Vec<IssueToolEvent> {
     if has_error {
-        return None;
+        return Vec::new();
     }
     if is_codex_shell_tool(tool_name) {
-        let normalized = extract_shell_command_args(tool_input)?;
-        return detect_issue_tool_call("shell", Some(&normalized), tool_response, false);
+        let Some(normalized) = extract_shell_command_args(tool_input) else {
+            return Vec::new();
+        };
+        return detect_issue_tool_events_with_repo(
+            "shell",
+            Some(&normalized),
+            tool_response,
+            false,
+            default_repo,
+        );
     }
     match tool_input {
-        Some(Value::String(raw)) => {
-            let parsed = serde_json::from_str::<Value>(raw).ok()?;
-            detect_issue_tool_call(tool_name, Some(&parsed), tool_response, false)
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(parsed) => detect_issue_tool_events_with_repo(
+                tool_name,
+                Some(&parsed),
+                tool_response,
+                false,
+                default_repo,
+            ),
+            Err(_) => Vec::new(),
+        },
+        other => {
+            detect_issue_tool_events_with_repo(tool_name, other, tool_response, false, default_repo)
         }
-        other => detect_issue_tool_call(tool_name, other, tool_response, false),
     }
+}
+
+fn maybe_update_codex_milestone_cache(
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    tool_response: Option<&Value>,
+    has_error: bool,
+    state_dir: Option<&Path>,
+    default_repo: Option<&str>,
+) -> bool {
+    if has_error {
+        return false;
+    }
+    if is_codex_shell_tool(tool_name) {
+        let Some(normalized) = extract_shell_command_args(tool_input) else {
+            return false;
+        };
+        return maybe_update_milestone_cache_from_tool_call_with_repo(
+            "shell",
+            Some(&normalized),
+            tool_response,
+            false,
+            state_dir,
+            default_repo,
+        );
+    }
+    maybe_update_milestone_cache_from_tool_call_with_repo(
+        tool_name,
+        tool_input,
+        tool_response,
+        false,
+        state_dir,
+        default_repo,
+    )
+}
+
+fn maybe_update_codex_work_cache(
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    tool_response: Option<&Value>,
+    has_error: bool,
+    state_dir: Option<&Path>,
+    default_repo: Option<&str>,
+) -> bool {
+    if has_error {
+        return false;
+    }
+    if is_codex_shell_tool(tool_name) {
+        let Some(normalized) = extract_shell_command_args(tool_input) else {
+            return false;
+        };
+        return maybe_update_work_cache_from_tool_call_with_repo(
+            "shell",
+            Some(&normalized),
+            tool_response,
+            false,
+            state_dir,
+            default_repo,
+        );
+    }
+    maybe_update_work_cache_from_tool_call_with_repo(
+        tool_name,
+        tool_input,
+        tool_response,
+        false,
+        state_dir,
+        default_repo,
+    )
 }
 
 fn detect_codex_swarm_event(
@@ -535,6 +573,20 @@ fn detect_codex_swarm_event(
     }
 }
 
+fn read_only_codex_harness_classification(signal: &str) -> Classification {
+    Classification {
+        intent: "read_only".to_string(),
+        category: "research".to_string(),
+        read_only: true,
+        should_swarm: false,
+        should_boulder: false,
+        ultrawork: false,
+        estimated_slices: 0,
+        signals: vec![signal.to_string()],
+        confidence: 1.0,
+    }
+}
+
 pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> Value {
     let Some(sid) = extract_session_id(payload) else {
         return json!({});
@@ -549,10 +601,13 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
     if status != LoadStatus::Ok {
         return json!({});
     }
-    let has_dirty = state
-        .dirty_files
-        .iter()
-        .any(|p| !p.trim().is_empty() && !cfg.is_path_ignored(p));
+    let cwd = extract_cwd(payload);
+    let has_dirty = state.dirty_files.iter().any(|p| {
+        let t = p.trim();
+        !t.is_empty()
+            && !cfg.is_path_ignored(t)
+            && !is_ephemeral_or_external_edit_path(t, None, &state.workspace_paths, cwd)
+    });
     let has_pending = state.checklist.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
@@ -562,7 +617,7 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
     }
     context_output(
         "SessionStart",
-        format_session_summary(&state, &state.workspace_paths, extract_cwd(payload)),
+        format_session_summary(&state, None, &state.workspace_paths, cwd),
     )
 }
 
@@ -588,7 +643,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     let turn_key = make_codex_turn_key(payload, &effective_prompt);
     let store = BoulderStore::new(state_dir);
 
-    let (classification, paused, effective_ws, cfg) = {
+    let (classification, state_snapshot, effective_ws, cfg, state_repo, routing_input) = {
         let Some(_lock) = store.lock_for(sid) else {
             return json!({});
         };
@@ -612,7 +667,6 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             return json!({});
         }
 
-        let classification = classify_effective_prompt(&effective_prompt);
         state.continuation_count = 0;
         state.pending_continuation = false;
         state.edited_this_turn.clear();
@@ -620,34 +674,154 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_prompt);
         state.last_user_input_hash = fingerprint_turn_input(&effective_prompt);
-        state.turn_intent = classification.intent.clone();
-        state.turn_read_only = classification.read_only;
-
         if let Some(dir) = cwd {
             state.workspace_paths = vec![dir.to_string()];
         }
 
-        let mut should_save =
-            status == LoadStatus::Ok || classification.should_boulder || classification.read_only;
-        if classification.should_boulder {
-            state.active = true;
-            state.mode = classification.intent.clone();
-            if state.goal.trim().is_empty() {
-                state.goal = truncate_chars(effective_prompt.trim(), 200);
+        let notification = detect_harness_notification(&effective_prompt);
+        let (classification, should_save, routing_input) = match notification {
+            Some(HarnessNotification::PrMerged { number, url, repo }) => {
+                apply_pr_event(&mut state.pr, &PrToolEvent::PrMerged { number, url, repo });
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                let has_pending = state.checklist.iter().any(|i| !i.done);
+                let has_dirty = state.dirty_files.iter().any(|p| {
+                    let t = p.trim();
+                    !t.is_empty()
+                        && !cfg.is_path_ignored(t)
+                        && !is_ephemeral_or_external_edit_path(t, None, &eff_ws, cwd)
+                });
+                if !has_pending && !has_dirty && state.swarm.unlanded_done_workers().is_empty() {
+                    state.active = false;
+                }
+                (
+                    read_only_codex_harness_classification("harness_pr_merged"),
+                    true,
+                    effective_prompt.clone(),
+                )
             }
-            should_save = true;
-        }
+            Some(HarnessNotification::PrClosed { number, url, repo }) => {
+                apply_pr_event(&mut state.pr, &PrToolEvent::PrClosed { number, url, repo });
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_codex_harness_classification("harness_pr_closed"),
+                    true,
+                    effective_prompt.clone(),
+                )
+            }
+            Some(HarnessNotification::PrUpdate { has_failure, .. }) => {
+                if !has_failure {
+                    state.turn_read_only = true;
+                    state.turn_intent = "read_only".to_string();
+                    (
+                        read_only_codex_harness_classification("harness_pr_update"),
+                        true,
+                        effective_prompt.clone(),
+                    )
+                } else {
+                    let c = Classification {
+                        intent: "single".to_string(),
+                        category: "ops".to_string(),
+                        read_only: false,
+                        should_swarm: false,
+                        should_boulder: false,
+                        ultrawork: false,
+                        estimated_slices: 1,
+                        signals: vec!["harness_pr_update_failure".to_string()],
+                        confidence: 0.9,
+                    };
+                    state.turn_intent = c.intent.clone();
+                    state.turn_read_only = false;
+                    (c, status == LoadStatus::Ok, effective_prompt.clone())
+                }
+            }
+            Some(HarnessNotification::SessionResume) => {
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_codex_harness_classification("harness_session_resume"),
+                    true,
+                    effective_prompt.clone(),
+                )
+            }
+            Some(HarnessNotification::DelegatedTaskUpdate { task_id, status: st }) => {
+                apply_swarm_event_with_workspaces(
+                    &mut state.swarm,
+                    SwarmToolEvent::DelegateUpdated {
+                        task_id,
+                        status: st,
+                    },
+                    &eff_ws,
+                    cwd,
+                );
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_codex_harness_classification("harness_delegate_update"),
+                    true,
+                    effective_prompt.clone(),
+                )
+            }
+            Some(HarnessNotification::InterThreadMessage { body }) => {
+                let c = classify_effective_prompt(&body);
+                state.turn_intent = c.intent.clone();
+                state.turn_read_only = c.read_only;
+                let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
+                if c.should_boulder {
+                    state.active = true;
+                    state.mode = c.intent.clone();
+                    if state.goal.trim().is_empty() {
+                        state.goal = truncate_chars(body.trim(), 200);
+                    }
+                    save = true;
+                }
+                (c, save, body)
+            }
+            None => {
+                let c = classify_effective_prompt(&effective_prompt);
+                state.turn_intent = c.intent.clone();
+                state.turn_read_only = c.read_only;
+                let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
+                if c.should_boulder {
+                    state.active = true;
+                    state.mode = c.intent.clone();
+                    if state.goal.trim().is_empty() {
+                        state.goal = truncate_chars(effective_prompt.trim(), 200);
+                    }
+                    save = true;
+                }
+                (c, save, effective_prompt.clone())
+            }
+        };
 
         if should_save {
             let _ = store.save(&mut state);
         }
-        (classification, state.paused, eff_ws, cfg)
+        let state_repo = if !state.pr.repo.trim().is_empty() {
+            Some(state.pr.repo.trim().to_string())
+        } else {
+            state
+                .issues
+                .linked
+                .iter()
+                .find(|i| !i.repo.trim().is_empty())
+                .map(|i| i.repo.trim().to_string())
+        };
+        (
+            classification,
+            state,
+            eff_ws,
+            cfg,
+            state_repo,
+            routing_input,
+        )
     };
 
     record_turn_debounce(None, sid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || paused {
+    if classification.read_only || state_snapshot.paused {
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::PreInvocation]);
         return json!({});
     }
@@ -656,12 +830,42 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     } else {
         None
     };
+    let milestone_hint = build_milestone_directive_hint(
+        &cfg,
+        state_repo.as_deref(),
+        &effective_ws,
+        cwd,
+        state_dir,
+    );
+    let duplicate_hint = build_duplicate_directive_hint(
+        &cfg,
+        &routing_input,
+        state_repo.as_deref(),
+        &state_snapshot,
+        &effective_ws,
+        cwd,
+        state_dir,
+    );
     let directive = if classification.intent == "single" {
-        template_hint
+        let mut parts = Vec::new();
+        if let Some(hint) = template_hint {
+            parts.push(hint);
+        }
+        if let Some(ms) = milestone_hint {
+            parts.push(ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            parts.push(dup);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
     } else {
         let routing_plan = crate::routing::resolve_routing(
             &classification.category,
-            &effective_prompt,
+            &routing_input,
             &cfg.routing,
             state_dir,
         );
@@ -669,6 +873,14 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
+        }
+        if let Some(ms) = milestone_hint {
+            text.push(' ');
+            text.push_str(&ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            text.push(' ');
+            text.push_str(&dup);
         }
         Some(text)
     };
@@ -696,17 +908,19 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         return json!({});
     }
     let tool_input = payload.get("tool_input");
-    let (has_error, error_str) = detect_codex_tool_error(payload);
+    let tool_response = extract_codex_tool_response(payload);
+    let (has_error, error_str) = detect_codex_tool_error(payload, is_codex_shell_tool(tool_name));
     let cwd = extract_cwd(payload);
     let store = BoulderStore::new(state_dir);
-    let cfg = if let Some(dir) = cwd {
-        load_project_config(&[], Some(dir))
+    let (cfg, effective_ws) = if let Some(dir) = cwd {
+        (load_project_config(&[], Some(dir)), vec![dir.to_string()])
     } else {
         let (st, st_status) = store.load(sid);
         if st_status == LoadStatus::Ok && !st.workspace_paths.is_empty() {
-            load_project_config(&st.workspace_paths, None)
+            let c = load_project_config(&st.workspace_paths, None);
+            (c, st.workspace_paths)
         } else {
-            ProjectConfig::default()
+            (ProjectConfig::default(), Vec::new())
         }
     };
     if cfg.disabled {
@@ -719,7 +933,10 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         if !has_error {
             let paths: Vec<String> = extract_codex_edited_paths(tool_name, tool_input)
                 .into_iter()
-                .filter(|p| !cfg.is_path_ignored(p))
+                .filter(|p| {
+                    !cfg.is_path_ignored(p)
+                        && !is_ephemeral_or_external_edit_path(p, None, &effective_ws, cwd)
+                })
                 .collect();
             if !paths.is_empty() {
                 let ws_vec = cwd.map(|d| vec![d.to_string()]);
@@ -754,11 +971,7 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         }
     }
 
-    let tool_response = payload
-        .get("toolResult")
-        .or_else(|| payload.get("tool_response"))
-        .or_else(|| payload.get("result"))
-        .or_else(|| payload.get("response"));
+    let default_repo = detect_repo_from_git_config(&effective_ws, cwd);
     let _ = crate::routing::maybe_update_catalog_from_tool_call(
         tool_name,
         tool_input,
@@ -766,17 +979,40 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         has_error,
         state_dir,
     );
-    let pr_event = detect_codex_pr_event(tool_name, tool_input, tool_response, has_error);
-    let issue_event = detect_codex_issue_event(tool_name, tool_input, tool_response, has_error);
+    let _ = maybe_update_codex_milestone_cache(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let _ = maybe_update_codex_work_cache(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let pr_events = detect_codex_pr_events(tool_name, tool_input, tool_response, has_error);
+    let issue_events = detect_codex_issue_events(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        default_repo.as_deref(),
+    );
     let swarm_event = detect_codex_swarm_event(tool_name, tool_input, tool_response, has_error);
-    if pr_event.is_some() || issue_event.is_some() || swarm_event.is_some() {
+    if !pr_events.is_empty() || !issue_events.is_empty() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(sid) {
             let (mut state, status) = store.load(sid);
             if status != LoadStatus::Corrupt {
-                if let Some(ev) = pr_event {
-                    apply_pr_event(&mut state.pr, &ev);
+                for ev in &pr_events {
+                    apply_pr_event(&mut state.pr, ev);
                 }
-                if let Some(ev) = issue_event {
+                for ev in issue_events {
+                    maybe_mirror_milestone_to_pr(&mut state.pr, &ev);
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
@@ -804,7 +1040,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     }
 
     let metrics = MetricsStore::new(state_dir);
-    let (has_err, _) = detect_codex_tool_error(payload);
+    let (has_err, _) = detect_codex_tool_error(payload, false);
     if has_err {
         metrics.record_many(&[
             MetricEvent::CodexEvent,
@@ -858,9 +1094,39 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         .dirty_files
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !cfg.is_path_ignored(s))
+        .filter(|s| {
+            !s.is_empty()
+                && !cfg.is_path_ignored(s)
+                && !is_ephemeral_or_external_edit_path(s, None, &state.workspace_paths, cwd)
+        })
         .collect();
-    if state.turn_read_only && dirty_files.is_empty() && !state.active {
+    let pending_items: Vec<&crate::state::ChecklistItem> =
+        state.checklist.iter().filter(|i| !i.done).collect();
+    let extra_reasons = collect_extra_stop_reasons(
+        &state,
+        &cfg,
+        None,
+        &state.workspace_paths,
+        cwd,
+        state_dir,
+        false,
+    );
+    let pr_reasons = if cfg.require_peer_review || cfg.require_pr_merged {
+        let pr_cfg = PrGateConfig {
+            require_peer_review: cfg.require_peer_review,
+            require_pr_merged: cfg.require_pr_merged,
+        };
+        evaluate_pr_gate(&state.pr, &pr_cfg)
+    } else {
+        Vec::new()
+    };
+
+    if state.turn_read_only
+        && dirty_files.is_empty()
+        && pending_items.is_empty()
+        && extra_reasons.is_empty()
+        && pr_reasons.is_empty()
+    {
         drop(_lock);
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::StopTotal]);
         return json!({});
@@ -896,9 +1162,6 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
-    let pending_items: Vec<&crate::state::ChecklistItem> =
-        state.checklist.iter().filter(|i| !i.done).collect();
-
     let mut reasons = Vec::new();
     if !dirty_files.is_empty() {
         reasons.push(format_dirty_files_reason(
@@ -920,20 +1183,8 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             truncate_chars(next_title, 80)
         ));
     }
-    reasons.extend(collect_extra_stop_reasons(
-        &state,
-        &cfg,
-        &state.workspace_paths,
-        cwd,
-        false,
-    ));
-    if cfg.require_peer_review || cfg.require_pr_merged {
-        let pr_cfg = PrGateConfig {
-            require_peer_review: cfg.require_peer_review,
-            require_pr_merged: cfg.require_pr_merged,
-        };
-        reasons.extend(evaluate_pr_gate(&state.pr, &pr_cfg));
-    }
+    reasons.extend(extra_reasons);
+    reasons.extend(pr_reasons);
 
     if reasons.is_empty() {
         let had_blockers = !state.active_blockers.is_empty()
@@ -1523,5 +1774,461 @@ mod tests {
         );
         assert!(!ctx.to_ascii_lowercase().contains("opencode"), "ctx: {}", ctx);
         assert!(!ctx.to_ascii_lowercase().contains("deepseek"), "ctx: {}", ctx);
+    }
+
+    #[test]
+    fn codex_defect1_and_defect2_error_and_ephemeral_filtering() {
+        let td = TestDir::new("codex-d1-d2");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let sid = "s-d12";
+
+        // Failed edit via tool_response.is_error=true not recorded.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "write_file",
+                "tool_input": {"file_path": format!("{}/src/a.rs", ws)},
+                "tool_response": {"is_error": true}
+            }),
+            Some(&state_dir),
+        );
+        assert!(BoulderStore::new(Some(&state_dir)).load(sid).0.dirty_files.is_empty());
+
+        // External /tmp/pr-body.md and brain path filtered out; in-workspace edit recorded.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "write_file",
+                "tool_input": {"file_path": "/tmp/pr-body.md"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "write_file",
+                "tool_input": {"file_path": "/var/data/antigravity-acp/brain/s1/plan.md"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert!(BoulderStore::new(Some(&state_dir)).load(sid).0.dirty_files.is_empty());
+
+        let inside = format!("{}/src/lib.rs", ws);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "write_file",
+                "tool_input": {"file_path": inside},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(BoulderStore::new(Some(&state_dir)).load(sid).0.dirty_files.len(), 1);
+
+        // Plain-text shell header error keeps dirty_files set.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "Command exited with code 1.\n\nCommand output:\nfail"
+            }),
+            Some(&state_dir),
+        );
+        let st_fail = BoulderStore::new(Some(&state_dir)).load(sid).0;
+        assert_eq!(st_fail.last_verification_ok, Some(false));
+        assert_eq!(st_fail.dirty_files.len(), 1);
+
+        // Code 0 with body containing "Command exited with code 1" clears dirty_files.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1"
+            }),
+            Some(&state_dir),
+        );
+        assert!(BoulderStore::new(Some(&state_dir)).load(sid).0.dirty_files.is_empty());
+
+        // Pre-existing external dirty files auto-heal in Stop and SessionStart.
+        let store = BoulderStore::new(Some(&state_dir));
+        store.record_edit("s-heal", &["/tmp/pr-body.md".to_string()], Some(&[ws.clone()]));
+        assert_eq!(
+            dispatch_codex_hook("SessionStart", &json!({"session_id": "s-heal", "cwd": ws}), Some(&state_dir)),
+            json!({})
+        );
+        assert_eq!(
+            dispatch_codex_hook("Stop", &json!({"session_id": "s-heal", "cwd": ws}), Some(&state_dir)),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn codex_defect5_notifications_guard4_and_milestones() {
+        let td = TestDir::new("codex-d5-ms");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"require_milestone": true, "inject_github_milestones": true}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+
+        // 1. PrMerged clears active boulder, updates state.pr, preserves goal.
+        let sid_m = "s-merged";
+        store
+            .init_boulder(sid_m, "Codex Goal", &[], "ultrawork", 3, &[ws.clone()])
+            .unwrap();
+        assert_eq!(
+            dispatch_codex_hook(
+                "UserPromptSubmit",
+                &json!({
+                    "session_id": sid_m,
+                    "cwd": ws,
+                    "prompt": "Pull request #8 (https://github.com/owner/repo/pull/8) was merged."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        let st_m = store.load(sid_m).0;
+        assert_eq!(st_m.pr.state, "MERGED");
+        assert_eq!(st_m.goal, "Codex Goal");
+        assert!(!st_m.active);
+        assert!(st_m.turn_read_only);
+
+        // 2. Active read-only Guard 4 exits cleanly when no blockers exist.
+        let sid_ro = "s-ro-active";
+        store
+            .init_boulder(sid_ro, "Active Goal", &[], "boulder", 3, &[ws.clone()])
+            .unwrap();
+        assert_eq!(
+            dispatch_codex_hook(
+                "UserPromptSubmit",
+                &json!({
+                    "session_id": sid_ro,
+                    "cwd": ws,
+                    "prompt": "Continue where you left off. Your last turn was cut short."
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        assert_eq!(
+            dispatch_codex_hook("Stop", &json!({"session_id": sid_ro, "cwd": ws}), Some(&state_dir)),
+            json!({})
+        );
+
+        // 3. Milestone cache update (array shell_command) + single prompt hint + PR mirror + Stop gate + SessionStart summary.
+        let sid_ms = "s-ms";
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid_ms,
+                "cwd": ws,
+                "tool_name": "shell_command",
+                "tool_input": {"command": ["bash", "-lc", "gh api repos/owner/repo/milestones"]},
+                "tool_response": {
+                    "exit_code": 0,
+                    "output": "[{\"number\": 5, \"title\": \"Release 5\", \"state\": \"open\", \"open_issues\": 1, \"closed_issues\": 0}]"
+                }
+            }),
+            Some(&state_dir),
+        );
+        let up = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid_ms,
+                "cwd": ws,
+                "prompt": "src/codex.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &up).is_empty());
+        let ctx = up["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ctx.contains("[milestone]"), "ctx: {}", ctx);
+        assert!(ctx.contains("#5"), "ctx: {}", ctx);
+
+        // Open PR #30 without milestone blocks Codex Stop.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid_ms,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr create --title fix --body ok"},
+                "tool_response": {"exit_code": 0, "output": "https://github.com/owner/repo/pull/30"}
+            }),
+            Some(&state_dir),
+        );
+        let stop_blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid_ms, "cwd": ws}),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_blk["decision"], "block");
+        assert!(stop_blk["reason"].as_str().unwrap().contains("milestone required"));
+
+        // Assign milestone via gh api -> mirrors into state.pr -> SessionStart shows milestone=#5 & Stop passes.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid_ms,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh api -X PATCH repos/owner/repo/issues/30 -F milestone=5"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid_ms).0.pr.milestone_number, Some(5));
+
+        let (mut st_act, _) = store.load(sid_ms);
+        st_act.active = true;
+        store.save(&mut st_act).unwrap();
+        let ss = dispatch_codex_hook(
+            "SessionStart",
+            &json!({"session_id": sid_ms, "cwd": ws}),
+            Some(&state_dir),
+        );
+        assert!(ss["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("milestone=#5"));
+
+        assert_eq!(
+            dispatch_codex_hook("Stop", &json!({"session_id": sid_ms, "cwd": ws}), Some(&state_dir)),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn codex_auto_enforce_unnumbered_non_mirror_and_header_prefixed_cache() {
+        let td = TestDir::new("codex-ms-auto");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        // Intentionally NO `.agentworkflow.json` to verify auto-enforce!
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let sid = "s-auto";
+
+        // 1. Header-prefixed `Output:\n[...]` passive cache update with `{owner}/{repo}` placeholder.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh api repos/{owner}/{repo}/milestones?state=open"},
+                "tool_response": "Command exited with code 0.\nOutput:\n[{\"number\": 9, \"title\": \"M9\", \"state\": \"open\", \"open_issues\": 1, \"closed_issues\": 0}]"
+            }),
+            Some(&state_dir),
+        );
+        let cache = crate::github::MilestoneCacheStore::new(Some(&state_dir))
+            .load()
+            .unwrap();
+        assert!(cache.find_repo("owner/repo").unwrap().has_open_milestones());
+
+        // 2. Open PR without milestone + unnumbered issue with milestone -> unnumbered issue MUST NOT mirror onto PR!
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "pull_request_create",
+                "tool_input": {"title": "feat: codex"},
+                "tool_response": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "create_issue",
+                "tool_input": {"title": "unnumbered issue", "milestone": 9},
+                "tool_response": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(
+            BoulderStore::new(Some(&state_dir)).load(sid).0.pr.milestone_number,
+            None
+        );
+
+        // 3. Auto-enforce blocks Codex Stop without `.agentworkflow.json`!
+        let stop_blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws}),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_blk["decision"], "block");
+        assert!(stop_blk["reason"].as_str().unwrap().contains("milestone required"));
+    }
+
+    #[test]
+    fn codex_duplicate_directive_work_cache_and_stop_gate_ack_flow() {
+        let td = TestDir::new("codex-dup");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let sid = "s-codex-dup";
+
+        // 1. Cold cache + issue creation intent emits `[github-dup]` cold hint.
+        let cold = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": "s-codex-cold",
+                "cwd": ws,
+                "prompt": "새 이슈 생성해줘: 중복 감지"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &cold).is_empty());
+        let cold_ctx = cold["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            cold_ctx.contains("[github-dup] work cache missing for owner/repo"),
+            "cold_ctx: {}",
+            cold_ctx
+        );
+
+        // 2. Passive PostToolUse work-cache update via Codex array `shell_command`.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "shell_command",
+                "tool_input": {"command": ["bash", "-lc", "gh issue list --json number,title,state"]},
+                "tool_response": {
+                    "exit_code": 0,
+                    "output": "[{\"number\": 14, \"title\": \"Codex duplicate work detection integration\", \"state\": \"OPEN\"}]"
+                }
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "shell_command",
+                "tool_input": {"command": ["bash", "-lc", "gh pr list --json number,title,state,body,files"]},
+                "tool_response": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 88, \"title\": \"feat(codex): handle #14\", \"state\": \"OPEN\", \"body\": \"Closes #14\", \"files\": [{\"path\": \"src/codex.rs\"}, {\"path\": \"src/hooks.rs\"}]}]"
+            }),
+            Some(&state_dir),
+        );
+        let work_cache = crate::dup::GithubWorkCacheStore::new(Some(&state_dir))
+            .load()
+            .unwrap();
+        let snap = work_cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 1);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].number, 88);
+
+        // 3. Codex UserPromptSubmit injects `[github-dup]` hint when prompt overlaps cached work.
+        let up = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "prompt": "#14 Codex duplicate work detection integration 구현해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &up).is_empty());
+        let ctx = up["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("[github-dup]"), "ctx: {}", ctx);
+        assert!(ctx.contains("PR#88(work-collision)"), "ctx: {}", ctx);
+        assert!(ctx.contains("#14(dup-issue)"), "ctx: {}", ctx);
+
+        // 4. Codex Stop blocks when linked issue #14 collides with open PR #88.
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut st, _) = store.load(sid);
+        st.issues.linked.push(crate::github::LinkedIssue {
+            number: 14,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/14".to_string(),
+            title: "Codex duplicate work detection integration".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st).unwrap();
+
+        let blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("Stop", &blk).is_empty());
+        assert_eq!(blk["decision"], "block");
+        let reason = blk["reason"].as_str().unwrap();
+        assert!(reason.contains("open PR #88"), "reason: {}", reason);
+
+        // 5. Acknowledging PR #88 unblocks Codex Stop cleanly.
+        let (mut st_ack, _) = store.load(sid);
+        st_ack.issues.acked_duplicate_numbers.push(88);
+        st_ack.continuation_count = 0;
+        store.save(&mut st_ack).unwrap();
+
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
     }
 }

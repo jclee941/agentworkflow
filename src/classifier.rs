@@ -200,6 +200,7 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "작성",
         "추가",
         "생성",
+        "등록",
         "삭제",
         "리팩터",
         "리팩토링",
@@ -255,6 +256,10 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "run test",
         "run tests",
         "rewrite",
+        "file issue",
+        "file an issue",
+        "open pr",
+        "open a pr",
     ];
     compact == "ㅇㅇ"
         || contains_any_compact(compact, KO_TERMS)
@@ -919,6 +924,172 @@ pub fn classify_prompt(text: &str) -> Classification {
     classify_effective_prompt(&effective)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessNotification {
+    PrMerged {
+        number: Option<u64>,
+        url: Option<String>,
+        repo: Option<String>,
+    },
+    PrClosed {
+        number: Option<u64>,
+        url: Option<String>,
+        repo: Option<String>,
+    },
+    PrUpdate {
+        number: Option<u64>,
+        url: Option<String>,
+        has_failure: bool,
+    },
+    SessionResume,
+    DelegatedTaskUpdate {
+        task_id: String,
+        status: String,
+    },
+    InterThreadMessage {
+        body: String,
+    },
+}
+
+fn parse_leading_positive_u64(s: &str) -> Option<u64> {
+    let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    s[..digits_len].parse::<u64>().ok().filter(|&n| n >= 1)
+}
+
+fn extract_first_http_url(text: &str) -> Option<String> {
+    let https_idx = text.find("https://");
+    let http_idx = text.find("http://");
+    let start = match (https_idx, http_idx) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+        .unwrap_or(tail.len());
+    let cleaned = tail[..end].trim_end_matches(['.', ',', ';']);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(crate::state::truncate_chars(cleaned, 512))
+    }
+}
+
+fn extract_inter_thread_body(trimmed: &str) -> Option<String> {
+    if let Some(bracket_idx) = trimmed.find(']') {
+        let after_bracket = &trimmed[bracket_idx + 1..];
+        if let Some(nl_rel) = after_bracket.find('\n') {
+            let before_nl = after_bracket[..nl_rel].trim_end_matches('\r').trim();
+            if before_nl.is_empty() {
+                let body = after_bracket[nl_rel + 1..].trim();
+                return (!body.is_empty()).then(|| body.to_string());
+            }
+        }
+    }
+    if let Some((_, after_blank)) = trimmed
+        .split_once("\r\n\r\n")
+        .or_else(|| trimmed.split_once("\n\n"))
+    {
+        let body = after_blank.trim();
+        return (!body.is_empty()).then(|| body.to_string());
+    }
+    if let Some(bracket_idx) = trimmed.find(']') {
+        let after_bracket = &trimmed[bracket_idx + 1..];
+        if let Some(nl_rel) = after_bracket.find('\n') {
+            let body = after_bracket[nl_rel + 1..].trim();
+            return (!body.is_empty()).then(|| body.to_string());
+        }
+    }
+    None
+}
+
+/// Detect structured harness notifications (PR lifecycle, session resume, delegated tasks, inter-thread messages).
+pub fn detect_harness_notification(effective_prompt: &str) -> Option<HarnessNotification> {
+    let trimmed = effective_prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let first_line = trimmed.lines().next().unwrap_or("");
+
+    if let Some(rest) = first_line.strip_prefix("Pull request #") {
+        let prefix_num = parse_leading_positive_u64(rest);
+        let url = extract_first_http_url(rest);
+        let number = url
+            .as_deref()
+            .and_then(crate::pr::parse_pr_number)
+            .or(prefix_num);
+        let repo = url.as_deref().and_then(crate::pr::parse_pr_repo);
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.contains(" was merged") {
+            return Some(HarnessNotification::PrMerged { number, url, repo });
+        }
+        if rest_lower.contains(" was closed") {
+            return Some(HarnessNotification::PrClosed { number, url, repo });
+        }
+        return None;
+    }
+
+    if let Some(rest) = first_line.strip_prefix("Update on pull request #") {
+        let prefix_num = parse_leading_positive_u64(rest);
+        let url = extract_first_http_url(rest);
+        let number = url
+            .as_deref()
+            .and_then(crate::pr::parse_pr_number)
+            .or(prefix_num);
+        let lower = trimmed.to_ascii_lowercase();
+        let has_failure = lower.contains("checks failed")
+            || lower.contains("check failed")
+            || lower.contains("review requested changes");
+        return Some(HarnessNotification::PrUpdate {
+            number,
+            url,
+            has_failure,
+        });
+    }
+
+    if trimmed.starts_with("Continue where you left off. Your last turn was cut short") {
+        return Some(HarnessNotification::SessionResume);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Delegated task ") {
+        let rest_trimmed = rest.trim_start();
+        let (raw_id, after_id) = match rest_trimmed.find(char::is_whitespace) {
+            Some(idx) => (&rest_trimmed[..idx], rest_trimmed[idx..].trim()),
+            None => return None,
+        };
+        let task_id = raw_id.trim_end_matches([':', ',', '.', ';', '!', '?']);
+        if task_id.is_empty() || !task_id.chars().any(|c| c.is_alphanumeric()) {
+            return None;
+        }
+        let status_line = after_id.lines().next().unwrap_or("").to_ascii_lowercase();
+        let status = status_line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find_map(|word| match word {
+                "completed" | "finished" => Some("completed"),
+                "failed" | "error" => Some("failed"),
+                "cancelled" | "canceled" => Some("cancelled"),
+                _ => None,
+            })?;
+        return Some(HarnessNotification::DelegatedTaskUpdate {
+            task_id: task_id.to_string(),
+            status: status.to_string(),
+        });
+    }
+
+    if trimmed.starts_with("[T3 Code: the agent in T3 thread ") {
+        let body = extract_inter_thread_body(trimmed)?;
+        return Some(HarnessNotification::InterThreadMessage { body });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1210,5 +1381,220 @@ mod tests {
 
         let empty_ur = "<t3_code_instructions>chart</t3_code_instructions><user_request>   </user_request>";
         assert_eq!(extract_effective_user_prompt(empty_ur), "");
+    }
+
+    #[test]
+    fn detect_harness_notification_all_variants_and_non_notifications() {
+        // 1. PrMerged (with url + parens, and without parens/url)
+        assert_eq!(
+            detect_harness_notification(
+                "Pull request #42 (https://github.com/owner/repo/pull/42) was merged"
+            ),
+            Some(HarnessNotification::PrMerged {
+                number: Some(42),
+                url: Some("https://github.com/owner/repo/pull/42".to_string()),
+                repo: Some("owner/repo".to_string()),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Pull request #77 was merged."),
+            Some(HarnessNotification::PrMerged {
+                number: Some(77),
+                url: None,
+                repo: None,
+            })
+        );
+        // Long URL is truncated safely on UTF-8 boundary to 512 chars.
+        let long_url = format!(
+            "https://github.com/owner/repo/pull/99?note={}",
+            "가".repeat(600)
+        );
+        match detect_harness_notification(&format!("Pull request #99 ({}) was merged", long_url)) {
+            Some(HarnessNotification::PrMerged {
+                number: Some(99),
+                url: Some(u),
+                repo: Some(r),
+            }) => {
+                assert_eq!(u.chars().count(), 512);
+                assert_eq!(r, "owner/repo");
+            }
+            other => panic!("unexpected PrMerged: {:?}", other),
+        }
+
+        // 2. PrClosed
+        assert_eq!(
+            detect_harness_notification(
+                "Pull request #18 (https://github.com/owner/repo/pull/18) was closed"
+            ),
+            Some(HarnessNotification::PrClosed {
+                number: Some(18),
+                url: Some("https://github.com/owner/repo/pull/18".to_string()),
+                repo: Some("owner/repo".to_string()),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Pull request #19 was closed"),
+            Some(HarnessNotification::PrClosed {
+                number: Some(19),
+                url: None,
+                repo: None,
+            })
+        );
+
+        // 3. PrUpdate (failure vs non-failure)
+        assert_eq!(
+            detect_harness_notification(
+                "Update on pull request #12 (https://github.com/owner/repo/pull/12): CI checks failed"
+            ),
+            Some(HarnessNotification::PrUpdate {
+                number: Some(12),
+                url: Some("https://github.com/owner/repo/pull/12".to_string()),
+                has_failure: true,
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Update on pull request #13\nBuild check failed on linux"),
+            Some(HarnessNotification::PrUpdate {
+                number: Some(13),
+                url: None,
+                has_failure: true,
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "Update on pull request #14 (https://github.com/owner/repo/pull/14): Review requested changes"
+            ),
+            Some(HarnessNotification::PrUpdate {
+                number: Some(14),
+                url: Some("https://github.com/owner/repo/pull/14".to_string()),
+                has_failure: true,
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "Update on pull request #15 (https://github.com/owner/repo/pull/15): New review comment"
+            ),
+            Some(HarnessNotification::PrUpdate {
+                number: Some(15),
+                url: Some("https://github.com/owner/repo/pull/15".to_string()),
+                has_failure: false,
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "Update on pull request #16 (https://github.com/owner/repo/pull/16): All checks passed"
+            ),
+            Some(HarnessNotification::PrUpdate {
+                number: Some(16),
+                url: Some("https://github.com/owner/repo/pull/16".to_string()),
+                has_failure: false,
+            })
+        );
+
+        // 4. SessionResume
+        assert_eq!(
+            detect_harness_notification(
+                "Continue where you left off. Your last turn was cut short."
+            ),
+            Some(HarnessNotification::SessionResume)
+        );
+
+        // 5. DelegatedTaskUpdate
+        assert_eq!(
+            detect_harness_notification("Delegated task task-123: finished."),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "task-123".to_string(),
+                status: "completed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Delegated task worker_1, completed"),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "worker_1".to_string(),
+                status: "completed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Delegated task worker-2 failed with exit code 1"),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "worker-2".to_string(),
+                status: "failed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Delegated task worker-3. error"),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "worker-3".to_string(),
+                status: "failed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Delegated task worker-4 was canceled"),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "worker-4".to_string(),
+                status: "cancelled".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification("Delegated task worker-5 cancelled"),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "worker-5".to_string(),
+                status: "cancelled".to_string(),
+            })
+        );
+        // Missing/invalid ID or non-terminal status -> None
+        assert_eq!(detect_harness_notification("Delegated task : completed"), None);
+        assert_eq!(detect_harness_notification("Delegated task task-9 running"), None);
+        assert_eq!(detect_harness_notification("Delegated task task-9"), None);
+
+        // 6. InterThreadMessage
+        assert_eq!(
+            detect_harness_notification(
+                "[T3 Code: the agent in T3 thread \"worker-1\" sent a message]\n\nPlease review the patch."
+            ),
+            Some(HarnessNotification::InterThreadMessage {
+                body: "Please review the patch.".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "[T3 Code: the agent in T3 thread \"worker-2\" sent a message]\nFirst line\n\nSecond paragraph"
+            ),
+            Some(HarnessNotification::InterThreadMessage {
+                body: "First line\n\nSecond paragraph".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "[T3 Code: the agent in T3 thread \"worker-3\"]:\n\nOnly after blank line"
+            ),
+            Some(HarnessNotification::InterThreadMessage {
+                body: "Only after blank line".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                "[T3 Code: the agent in T3 thread \"worker-4\"]\n   \n  "
+            ),
+            None
+        );
+
+        // Non-notification normal prompts -> None
+        for normal in [
+            "",
+            "   ",
+            "src/classifier.rs 수정해줘",
+            "Why was Pull request #42 merged?",
+            "Explain what 'Continue where you left off. Your last turn was cut short' means",
+            "Pull request #42 was opened",
+            "Delegated task status check 해줘",
+        ] {
+            assert_eq!(
+                detect_harness_notification(normal),
+                None,
+                "prompt: {}",
+                normal
+            );
+        }
     }
 }

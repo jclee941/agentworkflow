@@ -3097,3 +3097,1508 @@ fn native_swarm_default_and_legacy_review_keys_e2e() {
     assert_eq!(ref_val["resolved"]["review"]["provider"], "gemini");
     assert_eq!(ref_val["catalog"]["providers"][0]["available"], false);
 }
+
+#[test]
+fn observed_defects_end_to_end_hooks_and_ttl_clear() {
+    let td = TempDir::new("defects-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("ws");
+    let art_dir = td.0.join("artifacts");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::create_dir_all(&art_dir).unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let art = art_dir.to_string_lossy().into_owned();
+
+    // 1. Ephemeral scratch/brain and out-of-workspace edits are ignored on PostToolUse and Stop.
+    let scratch_file = art_dir.join("scratch").join("pr-body.md");
+    let ext_file = td.0.join("outside.txt");
+    for ignored in [&scratch_file, &ext_file] {
+        let out = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "artifactDirectoryPath": art,
+                    "toolCall": {"name": "write_file", "args": {"Path": ignored.to_string_lossy()}}
+                })
+                .to_string(),
+            ),
+        );
+        assert!(out.status.success());
+    }
+    let st_after_ign: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(
+        st_after_ign["state"]["dirty_files"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ephemeral/external edits must not dirty state: {}",
+        st_after_ign
+    );
+
+    // 2. Real workspace edit dirties state; non-zero toolResult exit code MUST NOT clear it.
+    let real_file = ws_dir.join("src").join("app.ts");
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-def",
+                "workspacePaths": [ws],
+                "artifactDirectoryPath": art,
+                "toolCall": {"name": "edit_file", "args": {"Path": real_file.to_string_lossy()}}
+            })
+            .to_string(),
+        ),
+    );
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-def",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                "toolResult": "Command exited with code 5.\n\nCommand output:\nNO TESTS RAN\n"
+            })
+            .to_string(),
+        ),
+    );
+    let st_after_fail: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_after_fail["state"]["dirty_files"].as_array().unwrap().len(), 1);
+    assert_eq!(st_after_fail["state"]["last_verification_ok"], false);
+
+    // 3. Expanded verifiers + set -e multi-clause commands clear dirty_files.
+    for cmd in [
+        "bun test",
+        "uv run pytest -q",
+        "make ci-typecheck",
+        "helm lint chart/",
+        "set -euo pipefail\ncargo test\ngit status",
+    ] {
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "edit_file", "args": {"Path": real_file.to_string_lossy()}}
+                })
+                .to_string(),
+            ),
+        );
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    "toolResult": "Command exited with code 0.\n"
+                })
+                .to_string(),
+            ),
+        );
+        let st_ok: Value = serde_json::from_slice(
+            &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+        )
+        .unwrap();
+        assert!(
+            st_ok["state"]["dirty_files"].as_array().unwrap().is_empty(),
+            "command should clear dirty_files: {}",
+            cmd
+        );
+    }
+
+    // 4. T3 PR merged notification transitions PR state to MERGED, keeps goal clean, allows Stop with fullyIdle=false.
+    let _ = run_bin(
+        &[
+            "init",
+            "-c",
+            "c-merge",
+            "-g",
+            "Original Task",
+            "--mode",
+            "auto_swarm",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    let _ = run_bin(
+        &[
+            "pr",
+            "set",
+            "-c",
+            "c-merge",
+            "--url",
+            "https://github.com/owner/repo/pull/42",
+            "--state",
+            "OPEN",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    let pre_merge = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-merge",
+                "workspacePaths": [ws],
+                "artifactDirectoryPath": art,
+                "invocationNum": 0,
+                "initialNumSteps": 10,
+                "lastUserInput": "Pull request #42 (https://github.com/owner/repo/pull/42) was merged into main by owner as abc1234, so T3 Code stopped watching it."
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&pre_merge.stdout).unwrap(), json!({}));
+    let st_merge: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-merge", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_merge["state"]["goal"], "Original Task");
+    assert_eq!(st_merge["state"]["pr"]["state"], "MERGED");
+    let stop_merge = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-merge",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_merge.stdout).unwrap(), json!({}));
+
+    // 5. Swarm landing via set -e multi-clause, git push, and commit range A..B; pure-digit ref rejected.
+    for payload in [
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": "w-alpha",
+                    "workspace": "share",
+                    "brief": "ONLY touch: src/alpha.rs\nRead AGENTS.md before editing."
+                }
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": "w-beta",
+                    "workspace": "share",
+                    "brief": "ONLY touch: src/beta.rs\nRead AGENTS.md before editing."
+                }
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {"name": "read_board", "args": {"since": 0}},
+            "toolResult": {
+                "messages": [
+                    {"seq": 1, "agent": "w-alpha", "text": "@coordinator [done] abcdef1 run 51726539014"},
+                    {"seq": 2, "agent": "w-beta", "text": "@coordinator [done] 1234abcd finished"}
+                ]
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "set -euo pipefail\ngit cherry-pick deadbee..abcdef1\ngit push origin swarm-w-beta:main"}
+            },
+            "toolResult": "Command exited with code 0.\n"
+        }),
+    ] {
+        let out = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(&payload.to_string()),
+        );
+        assert!(out.status.success());
+    }
+    let sw_st: Value = serde_json::from_slice(
+        &run_bin(&["swarm", "status", "-c", "c-sw", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(sw_st["swarm"]["overlap_warnings"].as_array().unwrap().is_empty());
+    let workers = sw_st["swarm"]["workers"].as_array().unwrap();
+    let alpha = workers.iter().find(|w| w["name"] == "w-alpha").unwrap();
+    let beta = workers.iter().find(|w| w["name"] == "w-beta").unwrap();
+    assert_eq!(alpha["commit_refs"], json!(["abcdef1"]));
+    assert_eq!(alpha["landed"], true);
+    assert_eq!(beta["landed"], true);
+
+    // 6. `clear --older-than` prunes old non-paused state while preserving recent and paused states.
+    fs::create_dir_all(&state_dir).unwrap();
+    let old_ts = 1_000_000.0;
+    for (id, updated_at, paused) in [("old-ok", old_ts, false), ("old-paused", old_ts, true)] {
+        let path = state_dir.join(format!("{}.json", id));
+        fs::write(
+            &path,
+            json!({
+                "schema_version": 1,
+                "conversation_id": id,
+                "workspace_paths": [],
+                "goal": "g",
+                "mode": "idle",
+                "active": false,
+                "checklist": [],
+                "dirty_files": [],
+                "paused": paused,
+                "updated_at": updated_at
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let clr = run_bin(
+        &["clear", "--older-than", "30"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(clr.status.success(), "{}", String::from_utf8_lossy(&clr.stderr));
+    assert!(!state_dir.join("old-ok.json").exists());
+    assert!(state_dir.join("old-paused.json").exists());
+    assert!(state_dir.join("c-def.json").exists());
+}
+
+#[test]
+fn github_milestone_end_to_end_cli_hooks_and_gate() {
+    let td = TempDir::new("milestone-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(
+        ws_dir.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join(".agentworkflow.json"),
+        json!({
+            "require_milestone": true,
+            "inject_github_milestones": true,
+            "milestone_exclude_issues": [99]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+
+    // Mock `gh` script (zero network).
+    let fake_gh = td.0.join("fake-gh");
+    fs::write(
+        &fake_gh,
+        r#"#!/bin/sh
+case "$*" in
+  *"/milestones?"*)
+    printf '[{"number":1,"title":"M1: Quality","state":"open","due_on":"2020-01-01T00:00:00Z","open_issues":2,"closed_issues":1,"description":"track 1"},{"number":2,"title":"M2: Done","state":"open","due_on":"2099-01-01T00:00:00Z","open_issues":0,"closed_issues":3,"description":"track 2"}]'
+    ;;
+  *"/issues?"*)
+    printf '[{"number":12,"title":"Unassigned bug"},{"number":99,"title":"Excluded ledger"},{"number":15,"title":"Unassigned PR","pull_request":{"url":"https://api.github.com/repos/owner/repo/pulls/15"}}]'
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gh_bin = fake_gh.to_string_lossy().into_owned();
+
+    // 1. `milestone sync`, `list`, `audit`.
+    let sync_out = run_bin(
+        &["milestone", "sync", "--cwd", &ws, "--gh-bin", &gh_bin, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(sync_out.status.success(), "{}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_val: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_val["repo"], "owner/repo");
+    assert_eq!(sync_val["milestones"].as_array().unwrap().len(), 2);
+
+    let list_out = run_bin(
+        &["milestone", "list", "--cwd", &ws, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(list_out.status.success());
+    let list_val: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_val["milestones"].as_array().unwrap().len(), 2);
+
+    let audit_out = run_bin(
+        &["milestone", "audit", "--cwd", &ws, "--gh-bin", &gh_bin, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(audit_out.status.success(), "{}", String::from_utf8_lossy(&audit_out.stderr));
+    let audit_val: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let unassigned_issues = audit_val["unassigned_issues"].as_array().unwrap();
+    let unassigned_prs = audit_val["unassigned_prs"].as_array().unwrap();
+    assert_eq!(unassigned_issues.len(), 1, "issue #99 must be excluded: {}", audit_val);
+    assert_eq!(unassigned_issues[0]["number"], 12);
+    assert_eq!(unassigned_prs.len(), 1, "expected PR #15: {}", audit_val);
+    assert_eq!(unassigned_prs[0]["number"], 15);
+    assert_eq!(audit_val["overdue"].as_array().unwrap().len(), 1);
+    assert_eq!(audit_val["completable"].as_array().unwrap().len(), 1);
+
+    // 2. `PreInvocation` injects `[milestone]` hint with overdue and close upkeep flags.
+    let pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Fix bug in src/lib.rs"
+            })
+            .to_string(),
+        ),
+    );
+    let pre_val: Value = serde_json::from_slice(&pre.stdout).unwrap();
+    let msg = pre_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("[milestone]"), "msg: {}", msg);
+    assert!(msg.contains("overdue:#1"), "msg: {}", msg);
+    assert!(msg.contains("close:#2"), "msg: {}", msg);
+
+    // 3. Excluded issue #99 passes Stop gate; unassigned issue #42 blocks Stop gate.
+    assert!(run_bin(
+        &["issue", "link", "-c", "c-ms", "--url", "https://github.com/owner/repo/issues/99"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_excl = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_excl.stdout).unwrap(), json!({}));
+
+    assert!(run_bin(
+        &["issue", "link", "-c", "c-ms", "--url", "https://github.com/owner/repo/issues/42"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_block = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let block_val: Value = serde_json::from_slice(&stop_block.stdout).unwrap();
+    assert_eq!(block_val["decision"], "continue");
+    assert!(block_val["reason"].as_str().unwrap().contains("milestone"));
+
+    // 4. `PostToolUse` `gh api -X PATCH repos/owner/repo/issues/42 -F milestone=1` assigns milestone and unblocks Stop.
+    let assign_out = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/owner/repo/issues/42 -F milestone=1"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(assign_out.status.success());
+    let stop_pass = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_pass.stdout).unwrap(), json!({}));
+
+    // 5. `milestone assign` / `status` / `clear` CLI lifecycle.
+    assert!(run_bin(
+        &["milestone", "assign", "-c", "c-ms", "--number", "2", "--pr"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let ms_st: Value = serde_json::from_slice(
+        &run_bin(
+            &["milestone", "status", "-c", "c-ms", "--cwd", &ws, "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(ms_st["pr_milestone_number"], 2);
+    assert!(run_bin(&["milestone", "clear", "-c", "c-ms"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let ms_clr: Value = serde_json::from_slice(
+        &run_bin(
+            &["milestone", "status", "-c", "c-ms", "--cwd", &ws, "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(ms_clr["pr_milestone_number"].is_null());
+}
+
+#[test]
+fn github_milestone_strict_auto_parity_and_upkeep() {
+    let td = TempDir::new("milestone-strict");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(
+        ws_dir.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+    )
+    .unwrap();
+    // Deliberately NO .agentworkflow.json at first to prove auto-enforcement.
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let log_file = td.0.join("gh-calls.log");
+    let log_path = log_file.to_string_lossy().into_owned();
+    let mode_file = td.0.join("gh-mode");
+    fs::write(&mode_file, "dirty").unwrap();
+    let mode_path = mode_file.to_string_lossy().into_owned();
+
+    let fake_gh = td.0.join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  *"-X POST"*"/milestones"*)
+    printf '{{"number":3,"title":"M3: Next","state":"open","due_on":"2099-02-01T08:00:00Z","open_issues":0,"closed_issues":0,"description":"next"}}'
+    ;;
+  *"-X PATCH"*"/milestones/2"*)
+    printf '{{"number":2,"title":"M2: Done","state":"closed","due_on":"2099-01-01T08:00:00Z","open_issues":0,"closed_issues":3,"description":"closed"}}'
+    ;;
+  *"-X PATCH"*"/issues/"*)
+    printf '{{"number":42,"milestone":{{"number":1,"title":"M1: Active"}}}}'
+    ;;
+  *"/milestones?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[{{"number":1,"title":"M1: Active","state":"open","due_on":"2099-01-01T08:00:00Z","open_issues":1,"closed_issues":0}}]'
+    else
+      printf '[{{"number":1,"title":"M1: Active","state":"open","due_on":"2099-01-01T08:00:00Z","open_issues":1,"closed_issues":0}},{{"number":2,"title":"M2: Done","state":"open","due_on":"2099-01-01T08:00:00Z","open_issues":0,"closed_issues":3}},{{"number":9,"title":"M9: Old","state":"closed","due_on":"2020-01-01T08:00:00Z","open_issues":0,"closed_issues":2}}]'
+    fi
+    ;;
+  *"/issues?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[{{"number":90,"title":"Permanent Ledger","labels":[{{"name":"improvement-loop-ledger"}}]}}]'
+    else
+      printf '[{{"number":90,"title":"Permanent Ledger","labels":[{{"name":"improvement-loop-ledger"}}]}},{{"number":77,"title":"Forgotten Bug","labels":[{{"name":"bug"}}]}}]'
+    fi
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+"#,
+        log = log_path,
+        mode = mode_path
+    );
+    fs::write(&fake_gh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gh_bin = fake_gh.to_string_lossy().into_owned();
+
+    // 1. Cold-cache PreInvocation emits `[milestone]` sync directive on a GitHub repo.
+    let pre_cold = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Fix bug in src/lib.rs"
+            })
+            .to_string(),
+        ),
+    );
+    let pre_cold_val: Value = serde_json::from_slice(&pre_cold.stdout).unwrap();
+    let cold_msg = pre_cold_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(cold_msg.contains("[milestone]"), "cold_msg: {}", cold_msg);
+    assert!(cold_msg.contains("cache missing"), "cold_msg: {}", cold_msg);
+    assert!(cold_msg.contains("milestone sync"), "cold_msg: {}", cold_msg);
+
+    // 2. Passive cache update parses Antigravity `Command output:` header-prefixed JSON.
+    let passive_cache = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api 'repos/{owner}/{repo}/milestones?state=all&per_page=100'"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\":1,\"title\":\"M1: Active\",\"state\":\"open\",\"due_on\":\"2099-01-01T08:00:00Z\",\"open_issues\":1,\"closed_issues\":0},{\"number\":9,\"title\":\"M9: Old\",\"state\":\"closed\",\"due_on\":\"2020-01-01T08:00:00Z\",\"open_issues\":0,\"closed_issues\":2}]"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(passive_cache.status.success());
+
+    // 3. Auto-enforcement (NO .agentworkflow.json) blocks unmilestoned PR, and unnumbered issue create MUST NOT bypass it.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title fix --body 'Closes #42'"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue create --title unrelated --milestone 1"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    let stop_unmirrored: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_unmirrored["decision"], "continue", "{}", stop_unmirrored);
+    assert!(
+        stop_unmirrored["reason"].as_str().unwrap().contains("active PR"),
+        "unnumbered issue must not mirror onto open PR: {}",
+        stop_unmirrored
+    );
+
+    // 4. `link_pull_request` via `tool_call` backfills PR #55; `{owner}/{repo}` PATCH assigns milestone #1.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_tool_call",
+                    "args": {
+                        "name": "link_pull_request",
+                        "arguments": {"url": "https://github.com/owner/repo/pull/55"}
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let stop_before_patch: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(
+        stop_before_patch["reason"].as_str().unwrap().contains("PR #55"),
+        "{}",
+        stop_before_patch
+    );
+
+    // Assign CLOSED milestone #9 to PR #55 -> must block Stop.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/{owner}/{repo}/issues/55 -F milestone=9"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    let stop_closed_ms: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_closed_ms["decision"], "continue", "{}", stop_closed_ms);
+    assert!(
+        stop_closed_ms["reason"].as_str().unwrap().contains("closed milestone"),
+        "{}",
+        stop_closed_ms
+    );
+
+    // Reassign PR #55 to open milestone #1, link Closes #42 with milestone #2 -> parity mismatch blocks Stop.
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/{owner}/{repo}/issues/55 -F milestone=1"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-strict",
+            "--url",
+            "https://github.com/owner/repo/issues/42",
+            "--milestone",
+            "2"
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    // Start a fresh turn so the 3-continuation loop-breaker from prior assertions resets cleanly.
+    let _ = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 20,
+                "lastUserInput": "Check milestone parity"
+            })
+            .to_string(),
+        ),
+    );
+    let stop_mismatch: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_mismatch["decision"], "continue", "{}", stop_mismatch);
+    assert!(
+        stop_mismatch["reason"].as_str().unwrap().contains("conflicts with Closes #42"),
+        "{}",
+        stop_mismatch
+    );
+
+    // Align issue #42 to milestone #1 AND link permanent ledger issue #90 with label -> Stop passes!
+    run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-strict",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue create --repo owner/repo --title Ledger --label improvement-loop-ledger"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\nhttps://github.com/owner/repo/issues/90\n"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(run_bin(
+        &["milestone", "assign", "-c", "c-strict", "--issue", "42", "--number", "1"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_aligned: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_aligned, json!({}), "{}", stop_aligned);
+
+    // 5. Explicit `require_milestone: false` opts out even when mismatch exists.
+    assert!(run_bin(
+        &["milestone", "assign", "-c", "c-strict", "--issue", "42", "--number", "2"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    fs::write(ws_dir.join(".agentworkflow.json"), r#"{"require_milestone": false}"#).unwrap();
+    let stop_opt_out: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-strict",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_opt_out, json!({}));
+    fs::remove_file(ws_dir.join(".agentworkflow.json")).unwrap();
+
+    // 6. CLI upkeep: create, close, assign --apply, audit --strict (dirty=1, clean=0 with label excluded).
+    let created = run_bin(
+        &[
+            "milestone",
+            "create",
+            "--cwd",
+            &ws,
+            "--title",
+            "M3: Next",
+            "--due",
+            "2099-02-01",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let created_val: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(created_val["milestone"]["number"], 3);
+
+    let closed = run_bin(
+        &[
+            "milestone",
+            "close",
+            "--cwd",
+            &ws,
+            "--number",
+            "2",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(closed.status.success(), "{}", String::from_utf8_lossy(&closed.stderr));
+    let closed_val: Value = serde_json::from_slice(&closed.stdout).unwrap();
+    assert_eq!(closed_val["milestone"]["state"], "closed");
+
+    let applied = run_bin(
+        &[
+            "milestone",
+            "assign",
+            "-c",
+            "c-strict",
+            "--issue",
+            "42",
+            "--number",
+            "1",
+            "--apply",
+            "--cwd",
+            &ws,
+            "--gh-bin",
+            &gh_bin,
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let applied_val: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied_val["applied"], true);
+
+    let audit_dirty = run_bin(
+        &[
+            "milestone",
+            "audit",
+            "--cwd",
+            &ws,
+            "--strict",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert_eq!(audit_dirty.status.code(), Some(1));
+    let dirty_val: Value = serde_json::from_slice(&audit_dirty.stdout).unwrap();
+    assert_eq!(dirty_val["clean"], false);
+    assert_eq!(dirty_val["unassigned_issues"].as_array().unwrap().len(), 1);
+    assert_eq!(dirty_val["unassigned_issues"][0]["number"], 77);
+
+    fs::write(&mode_file, "clean").unwrap();
+    let audit_clean = run_bin(
+        &[
+            "milestone",
+            "audit",
+            "--cwd",
+            &ws,
+            "--strict",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(audit_clean.status.success(), "{}", String::from_utf8_lossy(&audit_clean.stderr));
+    let clean_val: Value = serde_json::from_slice(&audit_clean.stdout).unwrap();
+    assert_eq!(clean_val["clean"], true);
+    assert_eq!(clean_val["unassigned_issues"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn github_duplicate_issue_and_work_guard_e2e() {
+    let td = TempDir::new("dup-guard-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(
+        ws_dir.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+    )
+    .unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let mode_file = td.0.join("gh-mode");
+    fs::write(&mode_file, "dirty").unwrap();
+    let mode_path = mode_file.to_string_lossy().into_owned();
+
+    let fake_gh = td.0.join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+  *"/pulls/15/files"*)
+    printf '[{{"filename":"src/hooks.rs"}},{{"filename":"src/dup.rs"}}]'
+    ;;
+  *"/issues?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[{{"number":12,"title":"중복 이슈 점검 개선","state":"open","labels":[],"assignees":[]}}]'
+    else
+      printf '[{{"number":12,"title":"중복 이슈 점검 개선","state":"open","labels":[],"assignees":[]}},{{"number":42,"title":"마일스톤 캐시 동기화","state":"open","labels":[{{"name":"in-progress"}}],"assignees":[{{"login":"dev1"}}]}}]'
+    fi
+    ;;
+  *"/pulls?"*)
+    if [ "$(cat "{mode}")" = "clean" ]; then
+      printf '[]'
+    else
+      printf '[{{"number":15,"title":"Fix #42 milestone cache sync","state":"open","draft":false,"head":{{"ref":"feat/ms-42"}},"body":"Closes #42","labels":[],"assignees":[]}}]'
+    fi
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+"#,
+        mode = mode_path
+    );
+    fs::write(&fake_gh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gh_bin = fake_gh.to_string_lossy().into_owned();
+
+    // 1. Cold-cache PreInvocation emits `[github-dup]` hint on issue/PR creation intent.
+    let cold_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "중복이슈 검사 로직 이슈 등록해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let cold_val: Value = serde_json::from_slice(&cold_pre.stdout).unwrap();
+    let cold_msg = cold_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(cold_msg.contains("[github-dup]"), "cold_msg: {}", cold_msg);
+
+    // 2. `issue sync --with-files` populates `_github_work_cache.json`.
+    let sync_out = run_bin(
+        &[
+            "issue",
+            "sync",
+            "--cwd",
+            &ws,
+            "--with-files",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(sync_out.status.success(), "{}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_val: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_val["open_issues"], 2);
+    assert_eq!(sync_val["open_prs"], 1);
+
+    // 3. Passive `PostToolUse` updates work cache from Antigravity `Command output:` header-prefixed JSON.
+    let passive = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api 'repos/{owner}/{repo}/issues?state=open'"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\":12,\"title\":\"중복 이슈 점검 개선\",\"state\":\"open\",\"labels\":[],\"assignees\":[]},{\"number\":42,\"title\":\"마일스톤 캐시 동기화\",\"state\":\"open\",\"labels\":[{\"name\":\"in-progress\"}],\"assignees\":[{\"login\":\"dev1\"}]}]"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(passive.status.success());
+
+    // 4. `PreInvocation` warns `[github-dup]` on Korean compound similarity + active PR collision (#42).
+    let warm_pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "중복이슈 검사 및 #42 작업 진행해줘"
+            })
+            .to_string(),
+        ),
+    );
+    let warm_val: Value = serde_json::from_slice(&warm_pre.stdout).unwrap();
+    let warm_msg = warm_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(warm_msg.contains("[github-dup]"), "warm_msg: {}", warm_msg);
+    assert!(
+        warm_msg.contains("#15") || warm_msg.contains("#12"),
+        "warm_msg: {}",
+        warm_msg
+    );
+
+    // 5. Stop blocks on (a) open PR #15 already closing #42, (b) >=2 overlapping dirty files, (c) newly linked duplicate issue #101 vs #12.
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-dup",
+            "--url",
+            "https://github.com/owner/repo/issues/42"
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_pr_collision: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_pr_collision["decision"], "continue", "{}", stop_pr_collision);
+    assert!(
+        stop_pr_collision["reason"].as_str().unwrap().contains("#15"),
+        "{}",
+        stop_pr_collision
+    );
+
+    // Ack #15 -> PR collision clears.
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--number", "15"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    // Link new issue #101 duplicating older open issue #12 -> Stop blocks.
+    assert!(run_bin(
+        &[
+            "issue",
+            "link",
+            "-c",
+            "c-dup",
+            "--url",
+            "https://github.com/owner/repo/issues/101",
+            "--title",
+            "중복 이슈 점검 개선"
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_issue_dup: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_issue_dup["decision"], "continue", "{}", stop_issue_dup);
+    assert!(
+        stop_issue_dup["reason"].as_str().unwrap().contains("#12"),
+        "{}",
+        stop_issue_dup
+    );
+
+    // Ack #12 -> Stop passes!
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--number", "12"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_acked: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_acked, json!({}), "{}", stop_acked);
+
+    // Also test explicit `require_no_duplicates: false` opt-out with unacked duplicate.
+    assert!(run_bin(
+        &["issue", "ack-dup", "-c", "c-dup", "--clear"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    fs::write(
+        ws_dir.join(".agentworkflow.json"),
+        r#"{"require_no_duplicates": false}"#,
+    )
+    .unwrap();
+    let stop_opt_out: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_opt_out, json!({}), "{}", stop_opt_out);
+    fs::remove_file(ws_dir.join(".agentworkflow.json")).unwrap();
+
+    // 6. Test `dirty_files` overlap (>=2 shared files with open PR #15) using fresh session.
+    let _ = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-dup-files",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs와 src/dup.rs 수정"
+            })
+            .to_string(),
+        ),
+    );
+    for rel in ["src/hooks.rs", "src/dup.rs"] {
+        let full = ws_dir.join(rel).to_string_lossy().into_owned();
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup-files",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "edit_file", "args": {"Path": full}}
+                })
+                .to_string(),
+            ),
+        );
+    }
+    let stop_file_overlap: Value = serde_json::from_slice(
+        &run_bin(
+            &["hook", "Stop"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-dup-files",
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                })
+                .to_string(),
+            ),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(stop_file_overlap["decision"], "continue", "{}", stop_file_overlap);
+    let overlap_reason = stop_file_overlap["reason"].as_str().unwrap();
+    assert!(
+        overlap_reason.contains("#15") && overlap_reason.contains("hooks.rs"),
+        "{}",
+        overlap_reason
+    );
+
+    // 7. `issue check-dup --strict` and `issue audit --strict` (dirty exit 1, clean exit 0).
+    let chk_soft = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "중복이슈 검사",
+            "--refresh",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(chk_soft.status.success(), "{}", String::from_utf8_lossy(&chk_soft.stderr));
+    let soft_val: Value = serde_json::from_slice(&chk_soft.stdout).unwrap();
+    assert!(
+        soft_val["candidates"].as_array().unwrap().iter().any(|c| c["number"] == 12),
+        "expected #12 candidate on Korean spacing variant: {}",
+        soft_val
+    );
+
+    let chk_dirty = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "중복이슈 점검 개선",
+            "--strict",
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert_eq!(
+        chk_dirty.status.code(),
+        Some(1),
+        "stdout: {}",
+        String::from_utf8_lossy(&chk_dirty.stdout)
+    );
+    let chk_val: Value = serde_json::from_slice(&chk_dirty.stdout).unwrap();
+    assert_eq!(chk_val["has_high_confidence"], true);
+    assert_eq!(chk_val["clean"], false);
+
+    let chk_clean = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "completely unrelated metrics dashboard chart",
+            "--strict",
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(chk_clean.status.success(), "{}", String::from_utf8_lossy(&chk_clean.stderr));
+
+    fs::write(&mode_file, "clean").unwrap();
+    let audit_clean = run_bin(
+        &[
+            "issue",
+            "audit",
+            "--cwd",
+            &ws,
+            "--strict",
+            "--gh-bin",
+            &gh_bin,
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(audit_clean.status.success(), "{}", String::from_utf8_lossy(&audit_clean.stderr));
+    let audit_val: Value = serde_json::from_slice(&audit_clean.stdout).unwrap();
+    assert_eq!(audit_val["clean"], true);
+}

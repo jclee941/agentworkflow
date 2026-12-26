@@ -6,7 +6,18 @@ use std::path::{Path, PathBuf};
 
 use crate::codex::{is_valid_codex_event, run_codex_hook_from_stdio};
 use crate::config::load_project_config;
-use crate::github::{discover_github_templates, parse_issue_url, IssueToolEvent};
+use crate::dup::{
+    audit_repo_work_duplicates, check_duplicates_against_snapshot, fetch_repo_work_snapshot_via_gh,
+    DuplicateCandidate, DuplicateKind, DuplicatePair, DuplicateQuery, GithubWorkCacheStore,
+    RepoWorkSnapshot,
+};
+use crate::github::{
+    assign_issue_milestone_via_gh, create_repo_milestone_via_gh, detect_repo_from_git_config,
+    discover_github_templates, fetch_repo_milestones_via_gh,
+    fetch_unassigned_items_via_gh_filtered, normalize_due_on_iso, parse_issue_url,
+    parse_milestone_value, today_utc_ymd, update_repo_milestone_via_gh, IssueToolEvent,
+    MilestoneCacheStore, MilestoneInfo,
+};
 use crate::hooks::{resolve_workspace_path, run_hook_from_stdio};
 use crate::install::{detect_repo_root, run_install, InstallMode, InstallOptions, InstallTarget};
 use crate::metrics::MetricsStore;
@@ -84,14 +95,27 @@ fn print_usage() {
            pause    -c ID\n  \
            resume   -c ID\n  \
            done     -c ID -i SELECTOR\n  \
-           clear    (-c ID | --all)\n  \
+           clear    (-c ID | --all | --older-than DAYS)\n  \
            plan     status -c ID [--cwd DIR] [--json]\n  \
            plan     bind -c ID PATH\n  \
            plan     clear -c ID\n  \
            issue    status -c ID [--json]\n  \
-           issue    link -c ID --url URL [--title TITLE] [--board-added]\n  \
+           issue    link -c ID --url URL [--title TITLE] [--board-added] [--milestone VALUE]\n  \
            issue    clear -c ID\n  \
            issue    templates [--cwd DIR] [--json]\n  \
+           issue    sync [--repo OWNER/REPO] [--cwd DIR] [--with-files] [--gh-bin PATH] [--json]\n  \
+           issue    check-dup [--title TEXT] [--body TEXT] [--issue N] [--pr N] [-c ID] [--files CSV]... [--threshold FLOAT] [--repo OWNER/REPO] [--cwd DIR] [--refresh] [--strict] [--gh-bin PATH] [--json]\n  \
+           issue    audit [--repo OWNER/REPO] [--cwd DIR] [--with-files] [--threshold FLOAT] [--strict] [--gh-bin PATH] [--json]\n  \
+           issue    ack-dup -c ID (--number N... | --clear)\n  \
+           milestone status -c ID [--cwd DIR] [--json]\n  \
+           milestone list [--repo OWNER/REPO] [--cwd DIR] [--refresh] [--gh-bin PATH] [--json]\n  \
+           milestone sync [--repo OWNER/REPO] [--cwd DIR] [--state open|closed|all] [--gh-bin PATH] [--json]\n  \
+           milestone create --title TITLE [--due YYYY-MM-DD] [--description DESC] [--repo OWNER/REPO] [--cwd DIR] [--gh-bin PATH] [--json]\n  \
+           milestone update --number N [--title TITLE] [--due YYYY-MM-DD|none] [--description DESC] [--state open|closed] [--repo OWNER/REPO] [--cwd DIR] [--gh-bin PATH] [--json]\n  \
+           milestone close --number N [--repo OWNER/REPO] [--cwd DIR] [--gh-bin PATH] [--json]\n  \
+           milestone assign [-c ID] (--number N | --title TITLE) [--issue N | --pr-number N] [--pr] [--apply] [--repo OWNER/REPO] [--cwd DIR] [--gh-bin PATH]\n  \
+           milestone audit [--repo OWNER/REPO] [--cwd DIR] [--exclude N]... [--exclude-label LABEL]... [--strict] [--gh-bin PATH] [--json]\n  \
+           milestone clear -c ID\n  \
            swarm    status -c ID [--json]\n  \
            swarm    clear -c ID\n  \
            routing  status [--cwd DIR] [--category CAT] [--prompt TEXT] [--json]\n  \
@@ -99,7 +123,7 @@ fn print_usage() {
            routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--gemini-verifier MODEL] [--clear-pins] [--config PATH]\n  \
            routing  clear-cache\n  \
            pr       status -c ID [--json]\n  \
-           pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false]\n  \
+           pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false] [--milestone VALUE]\n  \
            pr       review -c ID --provider NAME --status none|pending|approved|changes_requested [--model MODEL]\n  \
            pr       clear -c ID\n  \
            stats    [--json] [--reset]\n  \
@@ -108,6 +132,87 @@ fn print_usage() {
                     [--plugin-dir PATH] [--hooks-file PATH] [--codex-hooks-file PATH]\n           \
                     [--bin-dir PATH] [--backup-dir PATH] [--json]"
     );
+}
+
+fn format_milestone_label(num: Option<u64>, title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    match (num.filter(|&n| n >= 1), !trimmed.is_empty()) {
+        (Some(n), true) => Some(format!("#{} {}", n, trimmed)),
+        (Some(n), false) => Some(format!("#{}", n)),
+        (None, true) => Some(trimmed.to_string()),
+        (None, false) => None,
+    }
+}
+
+fn apply_milestone_update(
+    cur_num: &mut Option<u64>,
+    cur_title: &mut String,
+    new_num: Option<u64>,
+    new_title: Option<&str>,
+    allow_clear: bool,
+) {
+    let clean_num = new_num.filter(|&n| n >= 1);
+    let clean_title = new_title
+        .map(|s| truncate_chars(s.trim(), 120))
+        .filter(|s| {
+            !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("null")
+        });
+    match (clean_num, clean_title) {
+        (Some(n), Some(t)) => {
+            *cur_num = Some(n);
+            *cur_title = t;
+        }
+        (Some(n), None) => {
+            if *cur_num != Some(n) {
+                cur_title.clear();
+            }
+            *cur_num = Some(n);
+        }
+        (None, Some(t)) => {
+            if !cur_title.eq_ignore_ascii_case(&t) {
+                *cur_num = None;
+            }
+            *cur_title = t;
+        }
+        (None, None) => {
+            if allow_clear {
+                *cur_num = None;
+                cur_title.clear();
+            }
+        }
+    }
+}
+
+fn current_dir_fallback(cwd: Option<String>) -> String {
+    cwd.unwrap_or_else(|| {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    })
+}
+
+fn milestone_alerts<'a>(
+    milestones: &'a [MilestoneInfo],
+    today_ymd: &str,
+) -> (Vec<&'a MilestoneInfo>, Vec<&'a MilestoneInfo>) {
+    let mut completable = Vec::new();
+    let mut overdue = Vec::new();
+    for m in milestones {
+        if !m.state.eq_ignore_ascii_case("open") {
+            continue;
+        }
+        if m.open_issues == 0 && m.closed_issues > 0 {
+            completable.push(m);
+        }
+        if m.open_issues > 0 {
+            if let Some(due_day) = m.due_on.get(..10) {
+                if due_day.is_ascii() && due_day < today_ymd {
+                    overdue.push(m);
+                }
+            }
+        }
+    }
+    (completable, overdue)
 }
 
 fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
@@ -171,23 +276,35 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         if !state.plan_file.trim().is_empty() {
             println!("Plan: {}", state.plan_file);
         }
-        if !state.issues.linked.is_empty() || !state.issues.pr_closes_refs.is_empty() {
+        let issue_ms = format_milestone_label(
+            state.issues.milestone_number,
+            &state.issues.milestone,
+        );
+        if !state.issues.linked.is_empty()
+            || !state.issues.pr_closes_refs.is_empty()
+            || issue_ms.is_some()
+        {
             println!(
-                "Issues: linked={} pr_closes_refs={:?}",
+                "Issues: linked={} pr_closes_refs={:?}{}",
                 state.issues.linked.len(),
-                state.issues.pr_closes_refs
+                state.issues.pr_closes_refs,
+                issue_ms
+                    .map(|m| format!(" milestone={}", m))
+                    .unwrap_or_default()
             );
         }
         if let Some(swarm_part) = state.swarm.format_summary_part() {
             println!("Swarm: {}", swarm_part);
         }
+        let pr_ms = format_milestone_label(state.pr.milestone_number, &state.pr.milestone);
         if !state.pr.url.is_empty()
             || !state.pr.state.is_empty()
             || !state.pr.review_status.is_empty()
             || state.pr.auto_merge_enabled
+            || pr_ms.is_some()
         {
             println!(
-                "PR: state={} number={:?} auto_merge={} review={} ({}{}) url={}",
+                "PR: state={} number={:?} auto_merge={} review={} ({}{}){} url={}",
                 if state.pr.state.is_empty() {
                     "-"
                 } else {
@@ -210,6 +327,9 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
                 } else {
                     format!(":{}", state.pr.review_model)
                 },
+                pr_ms
+                    .map(|m| format!(" milestone={}", m))
+                    .unwrap_or_default(),
                 if state.pr.url.is_empty() {
                     "-"
                 } else {
@@ -527,33 +647,65 @@ fn cmd_done(args: &[String], state_dir: Option<&Path>) -> i32 {
 fn cmd_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
     let mut cid: Option<String> = None;
     let mut all = false;
+    let mut older_than: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let tok = &args[i];
         if tok == "--all" {
             all = true;
         } else {
-            match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
                 Ok(Some(v)) => {
                     if let Err(err) = set_single_cid(&mut cid, v) {
                         eprintln!("Error: {}", err);
                         return 2;
                     }
+                    true
                 }
-                Ok(None) => {
-                    eprintln!("Unknown argument for clear: {}", tok);
-                    return 2;
-                }
+                Ok(None) => false,
                 Err(err) => {
                     eprintln!("Error: {}", err);
                     return 2;
                 }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--older-than"]) {
+                    Ok(Some(v)) => {
+                        if older_than.is_some() {
+                            eprintln!("Error: duplicate --older-than flag");
+                            return 2;
+                        }
+                        match v.trim().parse::<u64>() {
+                            Ok(days) if days >= 1 => older_than = Some(days),
+                            _ => {
+                                eprintln!(
+                                    "Invalid --older-than: {} (expected positive integer >= 1)",
+                                    v
+                                );
+                                return 2;
+                            }
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for clear: {}", tok);
+                return 2;
             }
         }
         i += 1;
     }
-    if all == cid.is_some() {
-        eprintln!("clear requires exactly one of --conversation-id or --all");
+    let selected = usize::from(cid.is_some()) + usize::from(all) + usize::from(older_than.is_some());
+    if selected != 1 {
+        eprintln!("clear requires exactly one of --conversation-id, --all, or --older-than");
         return 2;
     }
     let store = BoulderStore::new(state_dir);
@@ -565,6 +717,20 @@ fn cmd_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
             }
             Err(err) => {
                 eprintln!("Error clearing states: {}", err);
+                1
+            }
+        }
+    } else if let Some(days) = older_than {
+        match store.clear_older_than(days) {
+            Ok(n) => {
+                println!(
+                    "Cleared {} stale state file(s) older than {} day(s)",
+                    n, days
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("Error clearing stale states: {}", err);
                 1
             }
         }
@@ -649,8 +815,9 @@ fn cmd_pr_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return 0;
     }
+    let pr_ms = format_milestone_label(state.pr.milestone_number, &state.pr.milestone);
     println!(
-        "PR [{}] ({:?}): state={} number={:?} auto_merge={} review={} provider={}{} url={}",
+        "PR [{}] ({:?}): state={} number={:?} auto_merge={} review={} provider={}{}{} url={}",
         state.conversation_id,
         status,
         if state.pr.state.is_empty() {
@@ -675,6 +842,9 @@ fn cmd_pr_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         } else {
             format!(" model={}", state.pr.review_model)
         },
+        pr_ms
+            .map(|m| format!(" milestone={}", m))
+            .unwrap_or_default(),
         if state.pr.url.is_empty() {
             "-"
         } else {
@@ -689,6 +859,7 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
     let mut url: Option<String> = None;
     let mut pr_state: Option<&'static str> = None;
     let mut auto_merge: Option<bool> = None;
+    let mut milestone: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -765,6 +936,21 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
                 }
             }
         };
+        let matched = if matched {
+            true
+        } else {
+            match match_flag(tok, args, &mut i, &["--milestone"]) {
+                Ok(Some(v)) => {
+                    milestone = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        };
         if !matched {
             eprintln!("Unknown argument for pr set: {}", tok);
             return 2;
@@ -776,8 +962,8 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
         eprintln!("pr set requires --conversation-id");
         return 2;
     };
-    if url.is_none() && pr_state.is_none() && auto_merge.is_none() {
-        eprintln!("pr set requires at least one of --url, --state, or --auto-merge");
+    if url.is_none() && pr_state.is_none() && auto_merge.is_none() && milestone.is_none() {
+        eprintln!("pr set requires at least one of --url, --state, --auto-merge, or --milestone");
         return 2;
     }
 
@@ -809,6 +995,8 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
             state.pr.review_model.clear();
             state.pr.review_task_id.clear();
             state.pr.auto_merge_enabled = false;
+            state.pr.milestone.clear();
+            state.pr.milestone_number = None;
         }
         state.pr.number = new_num;
         state.pr.repo = new_repo;
@@ -819,6 +1007,16 @@ fn cmd_pr_set(args: &[String], state_dir: Option<&Path>) -> i32 {
     }
     if let Some(am) = auto_merge {
         state.pr.auto_merge_enabled = am;
+    }
+    if let Some(raw_ms) = milestone {
+        let (ms_num, ms_title) = parse_milestone_value(&raw_ms);
+        apply_milestone_update(
+            &mut state.pr.milestone_number,
+            &mut state.pr.milestone,
+            ms_num,
+            ms_title.as_deref(),
+            true,
+        );
     }
     state.pr.updated_at = now_secs();
 
@@ -1452,7 +1650,9 @@ fn cmd_plan_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
 
 fn cmd_issue(args: &[String], state_dir: Option<&Path>) -> i32 {
     if args.is_empty() {
-        eprintln!("issue requires subcommand: status | link | clear | templates");
+        eprintln!(
+            "issue requires subcommand: status | link | clear | templates | sync | check-dup | audit | ack-dup"
+        );
         return 2;
     }
     let sub = args[0].as_str();
@@ -1462,9 +1662,13 @@ fn cmd_issue(args: &[String], state_dir: Option<&Path>) -> i32 {
         "link" => cmd_issue_link(sub_args, state_dir),
         "clear" => cmd_issue_clear(sub_args, state_dir),
         "templates" => cmd_issue_templates(sub_args),
+        "sync" => cmd_issue_sync(sub_args, state_dir),
+        "check-dup" => cmd_issue_check_dup(sub_args, state_dir),
+        "audit" => cmd_issue_audit(sub_args, state_dir),
+        "ack-dup" => cmd_issue_ack_dup(sub_args, state_dir),
         other => {
             eprintln!(
-                "Unknown issue subcommand: {} (expected status|link|clear|templates)",
+                "Unknown issue subcommand: {} (expected status|link|clear|templates|sync|check-dup|audit|ack-dup)",
                 other
             );
             2
@@ -1515,19 +1719,30 @@ fn cmd_issue_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return 0;
     }
+    let session_ms = format_milestone_label(
+        state.issues.milestone_number,
+        &state.issues.milestone,
+    );
     println!(
-        "Issues [{}] ({:?}): linked={} pr_closes_refs={:?}",
+        "Issues [{}] ({:?}): linked={} pr_closes_refs={:?}{}",
         state.conversation_id,
         status,
         state.issues.linked.len(),
-        state.issues.pr_closes_refs
+        state.issues.pr_closes_refs,
+        session_ms
+            .map(|m| format!(" milestone={}", m))
+            .unwrap_or_default()
     );
     for item in &state.issues.linked {
+        let item_ms = format_milestone_label(item.milestone_number, &item.milestone);
         println!(
-            "  - {}#{} board_added={} {} {}",
+            "  - {}#{} board_added={}{} {} {}",
             if item.repo.is_empty() { "-" } else { &item.repo },
             item.number,
             item.board_added,
+            item_ms
+                .map(|m| format!(" milestone={}", m))
+                .unwrap_or_default(),
             item.url,
             item.title
         );
@@ -1539,6 +1754,7 @@ fn cmd_issue_link(args: &[String], state_dir: Option<&Path>) -> i32 {
     let mut cid: Option<String> = None;
     let mut url: Option<String> = None;
     let mut title: Option<String> = None;
+    let mut milestone: Option<String> = None;
     let mut board_added = false;
     let mut i = 0;
     while i < args.len() {
@@ -1590,6 +1806,21 @@ fn cmd_issue_link(args: &[String], state_dir: Option<&Path>) -> i32 {
                     }
                 }
             };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--milestone"]) {
+                    Ok(Some(v)) => {
+                        milestone = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
             if !matched {
                 eprintln!("Unknown argument for issue link: {}", tok);
                 return 2;
@@ -1623,18 +1854,40 @@ fn cmd_issue_link(args: &[String], state_dir: Option<&Path>) -> i32 {
         eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
         return 1;
     }
-    let (state, status) = if board_added {
-        store.apply_issue_event(
+    if board_added {
+        let (_, b_status) = store.apply_issue_event(
             &id,
             IssueToolEvent::BoardItemAdded {
                 number: Some(number),
-                repo: Some(repo),
+                repo: Some(repo.clone()),
                 url: Some(trimmed_url.to_string()),
             },
-        )
-    } else {
-        store.load(&id)
-    };
+        );
+        if b_status == LoadStatus::Corrupt {
+            eprintln!("Error: failed to update issue state for {}.", id);
+            return 1;
+        }
+    }
+    if let Some(ref raw_ms) = milestone {
+        let (ms_num, ms_title) = parse_milestone_value(raw_ms);
+        if ms_num.is_some() || ms_title.is_some() {
+            let (_, ms_status) = store.apply_issue_event(
+                &id,
+                IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(number),
+                    repo: Some(repo),
+                    url: Some(trimmed_url.to_string()),
+                    milestone_number: ms_num,
+                    milestone_title: ms_title,
+                },
+            );
+            if ms_status == LoadStatus::Corrupt {
+                eprintln!("Error: failed to update issue milestone state for {}.", id);
+                return 1;
+            }
+        }
+    }
+    let (state, status) = store.load(&id);
     if status == LoadStatus::Corrupt {
         eprintln!("Error: failed to update issue state for {}.", id);
         return 1;
@@ -1717,6 +1970,2564 @@ fn cmd_issue_templates(args: &[String]) -> i32 {
     if let Some(hint) = templates.format_directive_hint() {
         println!("Directive: {}", hint);
     }
+    0
+}
+
+fn parse_threshold_arg(raw: &str) -> Result<f64, String> {
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid --threshold: {} (expected float)", raw))?;
+    if !val.is_finite() {
+        return Err(format!("Invalid --threshold: {} (must be finite)", raw));
+    }
+    Ok(val.clamp(0.1, 1.0))
+}
+
+fn parse_positive_u64_arg(raw: &str, flag: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "Invalid {}: {} (expected positive integer >= 1)",
+            flag, raw
+        )),
+    }
+}
+
+fn is_high_confidence_dup(candidates: &[DuplicateCandidate]) -> bool {
+    candidates.iter().any(|c| {
+        c.score >= 0.60
+            || matches!(
+                c.kind,
+                DuplicateKind::DuplicateWorkPr
+                    | DuplicateKind::FileOverlapPr
+                    | DuplicateKind::ActiveClaim
+            )
+    })
+}
+
+fn print_duplicate_pairs(heading: &str, pairs: &[DuplicatePair]) {
+    if pairs.is_empty() {
+        return;
+    }
+    println!("{} ({}):", heading, pairs.len());
+    for p in pairs {
+        println!(
+            "  - #{} <-> #{} [{:?}] {:.0}% — {}",
+            p.left_number,
+            p.right_number,
+            p.kind,
+            p.score * 100.0,
+            p.reason
+        );
+    }
+}
+
+fn refresh_work_snapshot(
+    cache_store: &GithubWorkCacheStore,
+    repo: &str,
+    with_files: bool,
+    gh_bin: Option<&str>,
+) -> Result<RepoWorkSnapshot, String> {
+    let (issues, prs) = fetch_repo_work_snapshot_via_gh(repo, with_files, gh_bin)?;
+    let cache = cache_store
+        .upsert_repo(repo, issues, prs)
+        .map_err(|err| format!("failed saving work cache: {}", err))?;
+    Ok(cache.find_repo(repo).cloned().unwrap_or_default())
+}
+
+fn cmd_issue_sync(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut with_files = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--with-files" => with_files = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue sync: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let snap = match refresh_work_snapshot(&cache_store, &repo, with_files, gh_bin.as_deref()) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error syncing work cache for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let audit = audit_repo_work_duplicates(&snap, 0.60);
+
+    if as_json {
+        let out = json!({
+            "cache_path": cache_store.path().to_string_lossy(),
+            "repo": audit.repo,
+            "open_issues": audit.open_issues,
+            "open_prs": audit.open_prs,
+            "duplicate_issue_pairs": audit.duplicate_issue_pairs.len(),
+            "duplicate_pr_pairs": audit.duplicate_pr_pairs.len(),
+            "multi_pr_issue_collisions": audit.multi_pr_issue_collisions.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!(
+        "Synced work cache for {} (issues={}, prs={}, with_files={}) -> {}",
+        audit.repo,
+        audit.open_issues,
+        audit.open_prs,
+        with_files,
+        cache_store.path().display()
+    );
+    println!(
+        "Summary (threshold=0.60): dup_issue_pairs={} dup_pr_pairs={} multi_pr_collisions={}",
+        audit.duplicate_issue_pairs.len(),
+        audit.duplicate_pr_pairs.len(),
+        audit.multi_pr_issue_collisions.len()
+    );
+    0
+}
+
+fn cmd_issue_check_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut title = String::new();
+    let mut body = String::new();
+    let mut issue_num: Option<u64> = None;
+    let mut pr_num: Option<u64> = None;
+    let mut cid: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut threshold = 0.40_f64;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut refresh = false;
+    let mut strict = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--refresh" => refresh = true,
+            "--strict" => strict = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--title"]) {
+                    Ok(Some(v)) => {
+                        title = v;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--body"]) {
+                        Ok(Some(v)) => {
+                            body = v;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--issue"]) {
+                        Ok(Some(v)) => {
+                            match parse_positive_u64_arg(&v, "--issue") {
+                                Ok(n) => issue_num = Some(n),
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--pr"]) {
+                        Ok(Some(v)) => {
+                            match parse_positive_u64_arg(&v, "--pr") {
+                                Ok(n) => pr_num = Some(n),
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                        Ok(Some(v)) => {
+                            if let Err(err) = set_single_cid(&mut cid, v) {
+                                eprintln!("Error: {}", err);
+                                return 2;
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--files"]) {
+                        Ok(Some(v)) => {
+                            for part in v.split(',') {
+                                let clean = part.trim();
+                                if !clean.is_empty() {
+                                    files.push(clean.to_string());
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--threshold"]) {
+                        Ok(Some(v)) => {
+                            match parse_threshold_arg(&v) {
+                                Ok(t) => threshold = t,
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--repo"]) {
+                        Ok(Some(v)) => {
+                            repo_arg = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue check-dup: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if title.trim().is_empty() && issue_num.is_none() && pr_num.is_none() && cid.is_none() {
+        eprintln!(
+            "issue check-dup requires at least one of --title, --issue, --pr, or --conversation-id"
+        );
+        return 2;
+    }
+
+    let mut issue_refs: Vec<u64> = Vec::new();
+    let mut exclude_issue_numbers: Vec<u64> = Vec::new();
+    let mut exclude_pr_numbers: Vec<u64> = Vec::new();
+    let mut acked_numbers: Vec<u64> = Vec::new();
+    let mut workspace_paths: Vec<String> = Vec::new();
+    let mut state_repo: Option<String> = None;
+    let mut state_title_fallback: Option<String> = None;
+
+    if let Some(n) = issue_num {
+        issue_refs.push(n);
+        exclude_issue_numbers.push(n);
+    }
+    if let Some(n) = pr_num {
+        exclude_pr_numbers.push(n);
+    }
+
+    let exclude_linked_issues = title.trim().is_empty();
+    if let Some(ref id) = cid {
+        let store = BoulderStore::new(state_dir);
+        let (st, load_status) = store.load(id);
+        if load_status == LoadStatus::Corrupt {
+            eprintln!("Error: state file for {} is corrupt.", id);
+            return 1;
+        }
+        for linked in &st.issues.linked {
+            if linked.number >= 1 {
+                issue_refs.push(linked.number);
+                if exclude_linked_issues {
+                    exclude_issue_numbers.push(linked.number);
+                }
+            }
+        }
+        for &n in &st.issues.pr_closes_refs {
+            if n >= 1 {
+                issue_refs.push(n);
+            }
+        }
+        if let Some(pn) = st.pr.number.or_else(|| parse_pr_number(&st.pr.url)) {
+            exclude_pr_numbers.push(pn);
+        }
+        files.extend(st.dirty_files.iter().cloned());
+        acked_numbers.extend(st.issues.acked_duplicate_numbers.iter().copied());
+        workspace_paths = st.workspace_paths.clone();
+        if !st.pr.repo.trim().is_empty() {
+            state_repo = Some(st.pr.repo.trim().to_string());
+        } else {
+            state_repo = st
+                .issues
+                .linked
+                .iter()
+                .find_map(|item| (!item.repo.trim().is_empty()).then(|| item.repo.trim().to_string()));
+        }
+        state_title_fallback = st
+            .issues
+            .linked
+            .iter()
+            .find_map(|item| {
+                let t = item.title.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .or_else(|| {
+                let g = st.goal.trim();
+                (!g.is_empty()).then(|| g.to_string())
+            });
+    }
+
+    let dir = current_dir_fallback(cwd);
+    let repo = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or(state_repo)
+        .or_else(|| detect_repo_from_git_config(&workspace_paths, Some(&dir)));
+    let Some(repo) = repo else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let cached_snap = cache_store
+        .load()
+        .and_then(|c| c.find_repo(&repo).cloned());
+    let snap = if refresh || cached_snap.is_none() {
+        let fetch_files = !files.is_empty() || pr_num.is_some();
+        match refresh_work_snapshot(&cache_store, &repo, fetch_files, gh_bin.as_deref()) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Error fetching work cache for {}: {}", repo, err);
+                return 1;
+            }
+        }
+    } else {
+        cached_snap.unwrap()
+    };
+
+    if title.trim().is_empty() {
+        if let Some(n) = issue_num {
+            if let Some(found) = snap.issues.iter().find(|it| it.number == n) {
+                title = found.title.clone();
+            }
+        }
+    }
+    if let Some(n) = pr_num {
+        if let Some(found) = snap.prs.iter().find(|p| p.number == n) {
+            if title.trim().is_empty() {
+                title = found.title.clone();
+            }
+            issue_refs.extend(found.closes_issues.iter().copied());
+            files.extend(found.files.iter().cloned());
+        }
+    }
+    if title.trim().is_empty() {
+        if let Some(fallback) = state_title_fallback {
+            title = fallback;
+        }
+    }
+
+    issue_refs.retain(|&n| n >= 1);
+    issue_refs.sort_unstable();
+    issue_refs.dedup();
+    exclude_issue_numbers.sort_unstable();
+    exclude_issue_numbers.dedup();
+    exclude_pr_numbers.sort_unstable();
+    exclude_pr_numbers.dedup();
+    acked_numbers.sort_unstable();
+    acked_numbers.dedup();
+
+    let query = DuplicateQuery {
+        title: &title,
+        body: &body,
+        issue_refs: &issue_refs,
+        files: &files,
+        exclude_issue_numbers: &exclude_issue_numbers,
+        exclude_pr_numbers: &exclude_pr_numbers,
+        acked_numbers: &acked_numbers,
+        workspace_paths: &workspace_paths,
+        min_score: threshold,
+    };
+    let candidates = check_duplicates_against_snapshot(&snap, &query);
+    let has_high_confidence = is_high_confidence_dup(&candidates);
+    let clean = !has_high_confidence;
+
+    if as_json {
+        let out = json!({
+            "repo": snap.repo,
+            "candidates": candidates,
+            "has_high_confidence": has_high_confidence,
+            "clean": clean,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if candidates.is_empty() {
+        println!(
+            "No duplicates found for {} (threshold={:.2}).",
+            snap.repo, threshold
+        );
+    } else {
+        println!(
+            "Duplicate check for {} (candidates={}, high_confidence={}, threshold={:.2}):",
+            snap.repo,
+            candidates.len(),
+            has_high_confidence,
+            threshold
+        );
+        for c in &candidates {
+            let label = if c.is_pr {
+                format!("PR#{}", c.number)
+            } else {
+                format!("#{}", c.number)
+            };
+            println!(
+                "  - {} [{:?}] {:.0}% {} — {}",
+                label,
+                c.kind,
+                c.score * 100.0,
+                c.title,
+                c.reason
+            );
+        }
+    }
+
+    if strict && has_high_confidence {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_issue_audit(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut with_files = false;
+    let mut threshold = 0.60_f64;
+    let mut strict = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--with-files" => with_files = true,
+            "--strict" => strict = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--threshold"]) {
+                        Ok(Some(v)) => {
+                            match parse_threshold_arg(&v) {
+                                Ok(t) => threshold = t,
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue audit: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let snap = match refresh_work_snapshot(&cache_store, &repo, with_files, gh_bin.as_deref()) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error auditing duplicates for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let audit = audit_repo_work_duplicates(&snap, threshold);
+    let clean = audit.is_clean();
+
+    if as_json {
+        let out = json!({
+            "repo": audit.repo,
+            "open_issues": audit.open_issues,
+            "open_prs": audit.open_prs,
+            "duplicate_issue_pairs": audit.duplicate_issue_pairs,
+            "duplicate_pr_pairs": audit.duplicate_pr_pairs,
+            "multi_pr_issue_collisions": audit.multi_pr_issue_collisions,
+            "clean": clean,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!(
+            "Duplicate audit for {} (open_issues={}, open_prs={}, threshold={:.2}, clean={})",
+            audit.repo, audit.open_issues, audit.open_prs, threshold, clean
+        );
+        print_duplicate_pairs("Multi-PR issue collisions", &audit.multi_pr_issue_collisions);
+        print_duplicate_pairs("Duplicate PR pairs", &audit.duplicate_pr_pairs);
+        print_duplicate_pairs("Duplicate issue pairs", &audit.duplicate_issue_pairs);
+    }
+
+    if strict && !clean {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_issue_ack_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--clear" {
+            clear = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--number"]) {
+                    Ok(Some(v)) => {
+                        match parse_positive_u64_arg(&v, "--number") {
+                            Ok(n) => numbers.push(n),
+                            Err(err) => {
+                                eprintln!("{}", err);
+                                return 2;
+                            }
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for issue ack-dup: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(id) = cid else {
+        eprintln!("issue ack-dup requires --conversation-id");
+        return 2;
+    };
+    if clear == !numbers.is_empty() {
+        eprintln!("issue ack-dup requires either --number N or --clear (mutually exclusive)");
+        return 2;
+    }
+
+    let store = BoulderStore::new(state_dir);
+    let Some(_lock) = store.lock_for(&id) else {
+        eprintln!("Error: failed to acquire state lock for {}", id);
+        return 1;
+    };
+    let (mut state, status) = store.load(&id);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+        return 1;
+    }
+
+    if clear {
+        state.issues.acked_duplicate_numbers.clear();
+    } else {
+        state.issues.acked_duplicate_numbers.extend(numbers);
+        state.issues.acked_duplicate_numbers.sort_unstable();
+        state.issues.acked_duplicate_numbers.dedup();
+    }
+    state.issues.last_updated_at = now_secs();
+
+    if let Err(err) = store.save(&mut state) {
+        eprintln!("Error saving acked duplicates: {}", err);
+        return 1;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "conversation_id": state.conversation_id,
+            "acked_duplicate_numbers": state.issues.acked_duplicate_numbers,
+        }))
+        .unwrap()
+    );
+    0
+}
+
+fn cmd_milestone(args: &[String], state_dir: Option<&Path>) -> i32 {
+    if args.is_empty() {
+        eprintln!(
+            "milestone requires subcommand: status | list | sync | create | update | close | assign | audit | clear"
+        );
+        return 2;
+    }
+    match args[0].as_str() {
+        "status" => cmd_milestone_status(&args[1..], state_dir),
+        "list" => cmd_milestone_list(&args[1..], state_dir),
+        "sync" => cmd_milestone_sync(&args[1..], state_dir),
+        "create" => cmd_milestone_create(&args[1..], state_dir),
+        "update" => cmd_milestone_update(&args[1..], state_dir),
+        "close" => cmd_milestone_close(&args[1..], state_dir),
+        "assign" => cmd_milestone_assign(&args[1..], state_dir),
+        "audit" => cmd_milestone_audit(&args[1..], state_dir),
+        "clear" => cmd_milestone_clear(&args[1..], state_dir),
+        other => {
+            eprintln!(
+                "Unknown milestone subcommand: {} (expected status|list|sync|create|update|close|assign|audit|clear)",
+                other
+            );
+            2
+        }
+    }
+}
+
+fn cmd_milestone_status(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for milestone status: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(id) = cid else {
+        eprintln!("milestone status requires --conversation-id");
+        return 2;
+    };
+
+    let store = BoulderStore::new(state_dir);
+    let (state, status) = store.load(&id);
+    let repo = if !state.pr.repo.trim().is_empty() {
+        Some(state.pr.repo.trim().to_string())
+    } else if let Some(linked_repo) = state
+        .issues
+        .linked
+        .iter()
+        .find_map(|item| (!item.repo.trim().is_empty()).then(|| item.repo.trim().to_string()))
+    {
+        Some(linked_repo)
+    } else {
+        let eff_cwd = cwd.as_deref().map(str::to_string).or_else(|| {
+            if state.workspace_paths.is_empty() {
+                env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
+        detect_repo_from_git_config(&state.workspace_paths, eff_cwd.as_deref())
+    };
+
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    let cached_milestones: Vec<MilestoneInfo> = repo
+        .as_deref()
+        .and_then(|r| {
+            cache_store
+                .load()
+                .and_then(|c| c.find_repo(r).map(|entry| entry.milestones.clone()))
+        })
+        .unwrap_or_default();
+    let today = today_utc_ymd();
+    let (completable, overdue) = milestone_alerts(&cached_milestones, &today);
+
+    if as_json {
+        let out = json!({
+            "status": status,
+            "conversation_id": state.conversation_id,
+            "repo": repo,
+            "cache_path": cache_store.path().to_string_lossy(),
+            "issue_milestone": state.issues.milestone,
+            "issue_milestone_number": state.issues.milestone_number,
+            "linked_issues": state.issues.linked,
+            "pr_milestone": state.pr.milestone,
+            "pr_milestone_number": state.pr.milestone_number,
+            "cached_milestones": cached_milestones,
+            "completable": completable,
+            "overdue": overdue,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    let issue_ms = format_milestone_label(state.issues.milestone_number, &state.issues.milestone)
+        .unwrap_or_else(|| "-".to_string());
+    let pr_ms = format_milestone_label(state.pr.milestone_number, &state.pr.milestone)
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "Milestone [{}] ({:?}): repo={} issue={} pr={}",
+        state.conversation_id,
+        status,
+        repo.as_deref().unwrap_or("-"),
+        issue_ms,
+        pr_ms
+    );
+    for item in &state.issues.linked {
+        let item_ms = format_milestone_label(item.milestone_number, &item.milestone)
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "  - issue {}#{} milestone={}",
+            if item.repo.is_empty() { "-" } else { &item.repo },
+            item.number,
+            item_ms
+        );
+    }
+    if cached_milestones.is_empty() {
+        println!("Cached milestones: none");
+    } else {
+        println!("Cached milestones ({}):", cached_milestones.len());
+        for m in &cached_milestones {
+            println!(
+                "  - #{} {} [{}] due={} open={} closed={}",
+                m.number,
+                m.title,
+                m.state,
+                if m.due_on.is_empty() { "-" } else { &m.due_on },
+                m.open_issues,
+                m.closed_issues
+            );
+        }
+    }
+    for m in &completable {
+        println!(
+            "ALERT completable: #{} {} (open=0, closed={})",
+            m.number, m.title, m.closed_issues
+        );
+    }
+    for m in &overdue {
+        println!(
+            "ALERT overdue: #{} {} (due={}, open={})",
+            m.number, m.title, m.due_on, m.open_issues
+        );
+    }
+    0
+}
+
+fn cmd_milestone_list(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut refresh = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--refresh" => refresh = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for milestone list: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let dir = current_dir_fallback(cwd);
+    let Some(repo) = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| detect_repo_from_git_config(&[dir.clone()], Some(&dir)))
+    else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    let (milestones, updated_at) = if refresh {
+        let fetched = match fetch_repo_milestones_via_gh(&repo, "open", gh_bin.as_deref()) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("Error fetching milestones for {}: {}", repo, err);
+                return 1;
+            }
+        };
+        let cache = match cache_store.upsert_repo(&repo, fetched) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Error saving milestone cache: {}", err);
+                return 1;
+            }
+        };
+        if let Some(entry) = cache.find_repo(&repo) {
+            (entry.milestones.clone(), entry.updated_at)
+        } else {
+            (Vec::new(), 0.0)
+        }
+    } else if let Some(entry) = cache_store.load().and_then(|c| c.find_repo(&repo).cloned()) {
+        (entry.milestones, entry.updated_at)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    let today = today_utc_ymd();
+    let (completable, overdue) = milestone_alerts(&milestones, &today);
+    if as_json {
+        let out = json!({
+            "cache_path": cache_store.path().to_string_lossy(),
+            "repo": repo,
+            "updated_at": updated_at,
+            "milestones": milestones,
+            "completable": completable,
+            "overdue": overdue,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    if milestones.is_empty() {
+        println!(
+            "No cached milestones for {} (use --refresh or `agentwf milestone sync`)",
+            repo
+        );
+        return 0;
+    }
+    println!("Milestones for {} ({}):", repo, milestones.len());
+    for m in &milestones {
+        println!(
+            "  - #{} {} [{}] due={} open={} closed={}",
+            m.number,
+            m.title,
+            m.state,
+            if m.due_on.is_empty() { "-" } else { &m.due_on },
+            m.open_issues,
+            m.closed_issues
+        );
+    }
+    for m in &completable {
+        println!(
+            "ALERT completable: #{} {} (open=0, closed={})",
+            m.number, m.title, m.closed_issues
+        );
+    }
+    for m in &overdue {
+        println!(
+            "ALERT overdue: #{} {} (due={}, open={})",
+            m.number, m.title, m.due_on, m.open_issues
+        );
+    }
+    0
+}
+
+fn cmd_milestone_sync(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut state_filter = "open".to_string();
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                Ok(Some(v)) => {
+                    repo_arg = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--state"]) {
+                    Ok(Some(v)) => {
+                        let norm = v.trim().to_ascii_lowercase();
+                        if !matches!(norm.as_str(), "open" | "closed" | "all") {
+                            eprintln!("Invalid --state: {} (expected open|closed|all)", v);
+                            return 2;
+                        }
+                        state_filter = norm;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                    Ok(Some(v)) => {
+                        gh_bin = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for milestone sync: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let dir = current_dir_fallback(cwd);
+    let Some(repo) = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| detect_repo_from_git_config(&[dir.clone()], Some(&dir)))
+    else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let fetched = match fetch_repo_milestones_via_gh(&repo, &state_filter, gh_bin.as_deref()) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("Error syncing milestones for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    let cache = match cache_store.upsert_repo(&repo, fetched) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Error saving milestone cache: {}", err);
+            return 1;
+        }
+    };
+    let milestones = cache
+        .find_repo(&repo)
+        .map(|e| e.milestones.clone())
+        .unwrap_or_default();
+    let today = today_utc_ymd();
+    let (completable, overdue) = milestone_alerts(&milestones, &today);
+
+    if as_json {
+        let out = json!({
+            "cache_path": cache_store.path().to_string_lossy(),
+            "repo": repo,
+            "state": state_filter,
+            "count": milestones.len(),
+            "milestones": milestones,
+            "completable": completable,
+            "overdue": overdue,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!(
+        "Synced {} milestone(s) for {} (state={}) -> {}",
+        milestones.len(),
+        repo,
+        state_filter,
+        cache_store.path().display()
+    );
+    for m in &completable {
+        println!(
+            "ALERT completable: #{} {} (open=0, closed={})",
+            m.number, m.title, m.closed_issues
+        );
+    }
+    for m in &overdue {
+        println!(
+            "ALERT overdue: #{} {} (due={}, open={})",
+            m.number, m.title, m.due_on, m.open_issues
+        );
+    }
+    0
+}
+
+fn resolve_repo_for_cli(repo_arg: Option<String>, cwd: Option<String>) -> Option<String> {
+    let dir = current_dir_fallback(cwd);
+    repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| detect_repo_from_git_config(&[dir.clone()], Some(&dir)))
+}
+
+fn print_milestone_mutation(
+    action: &str,
+    repo: &str,
+    cache_store: &MilestoneCacheStore,
+    milestone: &MilestoneInfo,
+    as_json: bool,
+) {
+    if as_json {
+        let out = json!({
+            "cache_path": cache_store.path().to_string_lossy(),
+            "repo": repo,
+            "milestone": milestone,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!(
+            "{} milestone #{} {} [{}] due={} for {} -> {}",
+            action,
+            milestone.number,
+            milestone.title,
+            milestone.state,
+            if milestone.due_on.is_empty() {
+                "-"
+            } else {
+                &milestone.due_on
+            },
+            repo,
+            cache_store.path().display()
+        );
+    }
+}
+
+fn cmd_milestone_create(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut title: Option<String> = None;
+    let mut due_on: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--title"]) {
+                Ok(Some(v)) => {
+                    if v.trim().is_empty() {
+                        eprintln!("--title must be non-empty");
+                        return 2;
+                    }
+                    title = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--due"]) {
+                    Ok(Some(v)) => {
+                        match normalize_due_on_iso(&v) {
+                            Ok(iso) => due_on = Some(iso),
+                            Err(err) => {
+                                eprintln!("Invalid --due: {}", err);
+                                return 2;
+                            }
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--description"]) {
+                    Ok(Some(v)) => {
+                        description = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                    Ok(Some(v)) => {
+                        gh_bin = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for milestone create: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(title) = title else {
+        eprintln!("milestone create requires --title");
+        return 2;
+    };
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let created = match create_repo_milestone_via_gh(
+        &repo,
+        &title,
+        due_on.as_deref(),
+        description.as_deref(),
+        gh_bin.as_deref(),
+    ) {
+        Ok(ms) => ms,
+        Err(err) => {
+            eprintln!("Error creating milestone for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    if let Err(err) = cache_store.upsert_single(&repo, created.clone()) {
+        eprintln!("Error saving milestone cache: {}", err);
+        return 1;
+    }
+    print_milestone_mutation("Created", &repo, &cache_store, &created, as_json);
+    0
+}
+
+fn cmd_milestone_update(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut number: Option<u64> = None;
+    let mut title: Option<String> = None;
+    let mut due_on: Option<String> = None;
+    let mut clear_due_on = false;
+    let mut description: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--number"]) {
+                Ok(Some(v)) => {
+                    match v.trim().parse::<u64>() {
+                        Ok(n) if n >= 1 => number = Some(n),
+                        _ => {
+                            eprintln!(
+                                "Invalid --number: {} (expected positive integer >= 1)",
+                                v
+                            );
+                            return 2;
+                        }
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--title"]) {
+                    Ok(Some(v)) => {
+                        if v.trim().is_empty() {
+                            eprintln!("--title must be non-empty");
+                            return 2;
+                        }
+                        title = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--due"]) {
+                    Ok(Some(v)) => {
+                        let trimmed = v.trim();
+                        if trimmed.eq_ignore_ascii_case("none")
+                            || trimmed.eq_ignore_ascii_case("null")
+                        {
+                            clear_due_on = true;
+                            due_on = None;
+                        } else {
+                            match normalize_due_on_iso(trimmed) {
+                                Ok(iso) => {
+                                    due_on = Some(iso);
+                                    clear_due_on = false;
+                                }
+                                Err(err) => {
+                                    eprintln!("Invalid --due: {}", err);
+                                    return 2;
+                                }
+                            }
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--description"]) {
+                    Ok(Some(v)) => {
+                        description = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--state"]) {
+                    Ok(Some(v)) => {
+                        let norm = v.trim().to_ascii_lowercase();
+                        if !matches!(norm.as_str(), "open" | "closed") {
+                            eprintln!("Invalid --state: {} (expected open|closed)", v);
+                            return 2;
+                        }
+                        state = Some(norm);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                    Ok(Some(v)) => {
+                        gh_bin = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for milestone update: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(number) = number else {
+        eprintln!("milestone update requires --number");
+        return 2;
+    };
+    if title.is_none()
+        && due_on.is_none()
+        && !clear_due_on
+        && description.is_none()
+        && state.is_none()
+    {
+        eprintln!(
+            "milestone update requires at least one of --title, --due, --description, or --state"
+        );
+        return 2;
+    }
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let updated = match update_repo_milestone_via_gh(
+        &repo,
+        number,
+        title.as_deref(),
+        due_on.as_deref(),
+        clear_due_on,
+        description.as_deref(),
+        state.as_deref(),
+        gh_bin.as_deref(),
+    ) {
+        Ok(ms) => ms,
+        Err(err) => {
+            eprintln!("Error updating milestone #{} for {}: {}", number, repo, err);
+            return 1;
+        }
+    };
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    if let Err(err) = cache_store.upsert_single(&repo, updated.clone()) {
+        eprintln!("Error saving milestone cache: {}", err);
+        return 1;
+    }
+    print_milestone_mutation("Updated", &repo, &cache_store, &updated, as_json);
+    0
+}
+
+fn cmd_milestone_close(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut number: Option<u64> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--number"]) {
+                Ok(Some(v)) => {
+                    match v.trim().parse::<u64>() {
+                        Ok(n) if n >= 1 => number = Some(n),
+                        _ => {
+                            eprintln!(
+                                "Invalid --number: {} (expected positive integer >= 1)",
+                                v
+                            );
+                            return 2;
+                        }
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--cwd"]) {
+                    Ok(Some(v)) => {
+                        cwd = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                    Ok(Some(v)) => {
+                        gh_bin = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for milestone close: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(number) = number else {
+        eprintln!("milestone close requires --number");
+        return 2;
+    };
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let closed = match update_repo_milestone_via_gh(
+        &repo,
+        number,
+        None,
+        None,
+        false,
+        None,
+        Some("closed"),
+        gh_bin.as_deref(),
+    ) {
+        Ok(ms) => ms,
+        Err(err) => {
+            eprintln!("Error closing milestone #{} for {}: {}", number, repo, err);
+            return 1;
+        }
+    };
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    if let Err(err) = cache_store.upsert_single(&repo, closed.clone()) {
+        eprintln!("Error saving milestone cache: {}", err);
+        return 1;
+    }
+    print_milestone_mutation("Closed", &repo, &cache_store, &closed, as_json);
+    0
+}
+
+fn cmd_milestone_assign(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut ms_number: Option<u64> = None;
+    let mut ms_title: Option<String> = None;
+    let mut issue_num: Option<u64> = None;
+    let mut pr_number: Option<u64> = None;
+    let mut assign_pr = false;
+    let mut apply = false;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut gh_bin: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--pr" => assign_pr = true,
+            "--apply" => apply = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                    Ok(Some(v)) => {
+                        if let Err(err) = set_single_cid(&mut cid, v) {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--number"]) {
+                        Ok(Some(v)) => {
+                            match v.trim().parse::<u64>() {
+                                Ok(n) if n >= 1 => ms_number = Some(n),
+                                _ => {
+                                    eprintln!(
+                                        "Invalid --number: {} (expected positive integer >= 1)",
+                                        v
+                                    );
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--title"]) {
+                        Ok(Some(v)) => {
+                            if v.trim().is_empty() {
+                                eprintln!("--title must be non-empty");
+                                return 2;
+                            }
+                            ms_title = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--issue"]) {
+                        Ok(Some(v)) => {
+                            match v.trim().parse::<u64>() {
+                                Ok(n) if n >= 1 => issue_num = Some(n),
+                                _ => {
+                                    eprintln!(
+                                        "Invalid --issue: {} (expected positive integer >= 1)",
+                                        v
+                                    );
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--pr-number"]) {
+                        Ok(Some(v)) => {
+                            match v.trim().parse::<u64>() {
+                                Ok(n) if n >= 1 => pr_number = Some(n),
+                                _ => {
+                                    eprintln!(
+                                        "Invalid --pr-number: {} (expected positive integer >= 1)",
+                                        v
+                                    );
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--repo"]) {
+                        Ok(Some(v)) => {
+                            repo_arg = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for milestone assign: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if issue_num.is_some() && pr_number.is_some() {
+        eprintln!("milestone assign cannot accept both --issue and --pr-number");
+        return 2;
+    }
+    if ms_number.is_some() == ms_title.is_some() {
+        eprintln!("milestone assign requires exactly one of --number or --title");
+        return 2;
+    }
+
+    if !apply {
+        let Some(id) = cid else {
+            eprintln!("milestone assign requires --conversation-id");
+            return 2;
+        };
+        if pr_number.is_some() {
+            eprintln!("--pr-number requires --apply");
+            return 2;
+        }
+        let store = BoulderStore::new(state_dir);
+        let Some(_lock) = store.lock_for(&id) else {
+            eprintln!("Error: failed to acquire state lock for {}", id);
+            return 1;
+        };
+        let (mut state, status) = store.load(&id);
+        if status == LoadStatus::Corrupt {
+            eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+            return 1;
+        }
+
+        let now = now_secs();
+        let update_default = issue_num.is_none() && !assign_pr;
+        if issue_num.is_some() || update_default {
+            apply_milestone_update(
+                &mut state.issues.milestone_number,
+                &mut state.issues.milestone,
+                ms_number,
+                ms_title.as_deref(),
+                false,
+            );
+            state.issues.last_updated_at = now;
+        }
+        if let Some(target_issue) = issue_num {
+            for item in &mut state.issues.linked {
+                if item.number == target_issue {
+                    apply_milestone_update(
+                        &mut item.milestone_number,
+                        &mut item.milestone,
+                        ms_number,
+                        ms_title.as_deref(),
+                        false,
+                    );
+                    item.updated_at = now;
+                }
+            }
+        }
+        let pr_open_or_numbered =
+            state.pr.state.eq_ignore_ascii_case("OPEN") || state.pr.number.is_some();
+        if assign_pr || (update_default && pr_open_or_numbered) {
+            apply_milestone_update(
+                &mut state.pr.milestone_number,
+                &mut state.pr.milestone,
+                ms_number,
+                ms_title.as_deref(),
+                false,
+            );
+            state.pr.updated_at = now;
+        }
+
+        if let Err(err) = store.save(&mut state) {
+            eprintln!("Error saving milestone state: {}", err);
+            return 1;
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "conversation_id": state.conversation_id,
+                "issues": state.issues,
+                "pr": state.pr,
+            }))
+            .unwrap()
+        );
+        return 0;
+    }
+
+    // --apply path: resolve repo, milestone_number, and target_number before calling gh.
+    let store = BoulderStore::new(state_dir);
+    let snapshot = if let Some(ref id) = cid {
+        let (st, status) = store.load(id);
+        if status == LoadStatus::Corrupt {
+            eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+            return 1;
+        }
+        Some(st)
+    } else {
+        if issue_num.is_none() && pr_number.is_none() {
+            eprintln!(
+                "milestone assign --apply without --conversation-id requires --issue or --pr-number"
+            );
+            return 2;
+        }
+        None
+    };
+
+    let dir = current_dir_fallback(cwd);
+    let repo = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            snapshot.as_ref().and_then(|st| {
+                let pr_repo = st.pr.repo.trim();
+                if !pr_repo.is_empty() {
+                    Some(pr_repo.to_string())
+                } else {
+                    st.issues.linked.iter().find_map(|item| {
+                        let r = item.repo.trim();
+                        (!r.is_empty()).then(|| r.to_string())
+                    })
+                }
+            })
+        })
+        .or_else(|| {
+            let ws = snapshot
+                .as_ref()
+                .map(|st| st.workspace_paths.as_slice())
+                .unwrap_or(&[]);
+            detect_repo_from_git_config(ws, Some(&dir))
+        });
+    let Some(repo) = repo else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let resolved_ms_number = if let Some(n) = ms_number {
+        n
+    } else {
+        let title_needle = ms_title.as_deref().unwrap_or("").trim();
+        let cache_store = MilestoneCacheStore::new(state_dir);
+        let found = cache_store.load().and_then(|cache| {
+            cache.find_repo(&repo).and_then(|entry| {
+                entry
+                    .milestones
+                    .iter()
+                    .find(|m| {
+                        m.state.eq_ignore_ascii_case("open")
+                            && m.title.trim().eq_ignore_ascii_case(title_needle)
+                    })
+                    .or_else(|| {
+                        entry
+                            .milestones
+                            .iter()
+                            .find(|m| m.title.trim().eq_ignore_ascii_case(title_needle))
+                    })
+                    .map(|m| m.number)
+            })
+        });
+        let Some(n) = found else {
+            eprintln!(
+                "Error: milestone {:?} not found in cache for {}; pass --number or run `agentwf milestone sync --repo {}`",
+                title_needle, repo, repo
+            );
+            return 1;
+        };
+        n
+    };
+
+    let target_number = if let Some(n) = issue_num {
+        n
+    } else if let Some(n) = pr_number {
+        n
+    } else if let Some(ref st) = snapshot {
+        let pr_open = st.pr.state.eq_ignore_ascii_case("OPEN")
+            || (st.pr.state.is_empty() && st.pr.number.is_some());
+        if (assign_pr || pr_open) && st.pr.number.is_some() {
+            st.pr.number.unwrap()
+        } else {
+            eprintln!(
+                "Error: could not resolve target issue/PR number from state; pass --issue N or --pr-number N"
+            );
+            return 2;
+        }
+    } else {
+        eprintln!(
+            "milestone assign --apply without --conversation-id requires --issue or --pr-number"
+        );
+        return 2;
+    };
+
+    if let Err(err) = assign_issue_milestone_via_gh(
+        &repo,
+        target_number,
+        resolved_ms_number,
+        gh_bin.as_deref(),
+    ) {
+        eprintln!(
+            "Error assigning milestone #{} to {}#{}: {}",
+            resolved_ms_number, repo, target_number, err
+        );
+        return 1;
+    }
+
+    if let Some(id) = cid {
+        let Some(_lock) = store.lock_for(&id) else {
+            eprintln!("Error: failed to acquire state lock for {}", id);
+            return 1;
+        };
+        let (mut state, status) = store.load(&id);
+        if status == LoadStatus::Corrupt {
+            eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+            return 1;
+        }
+
+        let now = now_secs();
+        let effective_assign_pr = assign_pr || pr_number.is_some();
+        let update_default = issue_num.is_none() && !effective_assign_pr;
+        if issue_num.is_some() || update_default {
+            apply_milestone_update(
+                &mut state.issues.milestone_number,
+                &mut state.issues.milestone,
+                Some(resolved_ms_number),
+                ms_title.as_deref(),
+                false,
+            );
+            state.issues.last_updated_at = now;
+        }
+        if let Some(target_issue) = issue_num {
+            for item in &mut state.issues.linked {
+                if item.number == target_issue {
+                    apply_milestone_update(
+                        &mut item.milestone_number,
+                        &mut item.milestone,
+                        Some(resolved_ms_number),
+                        ms_title.as_deref(),
+                        false,
+                    );
+                    item.updated_at = now;
+                }
+            }
+        }
+        let pr_open_or_numbered =
+            state.pr.state.eq_ignore_ascii_case("OPEN") || state.pr.number.is_some();
+        if effective_assign_pr || (update_default && pr_open_or_numbered) {
+            apply_milestone_update(
+                &mut state.pr.milestone_number,
+                &mut state.pr.milestone,
+                Some(resolved_ms_number),
+                ms_title.as_deref(),
+                false,
+            );
+            state.pr.updated_at = now;
+        }
+
+        if let Err(err) = store.save(&mut state) {
+            eprintln!("Error saving milestone state: {}", err);
+            return 1;
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "applied": true,
+                "repo": repo,
+                "target_number": target_number,
+                "milestone_number": resolved_ms_number,
+                "conversation_id": state.conversation_id,
+                "issues": state.issues,
+                "pr": state.pr,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "applied": true,
+                "repo": repo,
+                "target_number": target_number,
+                "milestone_number": resolved_ms_number,
+            }))
+            .unwrap()
+        );
+    }
+    0
+}
+
+fn cmd_milestone_audit(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut cli_excludes: Vec<u64> = Vec::new();
+    let mut cli_exclude_labels: Vec<String> = Vec::new();
+    let mut strict = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--json" => as_json = true,
+            "--strict" => strict = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--exclude"]) {
+                        Ok(Some(v)) => {
+                            match v.trim().parse::<u64>() {
+                                Ok(n) if n >= 1 => cli_excludes.push(n),
+                                _ => {
+                                    eprintln!(
+                                        "Invalid --exclude: {} (expected positive integer >= 1)",
+                                        v
+                                    );
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--exclude-label"]) {
+                        Ok(Some(v)) => {
+                            let trimmed = v.trim();
+                            if trimmed.is_empty() {
+                                eprintln!("--exclude-label must be non-empty");
+                                return 2;
+                            }
+                            cli_exclude_labels.push(trimmed.to_string());
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for milestone audit: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let dir = current_dir_fallback(cwd);
+    let Some(repo) = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or_else(|| detect_repo_from_git_config(&[dir.clone()], Some(&dir)))
+    else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cfg = load_project_config(&[], Some(&dir));
+    let mut excludes = cfg.milestone_exclude_issues;
+    excludes.extend(cli_excludes);
+    excludes.retain(|&n| n >= 1);
+    excludes.sort_unstable();
+    excludes.dedup();
+
+    let mut exclude_labels: Vec<String> = cfg
+        .milestone_exclude_labels
+        .into_iter()
+        .chain(cli_exclude_labels)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    exclude_labels.sort();
+    exclude_labels.dedup();
+
+    let fetched = match fetch_repo_milestones_via_gh(&repo, "open", gh_bin.as_deref()) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("Error fetching open milestones for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let cache_store = MilestoneCacheStore::new(state_dir);
+    let cache = match cache_store.upsert_repo(&repo, fetched) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Error saving milestone cache: {}", err);
+            return 1;
+        }
+    };
+    let open_milestones = cache
+        .find_repo(&repo)
+        .map(|e| e.milestones.clone())
+        .unwrap_or_default();
+
+    let unassigned = match fetch_unassigned_items_via_gh_filtered(
+        &repo,
+        &excludes,
+        &exclude_labels,
+        gh_bin.as_deref(),
+    ) {
+        Ok(items) => items,
+        Err(err) => {
+            eprintln!("Error fetching unassigned items for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let mut unassigned_issues = Vec::new();
+    let mut unassigned_prs = Vec::new();
+    for (num, title, is_pr) in unassigned {
+        let entry = json!({ "number": num, "title": title });
+        if is_pr {
+            unassigned_prs.push(entry);
+        } else {
+            unassigned_issues.push(entry);
+        }
+    }
+
+    let today = today_utc_ymd();
+    let (completable, overdue) = milestone_alerts(&open_milestones, &today);
+    let clean = unassigned_issues.is_empty()
+        && unassigned_prs.is_empty()
+        && completable.is_empty()
+        && overdue.is_empty();
+
+    if as_json {
+        let out = json!({
+            "repo": repo,
+            "excluded_issues": excludes,
+            "excluded_labels": exclude_labels,
+            "clean": clean,
+            "open_milestones": open_milestones,
+            "unassigned_issues": unassigned_issues,
+            "unassigned_prs": unassigned_prs,
+            "completable": completable,
+            "overdue": overdue,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!(
+            "Milestone audit for {} (open_milestones={}, excluded={:?}, excluded_labels={:?}, clean={})",
+            repo,
+            open_milestones.len(),
+            excludes,
+            exclude_labels,
+            clean
+        );
+        println!(
+            "Unassigned issues: {} | Unassigned PRs: {}",
+            unassigned_issues.len(),
+            unassigned_prs.len()
+        );
+        for item in &unassigned_issues {
+            println!(
+                "  - issue #{} {}",
+                item["number"].as_u64().unwrap_or(0),
+                item["title"].as_str().unwrap_or("")
+            );
+        }
+        for item in &unassigned_prs {
+            println!(
+                "  - pr #{} {}",
+                item["number"].as_u64().unwrap_or(0),
+                item["title"].as_str().unwrap_or("")
+            );
+        }
+        for m in &completable {
+            println!(
+                "ALERT completable: #{} {} (open=0, closed={})",
+                m.number, m.title, m.closed_issues
+            );
+        }
+        for m in &overdue {
+            println!(
+                "ALERT overdue: #{} {} (due={}, open={})",
+                m.number, m.title, m.due_on, m.open_issues
+            );
+        }
+    }
+
+    if strict && !clean {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_milestone_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let cid = match require_single_cid(args, "milestone clear") {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let store = BoulderStore::new(state_dir);
+    let Some(_lock) = store.lock_for(&cid) else {
+        eprintln!("Error: failed to acquire state lock for {}", cid);
+        return 1;
+    };
+    let (mut state, status) = store.load(&cid);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", cid);
+        return 1;
+    }
+    if status == LoadStatus::Missing {
+        println!("No state file for {}", cid);
+        return 0;
+    }
+
+    let now = now_secs();
+    state.issues.milestone.clear();
+    state.issues.milestone_number = None;
+    for item in &mut state.issues.linked {
+        item.milestone.clear();
+        item.milestone_number = None;
+        item.updated_at = now;
+    }
+    state.issues.last_updated_at = now;
+    state.pr.milestone.clear();
+    state.pr.milestone_number = None;
+    state.pr.updated_at = now;
+
+    if let Err(err) = store.save(&mut state) {
+        eprintln!("Error clearing milestone state: {}", err);
+        return 1;
+    }
+    println!("Cleared milestone state in {}", state.conversation_id);
     0
 }
 
@@ -2443,6 +5254,7 @@ pub fn run(args: &[String]) -> i32 {
         "clear" => cmd_clear(sub_args, sd),
         "plan" => cmd_plan(sub_args, sd),
         "issue" => cmd_issue(sub_args, sd),
+        "milestone" => cmd_milestone(sub_args, sd),
         "swarm" => cmd_swarm(sub_args, sd),
         "routing" => cmd_routing(sub_args, sd),
         "pr" => cmd_pr(sub_args, sd),
@@ -2454,5 +5266,1432 @@ pub fn run(args: &[String]) -> i32 {
             print_usage();
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_tmp_dir(tag: &str) -> PathBuf {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "agentwf-cli-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_args(state_dir: &Path, args: &[&str]) -> i32 {
+        let mut full = vec!["--state-dir".to_string(), state_dir.to_string_lossy().into_owned()];
+        full.extend(args.iter().map(|s| s.to_string()));
+        run(&full)
+    }
+
+    #[cfg(unix)]
+    fn write_fake_gh(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-gh");
+        let body = r#"#!/bin/sh
+case "$2" in
+  repos/*/milestones*)
+    cat <<'EOF'
+[
+  {"number": 1, "title": "M1 Done", "state": "open", "due_on": "2020-01-01T00:00:00Z", "open_issues": 0, "closed_issues": 3, "description": "ready"},
+  {"number": 2, "title": "M2 Active", "state": "open", "due_on": "2020-01-02T00:00:00Z", "open_issues": 2, "closed_issues": 1, "description": "overdue"}
+]
+EOF
+    ;;
+  repos/*/issues*)
+    cat <<'EOF'
+[
+  {"number": 10, "title": "Excluded ledger"},
+  {"number": 11, "title": "CLI excluded"},
+  {"number": 12, "title": "Needs milestone"},
+  {"number": 13, "title": "PR needs milestone", "pull_request": {"url": "https://example.invalid/pr/13"}}
+]
+EOF
+    ;;
+  *)
+    echo "unexpected endpoint: $2" >&2
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn clear_older_than_validation_and_pruning() {
+        let tmp = make_tmp_dir("clear-ttl");
+        let sd = tmp.join("state");
+        fs::create_dir_all(&sd).unwrap();
+        let store = BoulderStore::new(Some(&sd));
+
+        // Validation errors.
+        assert_eq!(run_args(&sd, &["clear", "--older-than", "0"]), 2);
+        assert_eq!(run_args(&sd, &["clear", "--older-than", "abc"]), 2);
+        assert_eq!(run_args(&sd, &["clear", "--older-than", "7", "--all"]), 2);
+        assert_eq!(run_args(&sd, &["clear", "--older-than", "7", "-c", "c1"]), 2);
+        assert_eq!(
+            run_args(&sd, &["clear", "--older-than", "7", "--older-than", "14"]),
+            2
+        );
+
+        let (mut old_state, _) = store.load("old-cid");
+        old_state.active = true;
+        store.save(&mut old_state).unwrap();
+        let old_path = sd.join("old-cid.json");
+        let mut old_val: Value = serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        old_val["updated_at"] = json!(now_secs() - 10.0 * 86_400.0);
+        fs::write(&old_path, serde_json::to_string(&old_val).unwrap()).unwrap();
+
+        let (mut fresh_state, _) = store.load("fresh-cid");
+        fresh_state.active = true;
+        store.save(&mut fresh_state).unwrap();
+
+        assert_eq!(run_args(&sd, &["clear", "--older-than", "7"]), 0);
+        assert!(!old_path.exists());
+        assert!(sd.join("fresh-cid.json").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue_link_pr_set_and_milestone_assign_clear() {
+        let tmp = make_tmp_dir("ms-state");
+        let sd = tmp.join("state");
+        fs::create_dir_all(&sd).unwrap();
+        let store = BoulderStore::new(Some(&sd));
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "link",
+                    "-c",
+                    "c-ms",
+                    "--url",
+                    "https://github.com/owner/repo/issues/42",
+                    "--title",
+                    "Add milestone CLI",
+                    "--milestone",
+                    "2",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.issues.milestone_number, Some(2));
+        assert_eq!(st.issues.linked[0].milestone_number, Some(2));
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "pr",
+                    "set",
+                    "-c",
+                    "c-ms",
+                    "--url",
+                    "https://github.com/owner/repo/pull/7",
+                    "--state",
+                    "OPEN",
+                    "--milestone",
+                    "2",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.pr.milestone_number, Some(2));
+        assert_eq!(st.pr.milestone, "");
+
+        // Switching to title clears number; "none" clears both.
+        assert_eq!(
+            run_args(&sd, &["pr", "set", "-c", "c-ms", "--milestone", "M2 Active"]),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.pr.milestone_number, None);
+        assert_eq!(st.pr.milestone, "M2 Active");
+
+        // Default assign updates issues top-level + open PR.
+        assert_eq!(
+            run_args(&sd, &["milestone", "assign", "-c", "c-ms", "--number", "5"]),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.issues.milestone_number, Some(5));
+        assert_eq!(st.pr.milestone_number, Some(5));
+        assert_eq!(st.pr.milestone, "");
+
+        // Specific --issue updates linked issue too.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "-c",
+                    "c-ms",
+                    "--title",
+                    "Release 1.0",
+                    "--issue",
+                    "42",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.issues.milestone, "Release 1.0");
+        assert_eq!(st.issues.milestone_number, None);
+        assert_eq!(st.issues.linked[0].milestone, "Release 1.0");
+        assert_eq!(st.issues.linked[0].milestone_number, None);
+        assert_eq!(st.pr.milestone_number, Some(5));
+
+        // Validation: mutually exclusive --number / --title.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "assign", "-c", "c-ms", "--number", "1", "--title", "X"]
+            ),
+            2
+        );
+        assert_eq!(run_args(&sd, &["milestone", "assign", "-c", "c-ms"]), 2);
+
+        // status runs cleanly.
+        assert_eq!(run_args(&sd, &["status", "-c", "c-ms"]), 0);
+        assert_eq!(run_args(&sd, &["issue", "status", "-c", "c-ms"]), 0);
+        assert_eq!(run_args(&sd, &["pr", "status", "-c", "c-ms"]), 0);
+        assert_eq!(run_args(&sd, &["milestone", "status", "-c", "c-ms", "--cwd", &tmp.to_string_lossy()]), 0);
+
+        // Switching PR URL clears stale PR milestone.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "pr",
+                    "set",
+                    "-c",
+                    "c-ms",
+                    "--url",
+                    "https://github.com/owner/repo/pull/8",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.pr.milestone_number, None);
+        assert_eq!(st.pr.milestone, "");
+
+        // pr set --milestone none clears.
+        assert_eq!(
+            run_args(&sd, &["pr", "set", "-c", "c-ms", "--milestone", "9"]),
+            0
+        );
+        assert_eq!(
+            run_args(&sd, &["pr", "set", "-c", "c-ms", "--milestone", "none"]),
+            0
+        );
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.pr.milestone_number, None);
+        assert_eq!(st.pr.milestone, "");
+
+        // milestone clear clears issues, linked items, and pr.
+        assert_eq!(run_args(&sd, &["milestone", "clear", "-c", "c-ms"]), 0);
+        let (st, _) = store.load("c-ms");
+        assert_eq!(st.issues.milestone_number, None);
+        assert_eq!(st.issues.milestone, "");
+        assert_eq!(st.issues.linked[0].milestone_number, None);
+        assert_eq!(st.issues.linked[0].milestone, "");
+        assert_eq!(st.pr.milestone_number, None);
+        assert_eq!(st.pr.milestone, "");
+
+        // Corrupt state refusal.
+        fs::write(sd.join("corrupt.json"), "{broken json").unwrap();
+        assert_eq!(
+            run_args(&sd, &["milestone", "assign", "-c", "corrupt", "--number", "1"]),
+            1
+        );
+        assert_eq!(run_args(&sd, &["milestone", "clear", "-c", "corrupt"]), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn milestone_sync_list_audit_with_fake_gh() {
+        let tmp = make_tmp_dir("ms-gh");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"milestone_exclude_issues": [10]}"#,
+        )
+        .unwrap();
+        let gh = write_fake_gh(&tmp);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // Missing repo without git config returns exit code 2.
+        assert_eq!(run_args(&sd, &["milestone", "list", "--cwd", &repo_s]), 2);
+        assert_eq!(run_args(&sd, &["milestone", "sync", "--cwd", &repo_s]), 2);
+        assert_eq!(run_args(&sd, &["milestone", "audit", "--cwd", &repo_s]), 2);
+
+        // Invalid --state returns 2.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "sync", "--repo", "owner/repo", "--state", "bogus"]
+            ),
+            2
+        );
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "sync",
+                    "--repo",
+                    "owner/repo",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+        let cache = MilestoneCacheStore::new(Some(&sd)).load().unwrap();
+        let entry = cache.find_repo("owner/repo").unwrap();
+        assert_eq!(entry.milestones.len(), 2);
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "list",
+                    "--repo",
+                    "owner/repo",
+                    "--refresh",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--cwd",
+                    &repo_s,
+                    "--exclude",
+                    "11",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        // Check alerts computation directly including non-ASCII due_on safety.
+        let sample = vec![
+            MilestoneInfo {
+                number: 1,
+                title: "Done".to_string(),
+                state: "open".to_string(),
+                due_on: "2020-01-01T00:00:00Z".to_string(),
+                open_issues: 0,
+                closed_issues: 2,
+                description: String::new(),
+            },
+            MilestoneInfo {
+                number: 2,
+                title: "Overdue".to_string(),
+                state: "open".to_string(),
+                due_on: "2020-01-02T00:00:00Z".to_string(),
+                open_issues: 1,
+                closed_issues: 0,
+                description: String::new(),
+            },
+            MilestoneInfo {
+                number: 3,
+                title: "Unicode".to_string(),
+                state: "open".to_string(),
+                due_on: "기한없음".to_string(),
+                open_issues: 1,
+                closed_issues: 0,
+                description: String::new(),
+            },
+        ];
+        let (comp, over) = milestone_alerts(&sample, "2026-12-26");
+        assert_eq!(comp.len(), 1);
+        assert_eq!(comp[0].number, 1);
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].number, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    fn write_recording_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-gh-rec");
+        let log_path = log_file.to_string_lossy();
+        let body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log_path}"
+if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "POST" ]; then
+  cat <<'EOF'
+{{"number": 7, "title": "M7 Launch", "state": "open", "due_on": "2027-01-15T08:00:00Z", "open_issues": 0, "closed_issues": 0, "description": "launch desc"}}
+EOF
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "PATCH" ]; then
+  case "$4" in
+    repos/*/milestones/*)
+      if printf '%s' "$*" | grep -q 'due_on=null'; then
+        cat <<'EOF'
+{{"number": 7, "title": "M7 Updated", "state": "open", "due_on": null, "open_issues": 1, "closed_issues": 0, "description": "cleared"}}
+EOF
+      elif printf '%s' "$*" | grep -q 'state=closed'; then
+        cat <<'EOF'
+{{"number": 7, "title": "M7 Updated", "state": "closed", "due_on": null, "open_issues": 0, "closed_issues": 2, "description": "closed"}}
+EOF
+      else
+        cat <<'EOF'
+{{"number": 7, "title": "M7 Updated", "state": "open", "due_on": "2027-02-01T08:00:00Z", "open_issues": 1, "closed_issues": 0, "description": "updated"}}
+EOF
+      fi
+      exit 0
+      ;;
+    repos/*/issues/*)
+      printf '{{"ok": true}}\n'
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/*/milestones*)
+      if [ -f "{dir}/milestones.json" ]; then
+        cat "{dir}/milestones.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    repos/*/issues*)
+      if [ -f "{dir}/issues.json" ]; then
+        cat "{dir}/issues.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+            log_path = log_path,
+            dir = dir.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn write_failing_fake_gh(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-gh-fail");
+        let body = "#!/bin/sh\necho 'simulated gh failure' >&2\nexit 1\n";
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn milestone_create_update_close_with_fake_gh() {
+        let tmp = make_tmp_dir("ms-crud");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_recording_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // Create validation errors.
+        assert_eq!(run_args(&sd, &["milestone", "create", "--repo", "owner/repo"]), 2);
+        assert_eq!(
+            run_args(&sd, &["milestone", "create", "--repo", "owner/repo", "--title", "   "]),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "create",
+                    "--repo",
+                    "owner/repo",
+                    "--title",
+                    "Bad Due",
+                    "--due",
+                    "not-a-date",
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(&sd, &["milestone", "create", "--title", "No Repo", "--cwd", &repo_s]),
+            2
+        );
+
+        // Create success + cache upsert.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "create",
+                    "--repo",
+                    "owner/repo",
+                    "--title",
+                    "M7 Launch",
+                    "--due",
+                    "2027-01-15",
+                    "--description",
+                    "launch desc",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+        let cache = MilestoneCacheStore::new(Some(&sd)).load().unwrap();
+        let m = cache.find_repo("owner/repo").unwrap().milestones[0].clone();
+        assert_eq!(m.number, 7);
+        assert_eq!(m.title, "M7 Launch");
+        assert_eq!(m.due_on, "2027-01-15T08:00:00Z");
+
+        // Update validation errors.
+        assert_eq!(
+            run_args(&sd, &["milestone", "update", "--repo", "owner/repo", "--title", "X"]),
+            2
+        );
+        assert_eq!(
+            run_args(&sd, &["milestone", "update", "--repo", "owner/repo", "--number", "7"]),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "update", "--repo", "owner/repo", "--number", "7", "--state", "invalid"]
+            ),
+            2
+        );
+
+        // Update with fields.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "update",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "7",
+                    "--title",
+                    "M7 Updated",
+                    "--due",
+                    "2027-02-01",
+                    "--description",
+                    "updated",
+                    "--state",
+                    "open",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+        let cache = MilestoneCacheStore::new(Some(&sd)).load().unwrap();
+        let m = cache.find_repo("owner/repo").unwrap().milestones[0].clone();
+        assert_eq!(m.title, "M7 Updated");
+        assert_eq!(m.due_on, "2027-02-01T08:00:00Z");
+
+        // Update with --due none clears due_on.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "update",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "7",
+                    "--due",
+                    "NONE",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+        let cache = MilestoneCacheStore::new(Some(&sd)).load().unwrap();
+        assert_eq!(cache.find_repo("owner/repo").unwrap().milestones[0].due_on, "");
+
+        // Close validation + success.
+        assert_eq!(run_args(&sd, &["milestone", "close", "--repo", "owner/repo"]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "close",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "7",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+        let cache = MilestoneCacheStore::new(Some(&sd)).load().unwrap();
+        assert_eq!(cache.find_repo("owner/repo").unwrap().milestones[0].state, "closed");
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("POST repos/owner/repo/milestones"));
+        assert!(logged.contains("due_on=2027-01-15T08:00:00Z"));
+        assert!(logged.contains("-F due_on=null"));
+        assert!(logged.contains("-f state=closed"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn milestone_assign_apply_with_and_without_cid() {
+        let tmp = make_tmp_dir("ms-assign-apply");
+        let sd = tmp.join("state");
+        fs::create_dir_all(&sd).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_recording_fake_gh(&tmp, &log_file);
+        let gh_fail = write_failing_fake_gh(&tmp);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let gh_fail_s = gh_fail.to_string_lossy().into_owned();
+
+        // Seed cache for title lookup.
+        MilestoneCacheStore::new(Some(&sd))
+            .upsert_repo(
+                "owner/repo",
+                vec![MilestoneInfo {
+                    number: 9,
+                    title: "Release v2".to_string(),
+                    state: "open".to_string(),
+                    due_on: "2027-06-01T08:00:00Z".to_string(),
+                    open_issues: 1,
+                    closed_issues: 0,
+                    description: String::new(),
+                }],
+            )
+            .unwrap();
+
+        // Validation errors.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "--apply",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "9",
+                    "--issue",
+                    "10",
+                    "--pr-number",
+                    "11",
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "assign", "--apply", "--repo", "owner/repo", "--number", "9"]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "assign", "-c", "c1", "--number", "9", "--pr-number", "11"]
+            ),
+            2
+        );
+
+        // Missing title in cache returns error.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "--apply",
+                    "--repo",
+                    "owner/repo",
+                    "--title",
+                    "Does Not Exist",
+                    "--issue",
+                    "42",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // Without -c, using --issue and --number.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "--apply",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "9",
+                    "--issue",
+                    "42",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // Without -c, using --pr-number and case-insensitive --title lookup.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "--apply",
+                    "--repo",
+                    "owner/repo",
+                    "--title",
+                    "release v2",
+                    "--pr-number",
+                    "15",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // With -c and open PR: repo & target_number resolved from state.
+        let store = BoulderStore::new(Some(&sd));
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "pr",
+                    "set",
+                    "-c",
+                    "c-apply",
+                    "--url",
+                    "https://github.com/owner/repo/pull/22",
+                    "--state",
+                    "OPEN",
+                ]
+            ),
+            0
+        );
+        // Corrupt failure must refuse before gh call.
+        fs::write(sd.join("bad.json"), "{not json").unwrap();
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "-c",
+                    "bad",
+                    "--apply",
+                    "--repo",
+                    "owner/repo",
+                    "--number",
+                    "9",
+                    "--issue",
+                    "55",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // Failing gh must NOT mutate local Boulder state.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "-c",
+                    "c-apply",
+                    "--apply",
+                    "--number",
+                    "9",
+                    "--gh-bin",
+                    &gh_fail_s,
+                ]
+            ),
+            1
+        );
+        let (st_before, _) = store.load("c-apply");
+        assert_eq!(st_before.pr.milestone_number, None);
+        assert_eq!(st_before.issues.milestone_number, None);
+
+        // Successful --apply with -c updates local Boulder state.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "assign",
+                    "-c",
+                    "c-apply",
+                    "--apply",
+                    "--title",
+                    "RELEASE V2",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+        let (st_after, _) = store.load("c-apply");
+        assert_eq!(st_after.pr.milestone_number, Some(9));
+        assert_eq!(st_after.pr.milestone, "RELEASE V2");
+        assert_eq!(st_after.issues.milestone_number, Some(9));
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("PATCH repos/owner/repo/issues/42 -F milestone=9"));
+        assert!(logged.contains("PATCH repos/owner/repo/issues/15 -F milestone=9"));
+        assert!(logged.contains("PATCH repos/owner/repo/issues/22 -F milestone=9"));
+        assert!(!logged.contains("issues/55"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn milestone_audit_exclude_label_and_strict() {
+        let tmp = make_tmp_dir("ms-audit-strict");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_recording_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // One open, non-overdue, non-completable milestone.
+        fs::write(
+            tmp.join("milestones.json"),
+            r#"[{"number": 1, "title": "M1 Active", "state": "open", "due_on": "2099-01-01T00:00:00Z", "open_issues": 1, "closed_issues": 0, "description": ""}]"#,
+        )
+        .unwrap();
+        // Issue #10 has default excluded label; issue #11 has CLI-excluded label.
+        fs::write(
+            tmp.join("issues.json"),
+            r#"[
+  {"number": 10, "title": "Loop ledger", "labels": [{"name": "improvement-loop-ledger"}]},
+  {"number": 11, "title": "Skip me", "labels": [{"name": "Custom-Skip"}]}
+]"#,
+        )
+        .unwrap();
+
+        // Empty --exclude-label rejected.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["milestone", "audit", "--repo", "owner/repo", "--exclude-label", "  "]
+            ),
+            2
+        );
+
+        // Without --exclude-label custom-skip, issue #11 remains -> --strict exits 1.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--cwd",
+                    &repo_s,
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            1
+        );
+
+        // With --exclude-label Custom-Skip (case-insensitive), audit is clean -> --strict exits 0.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "milestone",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--cwd",
+                    &repo_s,
+                    "--exclude-label",
+                    "CUSTOM-SKIP",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    fn write_work_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-gh-work");
+        let log_path = log_file.to_string_lossy();
+        let dir_path = dir.to_string_lossy();
+        let body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log_path}"
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/*/issues*)
+      if [ -f "{dir_path}/work_issues.json" ]; then
+        cat "{dir_path}/work_issues.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    repos/*/pulls/*/files*)
+      pr_num=$(printf '%s' "$2" | sed -E 's|repos/[^/]+/[^/]+/pulls/([0-9]+)/files.*|\1|')
+      if [ -f "{dir_path}/pr_files_${{pr_num}}.json" ]; then
+        cat "{dir_path}/pr_files_${{pr_num}}.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    repos/*/pulls*)
+      if [ -f "{dir_path}/work_prs.json" ]; then
+        cat "{dir_path}/work_prs.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+            log_path = log_path,
+            dir_path = dir_path
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_sync_with_files_updates_work_cache() {
+        let tmp = make_tmp_dir("issue-sync-files");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 10, "title": "Fix login timeout bug", "state": "open"},
+  {"number": 11, "title": "Fix login timeout bug", "state": "open"},
+  {"number": 12, "title": "PR masquerading as issue", "pull_request": {"url": "https://example.invalid/pr/12"}}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("work_prs.json"),
+            r#"[
+  {"number": 20, "title": "Resolve login timeout", "state": "open", "body": "Closes #10"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("pr_files_20.json"),
+            r#"[{"filename": "src/auth.rs"}, {"filename": "src/session.rs"}]"#,
+        )
+        .unwrap();
+
+        // Missing repo without git config exits 2.
+        assert_eq!(run_args(&sd, &["issue", "sync", "--cwd", &repo_s]), 2);
+
+        // Failing gh exits 1.
+        let gh_fail = write_failing_fake_gh(&tmp);
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "sync",
+                    "--repo",
+                    "owner/repo",
+                    "--gh-bin",
+                    &gh_fail.to_string_lossy(),
+                ]
+            ),
+            1
+        );
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "sync",
+                    "--repo",
+                    "owner/repo",
+                    "--with-files",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        let cache = GithubWorkCacheStore::new(Some(&sd)).load().unwrap();
+        let snap = cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 2);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].files, vec!["src/auth.rs", "src/session.rs"]);
+        assert_eq!(snap.prs[0].closes_issues, vec![10]);
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("repos/owner/repo/pulls/20/files"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_check_dup_refresh_strict_and_session_enrichment() {
+        let tmp = make_tmp_dir("issue-check-dup");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // Validation errors.
+        assert_eq!(run_args(&sd, &["issue", "check-dup", "--repo", "owner/repo"]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "check-dup", "--title", "   ", "--repo", "owner/repo"]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Test",
+                    "--threshold",
+                    "NaN",
+                    "--repo",
+                    "owner/repo",
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "check-dup", "--title", "Test", "--cwd", &repo_s]
+            ),
+            2
+        );
+
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 42, "title": "Fix login timeout bug", "state": "open"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("work_prs.json"),
+            r#"[
+  {"number": 50, "title": "Patch auth timeout", "state": "open", "body": "Fixes #42"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("pr_files_50.json"),
+            r#"[{"filename": "src/auth.rs"}, {"filename": "src/cli.rs"}]"#,
+        )
+        .unwrap();
+
+        // High-confidence duplicate with --refresh --strict -> exit 1.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Fix login timeout bug",
+                    "--repo",
+                    "owner/repo",
+                    "--refresh",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            1
+        );
+
+        // Unrelated title against cached snapshot (no --refresh) -> exit 0.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Add dark theme palette switch",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // --issue 42 excludes itself, but PR#50 still targets #42 -> DuplicateWorkPr (exit 1).
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--issue",
+                    "42",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // File overlap via --files + --refresh fetches PR files -> exit 1.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Unrelated refactor",
+                    "--files",
+                    "src/auth.rs,src/cli.rs",
+                    "--repo",
+                    "owner/repo",
+                    "--refresh",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // Session enrichment with ack unblocks --strict.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "link",
+                    "-c",
+                    "c-dup",
+                    "--url",
+                    "https://github.com/owner/repo/issues/42",
+                    "--title",
+                    "Fix login timeout bug",
+                ]
+            ),
+            0
+        );
+        // Without ack, PR#50 collides with linked #42 -> exit 1.
+        assert_eq!(
+            run_args(&sd, &["issue", "check-dup", "-c", "c-dup", "--strict"]),
+            1
+        );
+        // Ack only competing PR#50 (own linked issue #42 is excluded automatically) -> exit 0.
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-dup", "--number", "50"]),
+            0
+        );
+        assert_eq!(
+            run_args(&sd, &["issue", "check-dup", "-c", "c-dup", "--strict", "--json"]),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_audit_strict_dirty_and_clean() {
+        let tmp = make_tmp_dir("issue-audit");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        assert_eq!(run_args(&sd, &["issue", "audit", "--cwd", &repo_s]), 2);
+
+        // Dirty: two identical open issues -> --strict exits 1.
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 1, "title": "Add retry backoff logic", "state": "open"},
+  {"number": 2, "title": "Add retry backoff logic", "state": "open"}
+]"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("work_prs.json"), "[]").unwrap();
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            1
+        );
+
+        // Non-strict returns 0 even when dirty.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // Clean: distinct issues and no colliding PRs -> --strict exits 0.
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 1, "title": "Add retry backoff logic", "state": "open"},
+  {"number": 2, "title": "Update README install instructions", "state": "open"}
+]"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--with-files",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue_ack_dup_add_dedup_clear_and_validation() {
+        let tmp = make_tmp_dir("issue-ack-dup");
+        let sd = tmp.join("state");
+        fs::create_dir_all(&sd).unwrap();
+        let store = BoulderStore::new(Some(&sd));
+
+        // Validation errors.
+        assert_eq!(run_args(&sd, &["issue", "ack-dup", "--number", "5"]), 2);
+        assert_eq!(run_args(&sd, &["issue", "ack-dup", "-c", "c-ack"]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "ack-dup", "-c", "c-ack", "--number", "5", "--clear"]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-ack", "--number", "0"]),
+            2
+        );
+
+        // Add repeatable numbers -> sorted and deduped.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "ack-dup",
+                    "-c",
+                    "c-ack",
+                    "--number",
+                    "12",
+                    "--number",
+                    "3",
+                    "--number",
+                    "12",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert_eq!(st.issues.acked_duplicate_numbers, vec![3, 12]);
+
+        // Subsequent add merges, sorts, and dedups.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "ack-dup", "-c", "c-ack", "--number", "7", "--number", "3"]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert_eq!(st.issues.acked_duplicate_numbers, vec![3, 7, 12]);
+
+        // --clear empties list.
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-ack", "--clear"]),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert!(st.issues.acked_duplicate_numbers.is_empty());
+
+        // Corrupt state refused.
+        fs::write(sd.join("corrupt.json"), "{broken json").unwrap();
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "corrupt", "--number", "9"]),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
