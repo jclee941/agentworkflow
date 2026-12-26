@@ -25,8 +25,9 @@
 | 이벤트 | 주요 입력 (`stdin`) | 출력 (`stdout`) | 핵심 규칙 |
 | --- | --- | --- | --- |
 | `SessionStart` | `conversationId`, `workspacePaths`, `modelName` | `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` 또는 `{}` | 활성 Boulder가 있으면 세션 시작 시 복원 요약 1회 주입 |
-| `PreInvocation` | `invocationNum`, `initialNumSteps`, `lastUserInput`, `artifactDirectoryPath` | `{"injectSteps":[...],"terminationBehavior":""}` | **`invocationNum == 0` 디바운스 필수**; `scratch/.hook_state.json`으로 동일 턴 중복 주입 방지 |
-| `PostToolUse` | `toolCall.name`, `toolCall.args`, `error`, `stepIdx` | `{}` | 편집/검증 이벤트만 초고속 상태 갱신 |
+| `PreInvocation` | `invocationNum`, `initialNumSteps`, `lastUserInput`, `artifactDirectoryPath` | `{"injectSteps":[...],"terminationBehavior":""}` | **`invocationNum == 0` 디바운스** + 턴 중 컨텍스트 부패·품질·승격 넛지; `scratch/.hook_state.json`으로 동일 턴 중복 주입 방지 |
+| `PreToolUse` | `toolCall.name`, `toolCall.args` | 차단 시 deny 응답 / 허용 시 `{}` | 미착지 `swarm kill` 거부 및 검증 실패·이슈/PR 충돌·중복 상태 PR 생성 사전 가드 |
+| `PostToolUse` | `toolCall.name`, `toolCall.args`, `error`, `stepIdx` | `{}` | 편집/검증/`swarm_wait`/`invoke_subagent`/`update_steps` 이벤트 초고속 상태 갱신 |
 | `Stop` | `terminationReason`, `fullyIdle`, `continuationActive`, `executionNum`, `error` | 계속: `{"decision":"continue","reason":"..."}` / 종료 허용: `{}` | 루프 브레이커 및 읽기 전용 가드 최우선 통과 |
 
 ---
@@ -65,9 +66,10 @@ agentworkflow/
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop, exec_command session_id+write_stdin 비동기 검증 매칭, last_turn_id/pending_continuation 제어)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기(닫힘·마일스톤·응답 URL 추출)·명시 verdict 리뷰 게이트 추적
-│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (require_milestone auto/bool·exclude_labels·cache_ttl·check_github_duplicates·require_no_duplicates·work_cache_ttl_secs·routing 포함)
+│   ├── config.rs                      # 전역 ~/.config/agentworkflow/config.json → 프로젝트 .agentworkflow.json 계층 오버라이드 로더·매처 (ConfigOverride, pre_tool_guards, inject_workspace_context, auto_promote_on_edit, context_rot_* 포함)
+│   ├── context.rs                     # 무서브프로세스 경계 읽기 Git HEAD·저장소 검증 힌트·언어별 VerifyScope 스코프 검증
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
-│   └── cli.rs                         # status/init/pause/resume/done/clear(--older-than)/plan/issue/milestone/swarm/routing/pr/stats/hook/install CLI
+│   └── cli.rs                         # status/init/pause/resume/done/clear(--older-than)/plan/issue/milestone/swarm/routing/config/context/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
@@ -111,3 +113,8 @@ agentworkflow/
     - 동일 프롬프트 새 턴 연속 초기화: `PreInvocation`/`UserPromptSubmit`에서 `last_turn_id`를 비교해 새 턴이면 `continuation_count`를 초기화하고, 모든 `Stop` 허용 경로에서 `pending_continuation=false`를 정리합니다.
     - 비실행 검증 플래그 거부: `--help`, `-h`, `--version`, `-V`, `--no-run`, `--collect-only`, `--dry-run`, `make -n` 등을 검증 통과에서 제외하되 `-v` 상세 출력과 `bash -n` 구문 검사는 유지합니다.
     - 언어 인식 어휘 스캐너 & `gh` 스피너 허용: `src/quality.rs`의 `LineLexState`가 `code_part`와 `comment_part`를 분리해 문자열 리터럴·인라인 주석 오탐을 막고, `src/github.rs`의 `extract_json_value_from_text`가 `gh` CLI 선행 `Working...` 스피너 출력을 건너뛰어 JSON을 파싱합니다.
+- **Phase 9 (컨텍스트 인식 · `PreToolUse` 사전 차단 · 계층 설정, 진행 중)**:
+  - **`PreToolUse` 사전 차단**: 미착지(`share`/`branch`) 워커 `swarm kill`을 실행 전에 거부하고(`find_unlanded_worker_for_kill`), `gh pr create`/`pull_request_create` 호출(`detect_pr_create_call`)을 검증 실패·이슈/PR 충돌·중복 상태에서 사전 가드합니다.
+  - **무서브프로세스 컨텍스트 감지 (`src/context.rs`)**: bounded read(`HEAD <= 4 KiB`, 매니페스트 `<= 64 KiB`)로 Git 브랜치/워크트리/detached SHA, 저장소 검증 명령 힌트, 언어별 `VerifyScope` 스코프 검증(`ruff format`은 검증에서 제외)을 제공합니다.
+  - **계층 전역 설정 & CLI**: `ConfigOverride`로 전역 `~/.config/agentworkflow/config.json` → 프로젝트 `.agentworkflow.json`을 병합하며 `agentwf config status|set` 및 `agentwf context [--cwd DIR] [-c ID] [--json]` CLI를 추가했습니다.
+  - **생명주기·노이즈 필터·턴 중 넛지**: `swarm_wait`/`invoke_subagent`/`update_steps` 추적, `status`의 `phase`/`plan_steps`/`dynamic_promoted`/`compound_notes` 표시, 동적 편집 승격(`dynamic_promoted`, `promotion_hint_pending`), `reconcile_on_pr_settled`(`PrMerged` 정합성 복원 + Guard 4 알림 보호), 중첩 서브에이전트(`detect_nested_subagent_role`)·하네스 노이즈 필터링, 턴 중 `PreInvocation` 컨텍스트 부패(`context_rot_step_threshold`/`context_rot_bytes_threshold`)·품질·승격 넛지를 포함합니다.
