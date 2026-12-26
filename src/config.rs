@@ -28,6 +28,10 @@ pub struct ProjectConfig {
     pub check_comment_slop: bool,
     pub disable_quality_guard: bool,
     pub require_swarm_verifier: bool,
+    pub require_milestone: bool,
+    #[serde(default = "default_true")]
+    pub inject_github_milestones: bool,
+    pub milestone_exclude_issues: Vec<u64>,
     pub routing: crate::routing::RoutingOverride,
 }
 
@@ -45,6 +49,9 @@ impl Default for ProjectConfig {
             check_comment_slop: false,
             disable_quality_guard: false,
             require_swarm_verifier: false,
+            require_milestone: false,
+            inject_github_milestones: true,
+            milestone_exclude_issues: Vec::new(),
             routing: crate::routing::RoutingOverride::default(),
         }
     }
@@ -78,6 +85,9 @@ fn parse_config_str(raw: &str) -> ProjectConfig {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    cfg.milestone_exclude_issues.retain(|&n| n > 0);
+    cfg.milestone_exclude_issues.sort_unstable();
+    cfg.milestone_exclude_issues.dedup();
     cfg.routing.normalize();
     cfg
 }
@@ -793,5 +803,35 @@ mod tests {
         );
         assert_eq!(configured.routing.category_providers.ops, None);
         assert_eq!(configured.routing.cache_ttl_secs, None);
+    }
+
+    #[test]
+    fn milestone_project_config_fields_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert!(!def.require_milestone);
+        assert!(def.inject_github_milestones);
+        assert!(def.milestone_exclude_issues.is_empty());
+
+        // Backward compatibility when omitted.
+        let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
+        assert!(!omitted.require_milestone);
+        assert!(omitted.inject_github_milestones);
+        assert!(omitted.milestone_exclude_issues.is_empty());
+
+        // Explicit overrides + dedup/sort/positive-filter normalization.
+        let configured = parse_config_str(
+            r#"{
+                "require_milestone": true,
+                "inject_github_milestones": false,
+                "milestone_exclude_issues": [12, 0, 5, 12, 3, 0]
+            }"#,
+        );
+        assert!(configured.require_milestone);
+        assert!(!configured.inject_github_milestones);
+        assert_eq!(configured.milestone_exclude_issues, vec![3, 5, 12]);
+
+        // Invalid element type fails open cleanly.
+        let invalid = parse_config_str(r#"{"milestone_exclude_issues": ["bad"]}"#);
+        assert_eq!(invalid, ProjectConfig::default());
     }
 }

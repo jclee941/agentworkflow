@@ -1,16 +1,25 @@
-//! GitHub Issues, Project board tracking, and `.github/` template discovery.
+//! GitHub Issues, Milestones, Project board tracking, and `.github/` template discovery.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hooks::final_clause_safe_and_segments;
-use crate::state::{now_secs, truncate_chars};
+use crate::state::{
+    acquire_lock, atomic_write_json, now_secs, resolve_state_dir, truncate_chars, try_acquire_lock,
+};
+
+pub const MILESTONES_CACHE_FILE: &str = "_milestones_cache.json";
+pub const MILESTONE_SCHEMA_VERSION: u32 = 1;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
+const MAX_MILESTONE_CACHE_BYTES: u64 = 256 * 1024;
+const MAX_GIT_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_URL_CHARS: usize = 512;
 const MAX_REPO_CHARS: usize = 160;
 const MAX_TITLE_CHARS: usize = 200;
@@ -22,6 +31,11 @@ const MAX_PR_HEADINGS: usize = 12;
 const MAX_HEADING_CHARS: usize = 64;
 const MAX_ISSUE_TEMPLATES: usize = 16;
 const MAX_DIRECTIVE_CHARS: usize = 400;
+const MAX_MILESTONE_TITLE_CHARS: usize = 120;
+const MAX_MILESTONE_DESC_CHARS: usize = 240;
+const MAX_DUE_ON_CHARS: usize = 32;
+const MAX_MILESTONES_PER_REPO: usize = 100;
+const MAX_CACHED_REPOS: usize = 64;
 
 pub const ISSUE_TOOL_NAMES: &[&str] = &[
     "create_issue",
@@ -131,6 +145,10 @@ pub struct LinkedIssue {
     #[serde(default)]
     pub board_added: bool,
     #[serde(default)]
+    pub milestone: String,
+    #[serde(default)]
+    pub milestone_number: Option<u64>,
+    #[serde(default)]
     pub updated_at: f64,
 }
 
@@ -145,10 +163,14 @@ pub struct IssueTracking {
     #[serde(default)]
     pub pr_closes_refs: Vec<u64>,
     #[serde(default)]
+    pub milestone: String,
+    #[serde(default)]
+    pub milestone_number: Option<u64>,
+    #[serde(default)]
     pub last_updated_at: f64,
 }
 
-/// Normalized issue/board/PR-reference event extracted from a completed tool call.
+/// Normalized issue/board/PR-reference/milestone event extracted from a completed tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueToolEvent {
     IssueFiledOrLinked {
@@ -164,6 +186,13 @@ pub enum IssueToolEvent {
     },
     PrBodyReferences {
         refs: Vec<u64>,
+    },
+    MilestoneAssigned {
+        target_number: Option<u64>,
+        repo: Option<String>,
+        url: Option<String>,
+        milestone_number: Option<u64>,
+        milestone_title: Option<String>,
     },
 }
 
@@ -1187,22 +1216,674 @@ fn extract_issue_fields_from_obj(
     (number, repo, url, title)
 }
 
+/// Parse a raw milestone string into `(milestone_number, milestone_title)`.
+/// Positive pure ASCII digits -> `(Some(n), None)`;
+/// empty / `"none"` / `"null"` (case-insensitive) / `"0"` -> `(None, None)`;
+/// non-empty non-digits -> `(None, Some(truncated))`.
+pub fn parse_milestone_value(raw: &str) -> (Option<u64>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("null")
+    {
+        return (None, None);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return match trimmed.parse::<u64>().ok().filter(|&n| n >= 1) {
+            Some(n) => (Some(n), None),
+            None => (None, None),
+        };
+    }
+    let clean = truncate_chars(&collapse_single_line(trimmed), MAX_MILESTONE_TITLE_CHARS);
+    if clean.is_empty() {
+        (None, None)
+    } else {
+        (None, Some(clean))
+    }
+}
+
+fn extract_milestone_from_value(val: &Value) -> (Option<u64>, Option<String>) {
+    match val {
+        Value::Number(n) => (n.as_u64().filter(|&x| x >= 1), None),
+        Value::String(s) => parse_milestone_value(s),
+        Value::Object(obj) => {
+            let num = obj.get("number").and_then(extract_positive_u64);
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| truncate_chars(&collapse_single_line(s), MAX_MILESTONE_TITLE_CHARS))
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("none")
+                        && !s.eq_ignore_ascii_case("null")
+                });
+            (num, title)
+        }
+        _ => (None, None),
+    }
+}
+
+fn merge_milestone_pair(
+    primary: (Option<u64>, Option<String>),
+    fallback: (Option<u64>, Option<String>),
+) -> (Option<u64>, Option<String>) {
+    match primary {
+        (Some(n), Some(t)) => (Some(n), Some(t)),
+        (Some(n), None) => {
+            let title = if fallback.0.is_none() || fallback.0 == Some(n) {
+                fallback.1
+            } else {
+                None
+            };
+            (Some(n), title)
+        }
+        (None, Some(t)) => {
+            let num = if fallback.1.is_none()
+                || fallback
+                    .1
+                    .as_deref()
+                    .map(|ft| ft.eq_ignore_ascii_case(&t))
+                    .unwrap_or(false)
+            {
+                fallback.0
+            } else {
+                None
+            };
+            (num, Some(t))
+        }
+        (None, None) => fallback,
+    }
+}
+
+fn extract_milestone_from_obj(obj: &Value) -> (Option<u64>, Option<String>) {
+    let from_field = obj
+        .get("milestone")
+        .map(extract_milestone_from_value)
+        .unwrap_or((None, None));
+    let explicit_num = ["milestone_number", "milestoneNumber"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(extract_positive_u64));
+    let explicit_title = ["milestone_title", "milestoneTitle"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .and_then(|s| parse_milestone_value(s).1);
+    let direct = merge_milestone_pair(from_field, (explicit_num, explicit_title));
+
+    let nested = obj
+        .get("issue")
+        .or_else(|| obj.get("pull_request"))
+        .or_else(|| obj.get("pr"))
+        .or_else(|| obj.get("data"))
+        .filter(|v| v.is_object());
+    if let Some(sub) = nested {
+        let sub_ms = extract_milestone_from_obj(sub);
+        merge_milestone_pair(direct, sub_ms)
+    } else {
+        direct
+    }
+}
+
+fn parse_pr_url(url: &str) -> Option<(String, u64)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (host, path_and_rest) = rest.split_once('/')?;
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains(':')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host != "github.com" && lower_host != "www.github.com" {
+        return None;
+    }
+    let path = path_and_rest.split(['?', '#']).next().unwrap_or("");
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 4 || parts[2] != "pull" {
+        return None;
+    }
+    let owner = parts[0];
+    let repo = parts[1];
+    let num_str = parts[3];
+    if !is_valid_github_ident(owner)
+        || !is_valid_github_ident(repo)
+        || num_str.is_empty()
+        || !num_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let number = num_str.parse::<u64>().ok().filter(|&n| n >= 1)?;
+    let normalized_repo = truncate_chars(
+        &format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+        MAX_REPO_CHARS,
+    );
+    Some((normalized_repo, number))
+}
+
+fn extract_first_pr_url_from_text(text: &str) -> Option<(String, String, u64)> {
+    for scheme in ["https://", "http://"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(scheme) {
+            let start = &rest[pos..];
+            let end = start
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '>' | '<' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(start.len());
+            let candidate = start[..end].trim_end_matches('.');
+            if let Some((repo, num)) = parse_pr_url(candidate) {
+                return Some((truncate_chars(candidate, MAX_URL_CHARS), repo, num));
+            }
+            rest = &start[scheme.len()..];
+        }
+    }
+    None
+}
+
+fn extract_first_pr_url_from_value(val: Option<&Value>) -> Option<(String, String, u64)> {
+    let v = val?;
+    match v {
+        Value::String(s) => extract_first_pr_url_from_text(s),
+        Value::Object(map) => {
+            for key in ["url", "html_url", "htmlUrl", "pr_url", "prUrl"] {
+                if let Some(s) = map.get(key).and_then(|x| x.as_str()) {
+                    if let Some((repo, num)) = parse_pr_url(s) {
+                        return Some((truncate_chars(s.trim(), MAX_URL_CHARS), repo, num));
+                    }
+                }
+            }
+            for nested in [
+                "structuredContent",
+                "structured_content",
+                "pull_request",
+                "pr",
+                "data",
+                "result",
+                "output",
+                "stdout",
+            ] {
+                if let Some(found) = extract_first_pr_url_from_value(map.get(nested)) {
+                    return Some(found);
+                }
+            }
+            if let Some(items) = map.get("content").and_then(|x| x.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(parsed) = parse_json_object_value(text_val) {
+                            if let Some(found) = extract_first_pr_url_from_value(Some(&parsed)) {
+                                return Some(found);
+                            }
+                        }
+                        if let Some(found) = extract_first_pr_url_from_value(Some(text_val)) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn ends_with_shell_continuation(buf: &str) -> bool {
+    let trimmed = buf.trim_end();
+    trimmed.ends_with("&&")
+        || trimmed.ends_with("||")
+        || (trimmed.ends_with('|') && !trimmed.ends_with("||"))
+}
+
+fn split_shell_clauses(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut clauses = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut at_comment_start = true;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                if paren_depth > 0 || brace_depth > 0 || ends_with_shell_continuation(&buf) {
+                    buf.push(' ');
+                } else {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                }
+                at_comment_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 2;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+                i += 3;
+                continue;
+            }
+            buf.push(ch);
+            if let Some(next) = chars.get(i + 1) {
+                buf.push(*next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            at_comment_start = false;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && at_comment_start {
+                in_comment = true;
+                i += 1;
+                continue;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == '{'
+                && at_comment_start
+                && i.checked_sub(1).and_then(|idx| chars.get(idx)) != Some(&'$')
+                && matches!(
+                    chars.get(i + 1),
+                    Some(c) if c.is_whitespace() || *c == ';' || *c == '\n'
+                )
+            {
+                brace_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == '}'
+                && brace_depth > 0
+                && at_comment_start
+                && matches!(
+                    chars.get(i + 1),
+                    None | Some(';' | '\n' | ')' | '|' | '&' | ' ' | '\t')
+                )
+            {
+                brace_depth -= 1;
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == ';' || ch == '\n' {
+                if paren_depth > 0 || brace_depth > 0 {
+                    buf.push(ch);
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                if ch == '\n' && ends_with_shell_continuation(&buf) {
+                    buf.push(' ');
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+        }
+        buf.push(ch);
+        at_comment_start =
+            !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|' || ch == '(');
+        i += 1;
+    }
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        clauses.push(trimmed.to_string());
+    }
+    clauses
+}
+
+/// Strictly split a single shell clause on `&&` ONLY (rejects `|`, `||`, standalone `&`,
+/// leading `!`, and empty/dangling `&&` operands). Redirections like `2>&1` and `&>` are allowed.
+fn split_strict_and_segments(clause: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut segments = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut saw_and_and = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '|' {
+                return None;
+            }
+            if ch == '&' {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    segments.push(trimmed.to_string());
+                    buf.clear();
+                    saw_and_and = true;
+                    i += 2;
+                    continue;
+                }
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_redir = matches!(prev, Some('>') | Some('<')) || next == Some('>');
+                if is_redir {
+                    buf.push(ch);
+                    i += 1;
+                    continue;
+                }
+                return None;
+            }
+        }
+        buf.push(ch);
+        i += 1;
+    }
+
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        if saw_and_and {
+            return None;
+        }
+    } else {
+        segments.push(trimmed.to_string());
+    }
+    if segments.is_empty() || segments.iter().any(|s| s.trim_start().starts_with('!')) {
+        return None;
+    }
+    Some(segments)
+}
+
+fn segment_has_compound_or_subst(segment: &str) -> bool {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'('))) {
+            return true;
+        }
+        if !in_single && !in_double && matches!(ch, '(' | ')' | '{' | '}') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse a standalone `set` builtin command for valid `errexit` (`-e` / `+e` / `-o errexit` / `+o errexit`) toggles.
+fn parse_set_errexit_toggle(segment: &str) -> Option<bool> {
+    if segment_has_compound_or_subst(segment) {
+        return None;
+    }
+    let trimmed = segment.trim_start();
+    if let Some(first_word) = trimmed.split_whitespace().next() {
+        if matches!(
+            first_word,
+            "if" | "elif" | "else" | "then" | "while" | "until" | "for" | "case"
+        ) {
+            return None;
+        }
+    }
+    let tokens = tokenize_shell_segment(segment);
+    if tokens.first().map(|t| t.text.as_str()) != Some("set") {
+        return None;
+    }
+    let mut result: Option<bool> = None;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].text.as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o" || tok == "+o" {
+            let enable = tok.starts_with('-');
+            if let Some(opt) = tokens.get(i + 1) {
+                if opt.text == "errexit" {
+                    result = Some(enable);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1)
+            || (tok.starts_with('+') && !tok.starts_with("++") && tok.len() > 1)
+        {
+            let enable = tok.starts_with('-');
+            let flags = &tok[1..];
+            if flags.ends_with('o')
+                && flags[..flags.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic())
+            {
+                if flags[..flags.len() - 1].contains('e') {
+                    result = Some(enable);
+                }
+                if let Some(opt) = tokens.get(i + 1) {
+                    if opt.text == "errexit" {
+                        result = Some(enable);
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if flags.contains('o') || !flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            if flags.contains('e') {
+                result = Some(enable);
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    result
+}
+
+fn clause_might_disable_errexit(clause: &str) -> bool {
+    clause.contains("+e") || (clause.contains("+o") && clause.contains("errexit"))
+}
+
+/// Extract safe `&&`-only segments from a shell command.
+/// When unconditional `set -e` / `set -euo pipefail` is active across multiple `;`/`\n`
+/// clauses (outside control-flow blocks and strictly `&&`-only with no `|`, `||`, `&`, `!`),
+/// returns segments from all guarded clauses. Otherwise falls back to `final_clause_safe_and_segments`.
+fn safe_issue_shell_segments(cmd: &str) -> Option<Vec<String>> {
+    let clauses = split_shell_clauses(cmd);
+    if clauses.is_empty() {
+        return None;
+    }
+    if clauses.len() == 1 {
+        return final_clause_safe_and_segments(cmd);
+    }
+
+    let mut errexit_active = false;
+    let mut ever_errexit = false;
+    let mut control_depth = 0usize;
+    let mut collected = Vec::new();
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        let is_last = idx + 1 == clauses.len();
+        let first_word = clause.split_whitespace().next().unwrap_or("");
+        let first_word_clean = first_word.trim_start_matches('(').trim_start_matches('{');
+
+        if matches!(first_word_clean, "if" | "for" | "while" | "until" | "case") {
+            control_depth += 1;
+            if clause_might_disable_errexit(clause) {
+                errexit_active = false;
+            }
+            continue;
+        }
+        if matches!(first_word_clean, "fi" | "done" | "esac") {
+            control_depth = control_depth.saturating_sub(1);
+            continue;
+        }
+        if matches!(first_word_clean, "then" | "else" | "elif" | "do") {
+            if clause_might_disable_errexit(clause) {
+                errexit_active = false;
+            }
+            continue;
+        }
+        if control_depth > 0 {
+            if clause_might_disable_errexit(clause) {
+                errexit_active = false;
+            }
+            continue;
+        }
+
+        let Some(segs) = split_strict_and_segments(clause) else {
+            if clause_might_disable_errexit(clause) {
+                errexit_active = false;
+            }
+            continue;
+        };
+
+        let mut only_sets_so_far = true;
+        for seg in segs {
+            if let Some(toggle) = parse_set_errexit_toggle(&seg) {
+                if toggle {
+                    if errexit_active || only_sets_so_far {
+                        errexit_active = true;
+                        ever_errexit = true;
+                    }
+                } else {
+                    errexit_active = false;
+                }
+                continue;
+            }
+            only_sets_so_far = false;
+            if errexit_active || is_last {
+                collected.push(seg);
+            }
+        }
+    }
+
+    if !ever_errexit {
+        return final_clause_safe_and_segments(cmd);
+    }
+    if collected.is_empty() {
+        None
+    } else {
+        Some(collected)
+    }
+}
+
 fn parse_gh_issue_cmd(
     subcmd: &str,
     args: &[ShellToken],
     mut repo: Option<String>,
     response: Option<&Value>,
-) -> Option<IssueToolEvent> {
+) -> Vec<IssueToolEvent> {
     let mut url: Option<String> = None;
     let mut number: Option<u64> = None;
     let mut title: Option<String> = None;
+    let mut milestone: (Option<u64>, Option<String>) = (None, None);
     let mut saw_positional = false;
     let mut i = 0usize;
 
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--help" || t == "-h" || t == "--dry-run" {
-            return None;
+            return Vec::new();
         }
         if t == "--repo" || t == "-R" {
             if let Some(val) = args.get(i + 1) {
@@ -1265,6 +1946,23 @@ fn parse_gh_issue_cmd(
             i += 1;
             continue;
         }
+        if t == "--milestone" || t == "-m" {
+            if let Some(val) = args.get(i + 1) {
+                milestone = parse_milestone_value(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--milestone=") {
+            milestone = parse_milestone_value(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-m").filter(|v| !v.is_empty()) {
+            milestone = parse_milestone_value(val);
+            i += 1;
+            continue;
+        }
         if matches!(
             t,
             "--body"
@@ -1275,8 +1973,6 @@ fn parse_gh_issue_cmd(
                 | "-l"
                 | "--assignee"
                 | "-a"
-                | "--milestone"
-                | "-m"
                 | "--project"
                 | "-p"
                 | "--template"
@@ -1329,12 +2025,22 @@ fn parse_gh_issue_cmd(
         }
     }
 
-    Some(IssueToolEvent::IssueFiledOrLinked {
+    let mut events = vec![IssueToolEvent::IssueFiledOrLinked {
         number,
-        repo,
-        url,
+        repo: repo.clone(),
+        url: url.clone(),
         title,
-    })
+    }];
+    if milestone.0.is_some() || milestone.1.is_some() {
+        events.push(IssueToolEvent::MilestoneAssigned {
+            target_number: number,
+            repo,
+            url,
+            milestone_number: milestone.0,
+            milestone_title: milestone.1,
+        });
+    }
+    events
 }
 
 fn parse_gh_project_item_add(args: &[ShellToken]) -> Option<IssueToolEvent> {
@@ -1383,14 +2089,40 @@ fn parse_gh_project_item_add(args: &[ShellToken]) -> Option<IssueToolEvent> {
     })
 }
 
-fn parse_gh_pr_create_refs(args: &[ShellToken]) -> Option<IssueToolEvent> {
+fn parse_gh_pr_cmd(
+    subcmd: &str,
+    args: &[ShellToken],
+    mut repo: Option<String>,
+    response: Option<&Value>,
+) -> Vec<IssueToolEvent> {
     let mut body: Option<String> = None;
+    let mut milestone: (Option<u64>, Option<String>) = (None, None);
+    let mut pr_number: Option<u64> = None;
+    let mut pr_url: Option<String> = None;
+    let mut saw_positional = false;
     let mut i = 0usize;
 
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--help" || t == "-h" || t == "--dry-run" {
-            return None;
+            return Vec::new();
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
         }
         if t == "--body" || t == "-b" {
             if let Some(val) = args.get(i + 1) {
@@ -1401,6 +2133,23 @@ fn parse_gh_pr_create_refs(args: &[ShellToken]) -> Option<IssueToolEvent> {
         }
         if let Some(val) = t.strip_prefix("--body=") {
             body = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if t == "--milestone" || t == "-m" {
+            if let Some(val) = args.get(i + 1) {
+                milestone = parse_milestone_value(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--milestone=") {
+            milestone = parse_milestone_value(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-m").filter(|v| !v.is_empty()) {
+            milestone = parse_milestone_value(val);
             i += 1;
             continue;
         }
@@ -1420,30 +2169,190 @@ fn parse_gh_pr_create_refs(args: &[ShellToken]) -> Option<IssueToolEvent> {
                 | "-a"
                 | "--reviewer"
                 | "-r"
-                | "--milestone"
-                | "-m"
                 | "--project"
                 | "-p"
                 | "--template"
                 | "-T"
-                | "--repo"
-                | "-R"
+                | "--add-label"
+                | "--remove-label"
+                | "--add-assignee"
+                | "--remove-assignee"
+                | "--add-reviewer"
+                | "--remove-reviewer"
+                | "--add-project"
+                | "--remove-project"
         ) {
             i += 2;
             continue;
         }
+        if subcmd == "edit" && !saw_positional && !t.starts_with('-') {
+            saw_positional = true;
+            if t.bytes().all(|b| b.is_ascii_digit()) {
+                pr_number = t.parse::<u64>().ok().filter(|&n| n >= 1);
+            } else if let Some((parsed_repo, parsed_num)) = parse_pr_url(t) {
+                pr_url = Some(truncate_chars(t.trim(), MAX_URL_CHARS));
+                pr_number = Some(parsed_num);
+                if repo.is_none() {
+                    repo = Some(parsed_repo);
+                }
+            }
+        }
         i += 1;
     }
 
-    let refs = extract_closes_refs(&body?);
-    if refs.is_empty() {
-        None
-    } else {
-        Some(IssueToolEvent::PrBodyReferences { refs })
+    if let Some((resp_url, resp_repo, resp_num)) = extract_first_pr_url_from_value(response) {
+        if subcmd == "create" || pr_url.is_none() {
+            pr_url = Some(resp_url);
+        }
+        if subcmd == "create" || pr_number.is_none() {
+            pr_number = Some(resp_num);
+        }
+        if repo.is_none() {
+            repo = Some(resp_repo);
+        }
     }
+
+    let mut events = Vec::new();
+    if let Some(ref b) = body {
+        let refs = extract_closes_refs(b);
+        if !refs.is_empty() {
+            events.push(IssueToolEvent::PrBodyReferences { refs });
+        }
+    }
+    if milestone.0.is_some() || milestone.1.is_some() {
+        events.push(IssueToolEvent::MilestoneAssigned {
+            target_number: pr_number,
+            repo,
+            url: pr_url,
+            milestone_number: milestone.0,
+            milestone_title: milestone.1,
+        });
+    }
+    events
 }
 
-fn detect_gh_issue_segment(segment: &str, response: Option<&Value>) -> Option<IssueToolEvent> {
+fn parse_repos_issue_endpoint(endpoint: &str) -> Option<(String, u64)> {
+    let clean = endpoint
+        .trim()
+        .trim_start_matches('/')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() != 5 || parts[0] != "repos" || parts[3] != "issues" {
+        return None;
+    }
+    let owner = parts[1];
+    let repo = parts[2];
+    let num_str = parts[4];
+    if !is_valid_github_ident(owner)
+        || !is_valid_github_ident(repo)
+        || num_str.is_empty()
+        || !num_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let num = num_str.parse::<u64>().ok().filter(|&n| n >= 1)?;
+    let normalized_repo = truncate_chars(
+        &format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+        MAX_REPO_CHARS,
+    );
+    Some((normalized_repo, num))
+}
+
+fn parse_gh_api_milestone_assign(args: &[ShellToken]) -> Option<IssueToolEvent> {
+    let mut method: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut milestone: (Option<u64>, Option<String>) = (None, None);
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return None;
+        }
+        if t == "-X" || t == "--method" {
+            if let Some(val) = args.get(i + 1) {
+                method = Some(val.text.trim().to_ascii_uppercase());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--method=") {
+            method = Some(val.trim().to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-X").filter(|v| !v.is_empty()) {
+            method = Some(val.trim().to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        if matches!(t, "-F" | "-f" | "--field" | "--raw-field") {
+            if let Some(val) = args.get(i + 1) {
+                if let Some(raw_ms) = val.text.strip_prefix("milestone=") {
+                    milestone = parse_milestone_value(raw_ms);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(kv) = t
+            .strip_prefix("--field=")
+            .or_else(|| t.strip_prefix("--raw-field="))
+            .or_else(|| t.strip_prefix("-F").filter(|v| !v.is_empty()))
+            .or_else(|| t.strip_prefix("-f").filter(|v| !v.is_empty()))
+        {
+            if let Some(raw_ms) = kv.strip_prefix("milestone=") {
+                milestone = parse_milestone_value(raw_ms);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t,
+            "-H" | "--header"
+                | "-q"
+                | "--jq"
+                | "-t"
+                | "--template"
+                | "--hostname"
+                | "--input"
+                | "--cache"
+                | "-p"
+                | "--preview"
+        ) {
+            i += 2;
+            continue;
+        }
+        if endpoint.is_none() && !t.starts_with('-') {
+            endpoint = Some(t.to_string());
+        }
+        i += 1;
+    }
+
+    if method.as_deref() != Some("PATCH") {
+        return None;
+    }
+    let (repo, target_number) = parse_repos_issue_endpoint(endpoint.as_deref()?)?;
+    if milestone.0.is_none() && milestone.1.is_none() {
+        return None;
+    }
+    Some(IssueToolEvent::MilestoneAssigned {
+        target_number: Some(target_number),
+        repo: Some(repo),
+        url: None,
+        milestone_number: milestone.0,
+        milestone_title: milestone.1,
+    })
+}
+
+fn strip_gh_prefix_tokens(segment: &str) -> Option<(Vec<ShellToken>, usize, Option<String>)> {
     let raw_tokens = strip_redirections(tokenize_shell_segment(segment));
     let mut idx = 0usize;
     while idx < raw_tokens.len() {
@@ -1487,30 +2396,49 @@ fn detect_gh_issue_segment(segment: &str, response: Option<&Value>) -> Option<Is
         break;
     }
 
-    let group = raw_tokens.get(idx).map(|t| t.text.as_str())?;
-    let subcmd = raw_tokens.get(idx + 1).map(|t| t.text.as_str())?;
+    Some((raw_tokens, idx, global_repo))
+}
+
+fn detect_gh_issue_segment_events(segment: &str, response: Option<&Value>) -> Vec<IssueToolEvent> {
+    let Some((raw_tokens, idx, global_repo)) = strip_gh_prefix_tokens(segment) else {
+        return Vec::new();
+    };
+    let Some(group) = raw_tokens.get(idx).map(|t| t.text.as_str()) else {
+        return Vec::new();
+    };
+
+    if group == "api" {
+        return parse_gh_api_milestone_assign(&raw_tokens[idx + 1..])
+            .into_iter()
+            .collect();
+    }
+
+    let Some(subcmd) = raw_tokens.get(idx + 1).map(|t| t.text.as_str()) else {
+        return Vec::new();
+    };
     let args = &raw_tokens[idx + 2..];
 
     match (group, subcmd) {
         ("issue", "create") | ("issue", "edit") => {
             parse_gh_issue_cmd(subcmd, args, global_repo, response)
         }
-        ("project", "item-add") => parse_gh_project_item_add(args),
-        ("pr", "create") => parse_gh_pr_create_refs(args),
-        _ => None,
+        ("project", "item-add") => parse_gh_project_item_add(args).into_iter().collect(),
+        ("pr", "create") | ("pr", "edit") => parse_gh_pr_cmd(subcmd, args, global_repo, response),
+        _ => Vec::new(),
     }
 }
 
-/// Detect a GitHub issue, project board, or PR closing-reference event from a tool call.
-/// Returns `None` when `has_error == true` or when the shell clause is unsafe/unexecuted.
-pub fn detect_issue_tool_call(
+/// Detect all GitHub issue, project board, PR closing-reference, and milestone events
+/// from a completed tool call. Returns an empty vec when `has_error == true` or when
+/// a shell clause is unsafe/unexecuted.
+pub fn detect_issue_tool_events(
     tool_name: &str,
     args: Option<&Value>,
     response: Option<&Value>,
     has_error: bool,
-) -> Option<IssueToolEvent> {
+) -> Vec<IssueToolEvent> {
     if has_error {
-        return None;
+        return Vec::new();
     }
     let norm = normalize_tool_name(tool_name);
     let empty_obj = Value::Object(serde_json::Map::new());
@@ -1523,34 +2451,40 @@ pub fn detect_issue_tool_call(
             .map(str::trim)
             .unwrap_or("");
         if cmd.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let segments = final_clause_safe_and_segments(cmd)?;
-        let mut last_event: Option<IssueToolEvent> = None;
+        let Some(segments) = safe_issue_shell_segments(cmd) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
         for seg in segments {
-            if let Some(ev) = detect_gh_issue_segment(&seg, response) {
-                last_event = Some(ev);
-            }
+            events.extend(detect_gh_issue_segment_events(&seg, response));
         }
-        return last_event;
+        return events;
     }
 
     // Unwrap Antigravity deferred MCP wrapper (`mcp_t3-code_tool_call` / `tool_call`).
     if norm == "tool_call" {
-        let inner_name = args_val
+        let Some(inner_name) = args_val
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
         if normalize_tool_name(inner_name) == "tool_call" {
-            return None;
+            return Vec::new();
         }
         let parsed_inner_args = match args_val.get("arguments") {
-            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+            Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            },
             Some(v @ Value::Object(_)) => v.clone(),
             _ => Value::Object(serde_json::Map::new()),
         };
-        return detect_issue_tool_call(inner_name, Some(&parsed_inner_args), response, false);
+        return detect_issue_tool_events(inner_name, Some(&parsed_inner_args), response, false);
     }
 
     match norm.as_str() {
@@ -1585,14 +2519,14 @@ pub fn detect_issue_tool_call(
                     // Reject conflicting explicit repo/number vs canonical URL.
                     if let Some(explicit_num) = number {
                         if explicit_num != parsed_num {
-                            return None;
+                            return Vec::new();
                         }
                     } else {
                         number = Some(parsed_num);
                     }
                     if let Some(ref explicit_repo) = repo {
                         if !explicit_repo.eq_ignore_ascii_case(&parsed_repo) {
-                            return None;
+                            return Vec::new();
                         }
                     } else {
                         repo = Some(parsed_repo);
@@ -1601,26 +2535,112 @@ pub fn detect_issue_tool_call(
             }
 
             if number.is_none() && repo.is_none() && url.is_none() && title.is_none() {
-                return None;
+                return Vec::new();
             }
-            Some(IssueToolEvent::IssueFiledOrLinked {
+            let r_ms = resp_obj
+                .as_ref()
+                .map(extract_milestone_from_obj)
+                .unwrap_or((None, None));
+            let a_ms = extract_milestone_from_obj(args_val);
+            let (ms_num, ms_title) = merge_milestone_pair(r_ms, a_ms);
+
+            let mut events = vec![IssueToolEvent::IssueFiledOrLinked {
                 number,
-                repo,
-                url,
+                repo: repo.clone(),
+                url: url.clone(),
                 title,
-            })
+            }];
+            if ms_num.is_some() || ms_title.is_some() {
+                events.push(IssueToolEvent::MilestoneAssigned {
+                    target_number: number,
+                    repo,
+                    url,
+                    milestone_number: ms_num,
+                    milestone_title: ms_title,
+                });
+            }
+            events
         }
         "pull_request_create" => {
-            let body = args_val.get("body").and_then(|v| v.as_str())?;
-            let refs = extract_closes_refs(body);
-            if refs.is_empty() {
-                None
-            } else {
-                Some(IssueToolEvent::PrBodyReferences { refs })
+            let mut events = Vec::new();
+            if let Some(body) = args_val.get("body").and_then(|v| v.as_str()) {
+                let refs = extract_closes_refs(body);
+                if !refs.is_empty() {
+                    events.push(IssueToolEvent::PrBodyReferences { refs });
+                }
             }
+
+            let resp_obj = parse_response_obj(response);
+            let r_ms = resp_obj
+                .as_ref()
+                .map(extract_milestone_from_obj)
+                .unwrap_or((None, None));
+            let a_ms = extract_milestone_from_obj(args_val);
+            let (ms_num, ms_title) = merge_milestone_pair(r_ms, a_ms);
+            if ms_num.is_some() || ms_title.is_some() {
+                let (mut pr_url, mut pr_repo, mut pr_num) =
+                    match extract_first_pr_url_from_value(response) {
+                        Some((u, r, n)) => (Some(u), Some(r), Some(n)),
+                        None => (None, None, None),
+                    };
+                if pr_num.is_none() {
+                    pr_num = resp_obj
+                        .as_ref()
+                        .and_then(|o| {
+                            ["number", "pr_number", "prNumber"]
+                                .iter()
+                                .find_map(|k| o.get(*k).and_then(extract_positive_u64))
+                        })
+                        .or_else(|| {
+                            ["number", "pr_number", "prNumber"]
+                                .iter()
+                                .find_map(|k| args_val.get(*k).and_then(extract_positive_u64))
+                        });
+                }
+                if pr_repo.is_none() {
+                    pr_repo = resp_obj
+                        .as_ref()
+                        .and_then(extract_repo_field)
+                        .or_else(|| extract_repo_field(args_val));
+                }
+                if pr_url.is_none() {
+                    pr_url = resp_obj
+                        .as_ref()
+                        .and_then(extract_url_field)
+                        .or_else(|| extract_url_field(args_val));
+                }
+                events.push(IssueToolEvent::MilestoneAssigned {
+                    target_number: pr_num,
+                    repo: pr_repo,
+                    url: pr_url,
+                    milestone_number: ms_num,
+                    milestone_title: ms_title,
+                });
+            }
+            events
         }
-        _ => None,
+        _ => Vec::new(),
     }
+}
+
+/// Detect a GitHub issue, project board, PR closing-reference, or milestone event from a tool call.
+/// Returns `None` when `has_error == true` or when the shell clause is unsafe/unexecuted.
+pub fn detect_issue_tool_call(
+    tool_name: &str,
+    args: Option<&Value>,
+    response: Option<&Value>,
+    has_error: bool,
+) -> Option<IssueToolEvent> {
+    let events = detect_issue_tool_events(tool_name, args, response, has_error);
+    if events.is_empty() {
+        return None;
+    }
+    events
+        .iter()
+        .rev()
+        .find(|ev| !matches!(ev, IssueToolEvent::MilestoneAssigned { .. }))
+        .cloned()
+        .or_else(|| events.into_iter().last())
 }
 
 fn resolve_target(
@@ -1672,6 +2692,43 @@ fn find_matching_issue_idx(
     })
 }
 
+fn apply_milestone_fields(
+    cur_num: &mut Option<u64>,
+    cur_title: &mut String,
+    new_num: Option<u64>,
+    new_title: Option<&str>,
+) -> bool {
+    let clean_num = new_num.filter(|&n| n >= 1);
+    let clean_title = new_title
+        .map(|s| truncate_chars(&collapse_single_line(s), MAX_MILESTONE_TITLE_CHARS))
+        .filter(|s| {
+            !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("null")
+        });
+
+    match (clean_num, clean_title) {
+        (Some(n), Some(t)) => {
+            *cur_num = Some(n);
+            *cur_title = t;
+            true
+        }
+        (Some(n), None) => {
+            if *cur_num != Some(n) {
+                cur_title.clear();
+            }
+            *cur_num = Some(n);
+            true
+        }
+        (None, Some(t)) => {
+            if !cur_title.eq_ignore_ascii_case(&t) {
+                *cur_num = None;
+            }
+            *cur_title = t;
+            true
+        }
+        (None, None) => false,
+    }
+}
+
 /// Apply a normalized `IssueToolEvent` to `IssueTracking` (upsert/dedup + timestamps).
 pub fn apply_issue_event(tracking: &mut IssueTracking, event: IssueToolEvent) {
     let now = now_secs();
@@ -1713,6 +2770,8 @@ pub fn apply_issue_event(tracking: &mut IssueTracking, event: IssueToolEvent) {
                     title: clean_title,
                     status: "open".to_string(),
                     board_added: false,
+                    milestone: String::new(),
+                    milestone_number: None,
                     updated_at: now,
                 });
                 tracking.last_updated_at = now;
@@ -1741,6 +2800,8 @@ pub fn apply_issue_event(tracking: &mut IssueTracking, event: IssueToolEvent) {
                     title: String::new(),
                     status: "open".to_string(),
                     board_added: true,
+                    milestone: String::new(),
+                    milestone_number: None,
                     updated_at: now,
                 });
                 tracking.last_updated_at = now;
@@ -1763,6 +2824,47 @@ pub fn apply_issue_event(tracking: &mut IssueTracking, event: IssueToolEvent) {
                 }
             }
         }
+        IssueToolEvent::MilestoneAssigned {
+            target_number,
+            repo,
+            url,
+            milestone_number,
+            milestone_title,
+        } => {
+            let changed_tracking = apply_milestone_fields(
+                &mut tracking.milestone_number,
+                &mut tracking.milestone,
+                milestone_number,
+                milestone_title.as_deref(),
+            );
+            if !changed_tracking {
+                return;
+            }
+            let (resolved_num, resolved_repo, clean_url) =
+                resolve_target(target_number, repo, url);
+            let is_pr_url = !clean_url.is_empty() && parse_pr_url(&clean_url).is_some();
+            if !is_pr_url {
+                if let Some(idx) = find_matching_issue_idx(
+                    &tracking.linked,
+                    resolved_num,
+                    &resolved_repo,
+                    &clean_url,
+                ) {
+                    let item = &mut tracking.linked[idx];
+                    apply_milestone_fields(
+                        &mut item.milestone_number,
+                        &mut item.milestone,
+                        milestone_number,
+                        milestone_title.as_deref(),
+                    );
+                    if item.repo.is_empty() && !resolved_repo.is_empty() {
+                        item.repo = resolved_repo;
+                    }
+                    item.updated_at = now;
+                }
+            }
+            tracking.last_updated_at = now;
+        }
     }
 }
 
@@ -1779,6 +2881,1105 @@ pub fn evaluate_issue_gate(tracking: &IssueTracking, require_issue_link: bool) -
     } else {
         None
     }
+}
+
+/// Cached metadata for a single GitHub repository milestone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MilestoneInfo {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub due_on: String,
+    pub open_issues: u64,
+    pub closed_issues: u64,
+    pub description: String,
+}
+
+/// Per-repository cached milestones entry in `_milestones_cache.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RepoMilestones {
+    pub repo: String,
+    pub milestones: Vec<MilestoneInfo>,
+    pub updated_at: f64,
+}
+
+/// Persistent multi-repo milestone cache (`_milestones_cache.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MilestoneCache {
+    pub schema_version: u32,
+    pub updated_at: f64,
+    pub repos: Vec<RepoMilestones>,
+}
+
+impl Default for MilestoneCache {
+    fn default() -> Self {
+        Self {
+            schema_version: MILESTONE_SCHEMA_VERSION,
+            updated_at: 0.0,
+            repos: Vec::new(),
+        }
+    }
+}
+
+impl MilestoneCache {
+    pub fn find_repo(&self, repo: &str) -> Option<&RepoMilestones> {
+        let norm = normalize_repo(repo)?;
+        self.repos
+            .iter()
+            .find(|r| r.repo.eq_ignore_ascii_case(&norm))
+    }
+}
+
+fn sanitize_milestone_info(mut info: MilestoneInfo) -> Option<MilestoneInfo> {
+    if info.number == 0 {
+        return None;
+    }
+    info.title = truncate_chars(&collapse_single_line(&info.title), MAX_MILESTONE_TITLE_CHARS);
+    if info.title.is_empty() {
+        return None;
+    }
+    let st = info.state.trim().to_ascii_lowercase();
+    info.state = if st.is_empty() {
+        "open".to_string()
+    } else {
+        truncate_chars(&st, 16)
+    };
+    info.due_on = truncate_chars(info.due_on.trim(), MAX_DUE_ON_CHARS);
+    info.description = truncate_chars(
+        &collapse_single_line(&info.description),
+        MAX_MILESTONE_DESC_CHARS,
+    );
+    Some(info)
+}
+
+fn normalize_milestones_vec(milestones: Vec<MilestoneInfo>) -> Vec<MilestoneInfo> {
+    let mut cleaned: Vec<MilestoneInfo> = milestones
+        .into_iter()
+        .filter_map(sanitize_milestone_info)
+        .collect();
+    cleaned.sort_by_key(|m| m.number);
+    let mut deduped: Vec<MilestoneInfo> = Vec::with_capacity(cleaned.len());
+    for item in cleaned {
+        if let Some(last) = deduped.last_mut() {
+            if last.number == item.number {
+                *last = item;
+                continue;
+            }
+        }
+        deduped.push(item);
+    }
+    if deduped.len() > MAX_MILESTONES_PER_REPO {
+        deduped.truncate(MAX_MILESTONES_PER_REPO);
+    }
+    deduped
+}
+
+fn evict_excess_repos(cache: &mut MilestoneCache) {
+    while cache.repos.len() > MAX_CACHED_REPOS {
+        if let Some((oldest_idx, _)) = cache
+            .repos
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.updated_at.total_cmp(&b.updated_at))
+        {
+            cache.repos.remove(oldest_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Zero-subprocess bounded store for `_milestones_cache.json`.
+#[derive(Debug, Clone)]
+pub struct MilestoneCacheStore {
+    path: PathBuf,
+}
+
+impl MilestoneCacheStore {
+    pub fn new(state_dir: Option<&Path>) -> Self {
+        let dir = resolve_state_dir(state_dir);
+        Self {
+            path: dir.join(MILESTONES_CACHE_FILE),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn load_unlocked(&self) -> Option<MilestoneCache> {
+        let mut file = File::open(&self.path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_MILESTONE_CACHE_BYTES {
+            return None;
+        }
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let mut cache: MilestoneCache = serde_json::from_str(&raw).ok()?;
+        if cache.schema_version != 0 && cache.schema_version != MILESTONE_SCHEMA_VERSION {
+            return None;
+        }
+        if cache.schema_version == 0 {
+            cache.schema_version = MILESTONE_SCHEMA_VERSION;
+        }
+        Some(cache)
+    }
+
+    /// Fast, bounded, fail-open read of `_milestones_cache.json`. Never spawns subprocesses.
+    pub fn load(&self) -> Option<MilestoneCache> {
+        self.load_unlocked()
+    }
+
+    fn apply_repo_upsert(
+        cache: &mut MilestoneCache,
+        norm_repo: String,
+        milestones: Vec<MilestoneInfo>,
+    ) {
+        let now = now_secs();
+        let normalized = normalize_milestones_vec(milestones);
+        if let Some(entry) = cache
+            .repos
+            .iter_mut()
+            .find(|r| r.repo.eq_ignore_ascii_case(&norm_repo))
+        {
+            entry.repo = norm_repo;
+            entry.milestones = normalized;
+            entry.updated_at = now;
+        } else {
+            cache.repos.push(RepoMilestones {
+                repo: norm_repo,
+                milestones: normalized,
+                updated_at: now,
+            });
+            evict_excess_repos(cache);
+        }
+        cache.schema_version = MILESTONE_SCHEMA_VERSION;
+        cache.updated_at = now;
+    }
+
+    fn apply_single_upsert(
+        cache: &mut MilestoneCache,
+        norm_repo: String,
+        milestone: MilestoneInfo,
+    ) -> bool {
+        let Some(clean_ms) = sanitize_milestone_info(milestone) else {
+            return false;
+        };
+        let now = now_secs();
+        if let Some(entry) = cache
+            .repos
+            .iter_mut()
+            .find(|r| r.repo.eq_ignore_ascii_case(&norm_repo))
+        {
+            entry.repo = norm_repo;
+            if let Some(existing) = entry
+                .milestones
+                .iter_mut()
+                .find(|m| m.number == clean_ms.number)
+            {
+                *existing = clean_ms;
+            } else {
+                entry.milestones.push(clean_ms);
+            }
+            entry.milestones = normalize_milestones_vec(std::mem::take(&mut entry.milestones));
+            entry.updated_at = now;
+        } else {
+            cache.repos.push(RepoMilestones {
+                repo: norm_repo,
+                milestones: vec![clean_ms],
+                updated_at: now,
+            });
+            evict_excess_repos(cache);
+        }
+        cache.schema_version = MILESTONE_SCHEMA_VERSION;
+        cache.updated_at = now;
+        true
+    }
+
+    /// Locked read-modify-write replacing cached milestones for `repo`.
+    pub fn upsert_repo(
+        &self,
+        repo: &str,
+        milestones: Vec<MilestoneInfo>,
+    ) -> io::Result<MilestoneCache> {
+        let norm_repo = normalize_repo(repo).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid repository identifier")
+        })?;
+        let _lock = acquire_lock(&self.path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "milestone cache lock busy")
+        })?;
+        let mut cache = self.load_unlocked().unwrap_or_default();
+        Self::apply_repo_upsert(&mut cache, norm_repo, milestones);
+        atomic_write_json(&self.path, &cache)?;
+        Ok(cache)
+    }
+
+    /// Non-blocking locked read-modify-write for synchronous `PostToolUse` hooks.
+    pub fn upsert_repo_nonblocking(&self, repo: &str, milestones: Vec<MilestoneInfo>) -> bool {
+        let Some(norm_repo) = normalize_repo(repo) else {
+            return false;
+        };
+        let Some(_lock) = try_acquire_lock(&self.path) else {
+            return false;
+        };
+        let mut cache = self.load_unlocked().unwrap_or_default();
+        Self::apply_repo_upsert(&mut cache, norm_repo, milestones);
+        atomic_write_json(&self.path, &cache).is_ok()
+    }
+
+    /// Non-blocking locked upsert of a single milestone entry for synchronous `PostToolUse` hooks.
+    pub fn upsert_single_nonblocking(&self, repo: &str, milestone: MilestoneInfo) -> bool {
+        let Some(norm_repo) = normalize_repo(repo) else {
+            return false;
+        };
+        let Some(_lock) = try_acquire_lock(&self.path) else {
+            return false;
+        };
+        let mut cache = self.load_unlocked().unwrap_or_default();
+        if !Self::apply_single_upsert(&mut cache, norm_repo, milestone) {
+            return false;
+        }
+        atomic_write_json(&self.path, &cache).is_ok()
+    }
+
+    pub fn clear(&self) -> io::Result<bool> {
+        let _lock = acquire_lock(&self.path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "milestone cache lock busy")
+        })?;
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn parse_milestone_info_from_json(val: &Value) -> Option<MilestoneInfo> {
+    let obj = val.as_object()?;
+    let number = obj.get("number").and_then(extract_positive_u64)?;
+    let title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    // Guard against non-milestone JSON objects (e.g., issues/PRs/arbitrary dicts).
+    if obj.contains_key("pull_request")
+        || obj.contains_key("draft")
+        || obj.contains_key("merged_at")
+    {
+        return None;
+    }
+    let has_milestone_shape = obj.contains_key("open_issues")
+        || obj.contains_key("closed_issues")
+        || obj.contains_key("due_on")
+        || obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|u| u.contains("/milestones/"))
+            .unwrap_or(false)
+        || obj
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(|u| u.contains("/milestone/"))
+            .unwrap_or(false)
+        || obj
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("open") || s.eq_ignore_ascii_case("closed"))
+            .unwrap_or(false);
+    if !has_milestone_shape {
+        return None;
+    }
+
+    let state = obj
+        .get("state")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "open" || s == "closed")
+        .unwrap_or_else(|| "open".to_string());
+    let due_on = obj
+        .get("due_on")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(s.trim(), MAX_DUE_ON_CHARS))
+        .unwrap_or_default();
+    let open_issues = obj
+        .get("open_issues")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let closed_issues = obj
+        .get("closed_issues")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let description = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(&collapse_single_line(s), MAX_MILESTONE_DESC_CHARS))
+        .unwrap_or_default();
+
+    sanitize_milestone_info(MilestoneInfo {
+        number,
+        title: title.to_string(),
+        state,
+        due_on,
+        open_issues,
+        closed_issues,
+        description,
+    })
+}
+
+fn parse_repos_milestones_endpoint(endpoint: &str) -> Option<(String, Option<u64>)> {
+    let clean = endpoint
+        .trim()
+        .trim_start_matches('/')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let parts: Vec<&str> = clean.split('/').collect();
+    if (parts.len() != 4 && parts.len() != 5) || parts[0] != "repos" || parts[3] != "milestones" {
+        return None;
+    }
+    let owner = parts[1];
+    let repo = parts[2];
+    if !is_valid_github_ident(owner) || !is_valid_github_ident(repo) {
+        return None;
+    }
+    let ms_num = if parts.len() == 5 {
+        let num_str = parts[4];
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(num_str.parse::<u64>().ok().filter(|&n| n >= 1)?)
+    } else {
+        None
+    };
+    let normalized_repo = truncate_chars(
+        &format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+        MAX_REPO_CHARS,
+    );
+    Some((normalized_repo, ms_num))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GhApiMilestonesTarget {
+    repo: String,
+    method: String,
+    is_single_endpoint: bool,
+}
+
+fn detect_gh_api_milestones_target(segment: &str) -> Option<GhApiMilestonesTarget> {
+    let (raw_tokens, idx, _) = strip_gh_prefix_tokens(segment)?;
+    if raw_tokens.get(idx).map(|t| t.text.as_str()) != Some("api") {
+        return None;
+    }
+    let args = &raw_tokens[idx + 1..];
+    let mut explicit_method: Option<String> = None;
+    let mut saw_field = false;
+    let mut endpoint: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return None;
+        }
+        if t == "-X" || t == "--method" {
+            if let Some(val) = args.get(i + 1) {
+                explicit_method = Some(val.text.trim().to_ascii_uppercase());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--method=") {
+            explicit_method = Some(val.trim().to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-X").filter(|v| !v.is_empty()) {
+            explicit_method = Some(val.trim().to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        if matches!(t, "-F" | "-f" | "--field" | "--raw-field") {
+            saw_field = true;
+            i += 2;
+            continue;
+        }
+        if t.starts_with("--field=")
+            || t.starts_with("--raw-field=")
+            || (t.starts_with("-F") && t.len() > 2)
+            || (t.starts_with("-f") && t.len() > 2)
+        {
+            saw_field = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t,
+            "-H" | "--header"
+                | "-q"
+                | "--jq"
+                | "-t"
+                | "--template"
+                | "--hostname"
+                | "--input"
+                | "--cache"
+                | "-p"
+                | "--preview"
+        ) {
+            i += 2;
+            continue;
+        }
+        if endpoint.is_none() && !t.starts_with('-') {
+            endpoint = Some(t.to_string());
+        }
+        i += 1;
+    }
+
+    let (repo, ms_num) = parse_repos_milestones_endpoint(endpoint.as_deref()?)?;
+    let method = explicit_method.unwrap_or_else(|| {
+        if saw_field {
+            "POST".to_string()
+        } else {
+            "GET".to_string()
+        }
+    });
+    if !matches!(method.as_str(), "GET" | "POST" | "PATCH") {
+        return None;
+    }
+    Some(GhApiMilestonesTarget {
+        repo,
+        method,
+        is_single_endpoint: ms_num.is_some(),
+    })
+}
+
+fn extract_milestone_json_payload(val: &Value) -> Option<Value> {
+    match val {
+        Value::Array(_) => Some(val.clone()),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+                return None;
+            }
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(|v| v.is_array() || v.is_object())
+        }
+        Value::Object(map) => {
+            if parse_milestone_info_from_json(val).is_some() {
+                return Some(val.clone());
+            }
+            for key in [
+                "structuredContent",
+                "structured_content",
+                "output",
+                "stdout",
+                "result",
+                "data",
+            ] {
+                if let Some(inner) = map.get(key) {
+                    if let Some(found) = extract_milestone_json_payload(inner) {
+                        return Some(found);
+                    }
+                }
+            }
+            if let Some(items) = map.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(found) = extract_milestone_json_payload(text_val) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Passively update `_milestones_cache.json` when a completed `gh api` tool call targets
+/// `repos/<owner>/<repo>/milestones` (array response on GET, single object on POST/PATCH).
+/// Zero subprocess calls; never overwrites cache on empty/malformed/non-milestone responses.
+pub fn maybe_update_milestone_cache_from_tool_call(
+    tool_name: &str,
+    args: Option<&Value>,
+    response: Option<&Value>,
+    has_error: bool,
+    state_dir: Option<&Path>,
+) -> bool {
+    if has_error {
+        return false;
+    }
+    let norm = normalize_tool_name(tool_name);
+    if !is_shell_tool(&norm) {
+        return false;
+    }
+    let Some(args_val) = args else {
+        return false;
+    };
+    let cmd = ["CommandLine", "command", "cmd"]
+        .iter()
+        .find_map(|k| args_val.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if cmd.is_empty() {
+        return false;
+    }
+    let Some(segments) = safe_issue_shell_segments(cmd) else {
+        return false;
+    };
+    let Some(target) = segments
+        .iter()
+        .rev()
+        .find_map(|seg| detect_gh_api_milestones_target(seg))
+    else {
+        return false;
+    };
+    let Some(payload) = response.and_then(extract_milestone_json_payload) else {
+        return false;
+    };
+
+    let store = MilestoneCacheStore::new(state_dir);
+    match payload {
+        Value::Array(items) => {
+            if target.method != "GET" || target.is_single_endpoint || items.is_empty() {
+                return false;
+            }
+            let parsed: Vec<MilestoneInfo> = items
+                .iter()
+                .filter_map(parse_milestone_info_from_json)
+                .collect();
+            if parsed.is_empty() {
+                return false;
+            }
+            store.upsert_repo_nonblocking(&target.repo, parsed)
+        }
+        Value::Object(_) => {
+            let Some(ms) = parse_milestone_info_from_json(&payload) else {
+                return false;
+            };
+            store.upsert_single_nonblocking(&target.repo, ms)
+        }
+        _ => false,
+    }
+}
+
+fn parse_github_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path_part = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .or_else(|| trimmed.strip_prefix("git://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = match host_port.split_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return None,
+            None => host_port,
+        };
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host != "github.com" && lower_host != "www.github.com" {
+            return None;
+        }
+        path
+    } else if let Some((left, path)) = trimmed.split_once(':') {
+        if left.contains('/') {
+            return None;
+        }
+        let host = left.rsplit('@').next().unwrap_or(left);
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host != "github.com" && lower_host != "www.github.com" {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+
+    let clean_path = path_part
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    let mut parts = clean_path.split('/');
+    let owner = parts.next()?.trim();
+    let raw_repo = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_github_ident(owner) || !is_valid_github_ident(repo) {
+        return None;
+    }
+    Some(truncate_chars(
+        &format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+        MAX_REPO_CHARS,
+    ))
+}
+
+fn read_capped_git_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn resolve_git_config_path(start_dir: &Path) -> Option<PathBuf> {
+    let mut dir = if start_dir.is_file() {
+        start_dir.parent()?.to_path_buf()
+    } else {
+        start_dir.to_path_buf()
+    };
+
+    loop {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            let cfg = dot_git.join("config");
+            if cfg.is_file() {
+                return Some(cfg);
+            }
+            return None;
+        }
+        if dot_git.is_file() {
+            let text = read_capped_git_file(&dot_git, 4096)?;
+            let gitdir_raw = text.lines().find_map(|line| {
+                let t = line.trim();
+                let (k, v) = t.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("gitdir") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })?;
+            if gitdir_raw.is_empty() {
+                return None;
+            }
+            let gitdir_path = Path::new(&gitdir_raw);
+            let resolved_gitdir = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                dir.join(gitdir_path)
+            };
+
+            let commondir_file = resolved_gitdir.join("commondir");
+            if commondir_file.is_file() {
+                if let Some(common_raw) = read_capped_git_file(&commondir_file, 4096) {
+                    let common_trimmed = common_raw.trim();
+                    if !common_trimmed.is_empty() {
+                        let common_path = Path::new(common_trimmed);
+                        let resolved_common = if common_path.is_absolute() {
+                            common_path.to_path_buf()
+                        } else {
+                            resolved_gitdir.join(common_path)
+                        };
+                        let common_cfg = resolved_common.join("config");
+                        if common_cfg.is_file() {
+                            return Some(common_cfg);
+                        }
+                    }
+                }
+            }
+            let local_cfg = resolved_gitdir.join("config");
+            if local_cfg.is_file() {
+                return Some(local_cfg);
+            }
+            return None;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => return None,
+        }
+    }
+}
+
+fn parse_origin_repo_from_git_config(content: &str) -> Option<String> {
+    let mut in_origin = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line[1..line.len() - 1].trim();
+            in_origin = if let Some((sec, rest)) = inner.split_once(|c: char| c.is_whitespace()) {
+                sec.eq_ignore_ascii_case("remote") && rest.trim() == "\"origin\""
+            } else {
+                false
+            };
+            continue;
+        }
+        if in_origin {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    if let Some(repo) = parse_github_remote_url(val) {
+                        return Some(repo);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure-Rust zero-subprocess reader of `.git/config` (resolving `.git` worktree/submodule
+/// files via `gitdir:` and `commondir`, capped at 64 KiB) returning `[remote "origin"]`
+/// as lowercase `owner/repo` for GitHub remotes.
+pub fn detect_repo_from_git_config(workspace_paths: &[String], cwd: Option<&str>) -> Option<String> {
+    let candidates = workspace_paths
+        .iter()
+        .map(|s| s.as_str())
+        .chain(cwd.into_iter())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    for raw_dir in candidates {
+        if let Some(cfg_path) = resolve_git_config_path(Path::new(raw_dir)) {
+            if let Some(content) = read_capped_git_file(&cfg_path, MAX_GIT_CONFIG_BYTES) {
+                if let Some(repo) = parse_origin_repo_from_git_config(&content) {
+                    return Some(repo);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Howard Hinnant's civil-from-days algorithm converting days since Unix epoch (1970-01-01)
+/// into `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+/// Pure-Rust UTC date formatter (`"YYYY-MM-DD"`) derived from `SystemTime::now()`.
+pub fn today_utc_ymd() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+/// Format a compact single-line `[milestone] ...` hook directive (<= 400 chars) listing open
+/// milestones, flagging completable (`close:#N`) and overdue (`overdue:#N`) milestones,
+/// and showing the REST assignment command. Returns `None` if there are no open milestones.
+pub fn format_milestone_directive_hint(
+    repo: &str,
+    milestones: &[MilestoneInfo],
+    today_ymd: &str,
+    require_milestone: bool,
+) -> Option<String> {
+    let mut open: Vec<&MilestoneInfo> = milestones
+        .iter()
+        .filter(|m| m.number >= 1 && (m.state.is_empty() || m.state.eq_ignore_ascii_case("open")))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    open.sort_by_key(|m| m.number);
+
+    let mut items: Vec<String> = Vec::new();
+    let max_listed = 5usize;
+    for m in open.iter().take(max_listed) {
+        let title = truncate_chars(&collapse_single_line(&m.title), 32);
+        let due_part = match m.due_on.trim().get(..10) {
+            Some(d) if d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' => {
+                format!("due:{},", d)
+            }
+            _ => String::new(),
+        };
+        items.push(format!(
+            "#{} {}({}{}o/{}c)",
+            m.number, title, due_part, m.open_issues, m.closed_issues
+        ));
+    }
+    if open.len() > max_listed {
+        items.push(format!("+{}", open.len() - max_listed));
+    }
+
+    let mut overdue: Vec<String> = Vec::new();
+    let mut completable: Vec<String> = Vec::new();
+    for m in &open {
+        if m.open_issues == 0 && m.closed_issues > 0 {
+            completable.push(format!("#{}", m.number));
+        }
+        if m.open_issues > 0 && !today_ymd.is_empty() {
+            if let Some(due_ymd) = m.due_on.trim().get(..10) {
+                if due_ymd < today_ymd {
+                    overdue.push(format!("#{}", m.number));
+                }
+            }
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if require_milestone {
+        parts.push("required".to_string());
+    }
+    parts.push(items.join(", "));
+    if !overdue.is_empty() {
+        parts.push(format!("overdue:{}", overdue.join(",")));
+    }
+    if !completable.is_empty() {
+        parts.push(format!("close:{}", completable.join(",")));
+    }
+    let clean_repo = normalize_repo(repo).unwrap_or_else(|| collapse_single_line(repo));
+    let repo_placeholder = if clean_repo.is_empty() {
+        "<owner>/<repo>".to_string()
+    } else {
+        clean_repo
+    };
+    parts.push(format!(
+        "gh api -X PATCH repos/{}/issues/<n> -F milestone=<m>",
+        repo_placeholder
+    ));
+
+    let line = format!("[milestone] {}", parts.join(" | "));
+    Some(truncate_chars(&line, MAX_DIRECTIVE_CHARS))
+}
+
+fn format_milestone_label(num: Option<u64>, title: &str) -> Option<String> {
+    let clean_num = num.filter(|&n| n >= 1);
+    let clean_title = title.trim();
+    match (clean_num, !clean_title.is_empty()) {
+        (Some(n), true) => Some(format!("#{} ({})", n, clean_title)),
+        (Some(n), false) => Some(format!("#{}", n)),
+        (None, true) => Some(clean_title.to_string()),
+        (None, false) => None,
+    }
+}
+
+/// Evaluate whether stopping must be blocked because a linked issue or active open PR
+/// is missing a milestone assignment (uses primitive PR fields for modular decoupling).
+pub fn evaluate_milestone_gate_fields(
+    issues: &IssueTracking,
+    pr_state: &str,
+    pr_number: Option<u64>,
+    pr_milestone_number: Option<u64>,
+    pr_milestone: &str,
+    require_milestone: bool,
+    exclude_issues: &[u64],
+) -> Option<String> {
+    if !require_milestone {
+        return None;
+    }
+
+    let missing_issues: Vec<u64> = issues
+        .linked
+        .iter()
+        .filter(|item| {
+            !exclude_issues.contains(&item.number)
+                && item.milestone_number.filter(|&n| n >= 1).is_none()
+                && item.milestone.trim().is_empty()
+        })
+        .map(|item| item.number)
+        .collect();
+
+    let pr_closed_or_merged =
+        pr_state.eq_ignore_ascii_case("MERGED") || pr_state.eq_ignore_ascii_case("CLOSED");
+    let pr_active_open =
+        pr_state.eq_ignore_ascii_case("OPEN") || (pr_number.is_some() && !pr_closed_or_merged);
+    let pr_excluded = pr_number
+        .map(|n| exclude_issues.contains(&n))
+        .unwrap_or(false);
+    let pr_has_milestone =
+        pr_milestone_number.filter(|&n| n >= 1).is_some() || !pr_milestone.trim().is_empty();
+    let pr_missing = pr_active_open && !pr_excluded && !pr_has_milestone;
+
+    if missing_issues.is_empty() && !pr_missing {
+        return None;
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    if !missing_issues.is_empty() {
+        let nums = missing_issues
+            .iter()
+            .map(|n| format!("#{}", n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        targets.push(format!("issue {}", nums));
+    }
+    if pr_missing {
+        match pr_number {
+            Some(n) => targets.push(format!("PR #{}", n)),
+            None => targets.push("active PR".to_string()),
+        }
+    }
+
+    let repo_hint = issues
+        .linked
+        .iter()
+        .find(|i| !i.repo.is_empty())
+        .map(|i| i.repo.as_str())
+        .unwrap_or("<owner>/<repo>");
+
+    let mut pr_match_hint = String::new();
+    if pr_missing {
+        for &ref_num in &issues.pr_closes_refs {
+            if let Some(linked) = issues.linked.iter().find(|i| i.number == ref_num) {
+                if let Some(ms_label) =
+                    format_milestone_label(linked.milestone_number, &linked.milestone)
+                {
+                    pr_match_hint = format!(
+                        " (match linked issue #{} milestone {})",
+                        ref_num, ms_label
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    Some(format!(
+        "milestone required before stopping — missing milestone on {}{} — assign via `gh api -X PATCH repos/{}/issues/<n> -F milestone=<m>`",
+        targets.join(" and "),
+        pr_match_hint,
+        repo_hint
+    ))
+}
+
+/// CLI-only helper (NEVER call in hooks): fetch repository milestones via `gh api`.
+pub fn fetch_repo_milestones_via_gh(
+    repo: &str,
+    state_filter: &str,
+    gh_bin: Option<&str>,
+) -> Result<Vec<MilestoneInfo>, String> {
+    let norm_repo =
+        normalize_repo(repo).ok_or_else(|| format!("invalid GitHub repository: {:?}", repo))?;
+    let state = state_filter.trim().to_ascii_lowercase();
+    if !matches!(state.as_str(), "open" | "closed" | "all") {
+        return Err(format!(
+            "invalid milestone state filter {:?} (expected open|closed|all)",
+            state_filter
+        ));
+    }
+    let bin = gh_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gh");
+    let endpoint = format!("repos/{}/milestones?state={}&per_page=100", norm_repo, state);
+    let output = Command::new(bin)
+        .args(["api", &endpoint])
+        .output()
+        .map_err(|e| format!("failed to execute `{}`: {}", bin, e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{} api {}` failed (exit {:?}): {}",
+            bin,
+            endpoint,
+            output.status.code(),
+            truncate_chars(stderr.trim(), 240)
+        ));
+    }
+    let val: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid JSON from `{} api {}`: {}", bin, endpoint, e))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "expected JSON array from milestones API".to_string())?;
+    let parsed: Vec<MilestoneInfo> = arr
+        .iter()
+        .filter_map(parse_milestone_info_from_json)
+        .collect();
+    Ok(normalize_milestones_vec(parsed))
+}
+
+/// CLI-only helper (NEVER call in hooks): fetch open issues/PRs without a milestone via `gh api`.
+/// Returns sorted `(number, title, is_pr)` tuples excluding `exclude_issues`.
+pub fn fetch_unassigned_items_via_gh(
+    repo: &str,
+    exclude_issues: &[u64],
+    gh_bin: Option<&str>,
+) -> Result<Vec<(u64, String, bool)>, String> {
+    let norm_repo =
+        normalize_repo(repo).ok_or_else(|| format!("invalid GitHub repository: {:?}", repo))?;
+    let bin = gh_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gh");
+    let endpoint = format!(
+        "repos/{}/issues?state=open&milestone=none&per_page=100",
+        norm_repo
+    );
+    let output = Command::new(bin)
+        .args(["api", &endpoint])
+        .output()
+        .map_err(|e| format!("failed to execute `{}`: {}", bin, e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{} api {}` failed (exit {:?}): {}",
+            bin,
+            endpoint,
+            output.status.code(),
+            truncate_chars(stderr.trim(), 240)
+        ));
+    }
+    let val: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid JSON from `{} api {}`: {}", bin, endpoint, e))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "expected JSON array from issues API".to_string())?;
+    let mut items: Vec<(u64, String, bool)> = Vec::new();
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(number) = obj.get("number").and_then(extract_positive_u64) else {
+            continue;
+        };
+        if exclude_issues.contains(&number) {
+            continue;
+        }
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_chars(&collapse_single_line(s), MAX_TITLE_CHARS))
+            .unwrap_or_default();
+        let is_pr = obj.get("pull_request").is_some();
+        items.push((number, title, is_pr));
+    }
+    items.sort_by_key(|(n, _, _)| *n);
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -2357,5 +4558,751 @@ mod tests {
         assert_eq!(tpl.issue_templates[0].labels, vec!["bug", "P2"]);
         assert_eq!(tpl.issue_templates[1].file, "2-feature-request.yml");
         assert_eq!(tpl.issue_templates[1].labels, vec!["enhancement", "P2"]);
+    }
+
+    #[test]
+    fn parse_milestone_value_digits_titles_nulls_and_unicode() {
+        assert_eq!(parse_milestone_value("1"), (Some(1), None));
+        assert_eq!(parse_milestone_value("  42 "), (Some(42), None));
+        assert_eq!(parse_milestone_value("0"), (None, None));
+        assert_eq!(parse_milestone_value(""), (None, None));
+        assert_eq!(parse_milestone_value("   "), (None, None));
+        assert_eq!(parse_milestone_value("none"), (None, None));
+        assert_eq!(parse_milestone_value("None"), (None, None));
+        assert_eq!(parse_milestone_value("NULL"), (None, None));
+        assert_eq!(
+            parse_milestone_value("M1: Core"),
+            (None, Some("M1: Core".to_string()))
+        );
+        assert_eq!(
+            parse_milestone_value("마일스톤\n1단계"),
+            (None, Some("마일스톤 1단계".to_string()))
+        );
+
+        let long_kr = "가".repeat(MAX_MILESTONE_TITLE_CHARS + 20);
+        let (num, title) = parse_milestone_value(&long_kr);
+        assert_eq!(num, None);
+        let title = title.expect("truncated Korean milestone title");
+        assert_eq!(title.chars().count(), MAX_MILESTONE_TITLE_CHARS);
+    }
+
+    #[test]
+    fn detect_milestone_events_gh_cli_api_mcp_and_set_e_multiclause() {
+        // gh issue create --milestone emits both events; detect_issue_tool_call keeps primary event.
+        let events = detect_issue_tool_events(
+            "run_command",
+            Some(&json!({"CommandLine": "gh issue create --title \"작업\" --milestone 3"})),
+            Some(&json!("https://github.com/owner/repo/issues/11\n")),
+            false,
+        );
+        assert_eq!(
+            events,
+            vec![
+                IssueToolEvent::IssueFiledOrLinked {
+                    number: Some(11),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/issues/11".to_string()),
+                    title: Some("작업".to_string()),
+                },
+                IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(11),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/issues/11".to_string()),
+                    milestone_number: Some(3),
+                    milestone_title: None,
+                },
+            ]
+        );
+        assert_eq!(
+            detect_issue_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "gh issue create --title \"작업\" --milestone 3"})),
+                Some(&json!("https://github.com/owner/repo/issues/11\n")),
+                false,
+            ),
+            Some(IssueToolEvent::IssueFiledOrLinked {
+                number: Some(11),
+                repo: Some("owner/repo".to_string()),
+                url: Some("https://github.com/owner/repo/issues/11".to_string()),
+                title: Some("작업".to_string()),
+            })
+        );
+
+        // Short flags: -m2, --milestone=M1 on gh issue edit / gh pr create / gh pr edit.
+        let edit_events = detect_issue_tool_events(
+            "bash",
+            Some(&json!({"command": "gh -R Owner/Repo issue edit 15 -m2"})),
+            None,
+            false,
+        );
+        assert_eq!(edit_events.len(), 2);
+        assert_eq!(
+            edit_events[1],
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(15),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: Some(2),
+                milestone_title: None,
+            }
+        );
+
+        let pr_create_events = detect_issue_tool_events(
+            "run_command",
+            Some(&json!({"CommandLine": "gh pr create --body \"Closes #11\" --milestone=\"M1 Core\""})),
+            Some(&json!("https://github.com/owner/repo/pull/22\n")),
+            false,
+        );
+        assert_eq!(
+            pr_create_events,
+            vec![
+                IssueToolEvent::PrBodyReferences { refs: vec![11] },
+                IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(22),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/pull/22".to_string()),
+                    milestone_number: None,
+                    milestone_title: Some("M1 Core".to_string()),
+                },
+            ]
+        );
+
+        let pr_edit_events = detect_issue_tool_events(
+            "shell",
+            Some(&json!({"CommandLine": "gh pr edit 22 -m 4"})),
+            None,
+            false,
+        );
+        assert_eq!(
+            pr_edit_events,
+            vec![IssueToolEvent::MilestoneAssigned {
+                target_number: Some(22),
+                repo: None,
+                url: None,
+                milestone_number: Some(4),
+                milestone_title: None,
+            }]
+        );
+        assert_eq!(
+            detect_issue_tool_call(
+                "shell",
+                Some(&json!({"CommandLine": "gh pr edit 22 -m 4"})),
+                None,
+                false,
+            ),
+            Some(IssueToolEvent::MilestoneAssigned {
+                target_number: Some(22),
+                repo: None,
+                url: None,
+                milestone_number: Some(4),
+                milestone_title: None,
+            })
+        );
+
+        // gh api PATCH variations.
+        for cmd in [
+            "gh api -X PATCH repos/Owner/Repo/issues/9 -F milestone=2",
+            "gh api --method PATCH /repos/Owner/Repo/issues/9 -Fmilestone=2",
+            "gh api --method=PATCH \"repos/Owner/Repo/issues/9\" --field=milestone=2",
+            "gh api -XPATCH repos/Owner/Repo/issues/9 -f milestone=2",
+            "gh api -X PATCH repos/Owner/Repo/issues/9 --raw-field=milestone=2",
+        ] {
+            assert_eq!(
+                detect_issue_tool_events(
+                    "run_command",
+                    Some(&json!({"CommandLine": cmd})),
+                    None,
+                    false,
+                ),
+                vec![IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(9),
+                    repo: Some("owner/repo".to_string()),
+                    url: None,
+                    milestone_number: Some(2),
+                    milestone_title: None,
+                }],
+                "failed for cmd: {cmd}"
+            );
+        }
+
+        // Reject non-PATCH or null milestone on gh api.
+        for rejected in [
+            "gh api repos/owner/repo/issues/9 -F milestone=2",
+            "gh api -X POST repos/owner/repo/issues/9 -F milestone=2",
+            "gh api -X PATCH repos/owner/repo/issues/9 -F milestone=null",
+            "gh api -X PATCH repos/owner/repo/issues/9 -F milestone=0",
+        ] {
+            assert!(
+                detect_issue_tool_events(
+                    "run_command",
+                    Some(&json!({"CommandLine": rejected})),
+                    None,
+                    false,
+                )
+                .is_empty(),
+                "should reject: {rejected}"
+            );
+        }
+
+        // Unconditional `set -euo pipefail` multi-clause emits all guarded events.
+        let multi = concat!(
+            "set -euo pipefail\n",
+            "gh issue create --title \"Multi\"\n",
+            "gh api -X PATCH repos/owner/repo/issues/31 -F milestone=5\n",
+        );
+        let multi_events = detect_issue_tool_events(
+            "run_command",
+            Some(&json!({"CommandLine": multi})),
+            Some(&json!("https://github.com/owner/repo/issues/31\n")),
+            false,
+        );
+        assert_eq!(multi_events.len(), 2);
+        assert!(matches!(
+            multi_events[0],
+            IssueToolEvent::IssueFiledOrLinked {
+                number: Some(31),
+                ..
+            }
+        ));
+        assert_eq!(
+            multi_events[1],
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(31),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: Some(5),
+                milestone_title: None,
+            }
+        );
+
+        // Unsafe / disabled / conditional `set -e` multi-clause commands must NOT emit unguarded clauses.
+        for rejected in [
+            "set -e\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2 | cat\necho done",
+            "set -e\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2 || true\necho done",
+            "set -e\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2 &\necho done",
+            "set -e\n! gh api -X PATCH repos/owner/repo/issues/1 -F milestone=2\necho done",
+            "set -e\nset +e\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2\necho done",
+            "false && set -e\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2\necho done",
+            "set -e\nif false; then\ngh api -X PATCH repos/owner/repo/issues/1 -F milestone=2\nfi\necho done",
+            "gh api -X PATCH repos/owner/repo/issues/1 -F milestone=2\necho done",
+        ] {
+            assert!(
+                detect_issue_tool_events(
+                    "run_command",
+                    Some(&json!({"CommandLine": rejected})),
+                    None,
+                    false,
+                )
+                .is_empty(),
+                "should reject unguarded multi-clause: {rejected}"
+            );
+        }
+
+        // MCP create_issue / link_issue / pull_request_create milestone parsing.
+        let mcp_issue = detect_issue_tool_events(
+            "mcp_t3-code_create_issue",
+            Some(&json!({"title": "M", "milestone": 2})),
+            Some(&json!({
+                "structuredContent": {
+                    "number": 44,
+                    "url": "https://github.com/owner/repo/issues/44",
+                    "milestone": {"number": 2, "title": "M2"}
+                }
+            })),
+            false,
+        );
+        assert_eq!(
+            mcp_issue,
+            vec![
+                IssueToolEvent::IssueFiledOrLinked {
+                    number: Some(44),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/issues/44".to_string()),
+                    title: Some("M".to_string()),
+                },
+                IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(44),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/issues/44".to_string()),
+                    milestone_number: Some(2),
+                    milestone_title: Some("M2".to_string()),
+                },
+            ]
+        );
+
+        let mcp_pr = detect_issue_tool_events(
+            "pull_request_create",
+            Some(&json!({"body": "Closes #44", "milestone": "M2"})),
+            Some(&json!({"url": "https://github.com/owner/repo/pull/45"})),
+            false,
+        );
+        assert_eq!(
+            mcp_pr,
+            vec![
+                IssueToolEvent::PrBodyReferences { refs: vec![44] },
+                IssueToolEvent::MilestoneAssigned {
+                    target_number: Some(45),
+                    repo: Some("owner/repo".to_string()),
+                    url: Some("https://github.com/owner/repo/pull/45".to_string()),
+                    milestone_number: None,
+                    milestone_title: Some("M2".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_milestone_assigned_updates_issue_clears_stale_and_preserves_on_relink() {
+        let mut tracking = IssueTracking::default();
+        apply_issue_event(
+            &mut tracking,
+            IssueToolEvent::IssueFiledOrLinked {
+                number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: Some("https://github.com/owner/repo/issues/10".to_string()),
+                title: Some("Issue 10".to_string()),
+            },
+        );
+        apply_issue_event(
+            &mut tracking,
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: Some(1),
+                milestone_title: Some("M1".to_string()),
+            },
+        );
+        assert_eq!(tracking.milestone_number, Some(1));
+        assert_eq!(tracking.milestone, "M1");
+        assert_eq!(tracking.linked[0].milestone_number, Some(1));
+        assert_eq!(tracking.linked[0].milestone, "M1");
+
+        // Re-linking same issue keeps milestone fields intact.
+        apply_issue_event(
+            &mut tracking,
+            IssueToolEvent::IssueFiledOrLinked {
+                number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: Some("https://github.com/owner/repo/issues/10".to_string()),
+                title: Some("Issue 10 Updated".to_string()),
+            },
+        );
+        assert_eq!(tracking.linked[0].title, "Issue 10 Updated");
+        assert_eq!(tracking.linked[0].milestone_number, Some(1));
+        assert_eq!(tracking.linked[0].milestone, "M1");
+
+        // Changing to a new milestone number without title clears stale title.
+        apply_issue_event(
+            &mut tracking,
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: Some(2),
+                milestone_title: None,
+            },
+        );
+        assert_eq!(tracking.milestone_number, Some(2));
+        assert_eq!(tracking.milestone, "");
+        assert_eq!(tracking.linked[0].milestone_number, Some(2));
+        assert_eq!(tracking.linked[0].milestone, "");
+
+        // Changing to a new title without number clears stale number.
+        apply_issue_event(
+            &mut tracking,
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: None,
+                milestone_title: Some("M3".to_string()),
+            },
+        );
+        assert_eq!(tracking.milestone_number, None);
+        assert_eq!(tracking.milestone, "M3");
+        assert_eq!(tracking.linked[0].milestone_number, None);
+        assert_eq!(tracking.linked[0].milestone, "M3");
+    }
+
+    #[test]
+    fn milestone_cache_store_and_passive_tool_call_updates() {
+        let dir = TempDir::new("ms-cache");
+        let store = MilestoneCacheStore::new(Some(&dir.path));
+        assert!(store.load().is_none());
+
+        let m1 = MilestoneInfo {
+            number: 1,
+            title: "M1: Core".to_string(),
+            state: "open".to_string(),
+            due_on: "2026-06-01T00:00:00Z".to_string(),
+            open_issues: 5,
+            closed_issues: 2,
+            description: "First milestone".to_string(),
+        };
+        let saved = store
+            .upsert_repo("Owner/Repo", vec![m1.clone()])
+            .expect("upsert repo");
+        assert_eq!(saved.schema_version, MILESTONE_SCHEMA_VERSION);
+        assert_eq!(saved.find_repo("owner/repo").unwrap().milestones, vec![m1]);
+
+        // Passive GET array via MCP content[0].text envelope updates cache.
+        let get_resp = json!({
+            "content": [{
+                "type": "text",
+                "text": r#"[{"number":2,"title":"M2","state":"open","due_on":"2026-07-01T00:00:00Z","open_issues":3,"closed_issues":1,"description":"Second"}]"#
+            }]
+        });
+        assert!(maybe_update_milestone_cache_from_tool_call(
+            "run_command",
+            Some(&json!({"CommandLine": "gh api repos/owner/repo/milestones?state=open"})),
+            Some(&get_resp),
+            false,
+            Some(&dir.path),
+        ));
+        let loaded = store.load().expect("loaded cache");
+        assert_eq!(loaded.find_repo("owner/repo").unwrap().milestones.len(), 1);
+        assert_eq!(loaded.find_repo("owner/repo").unwrap().milestones[0].number, 2);
+
+        // Passive POST single object via structuredContent upserts without wiping existing entries.
+        let post_resp = json!({
+            "structuredContent": {
+                "number": 3,
+                "title": "M3",
+                "state": "open",
+                "open_issues": 0,
+                "closed_issues": 0
+            }
+        });
+        assert!(maybe_update_milestone_cache_from_tool_call(
+            "bash",
+            Some(&json!({"command": "gh api -X POST repos/owner/repo/milestones -f title=M3"})),
+            Some(&post_resp),
+            false,
+            Some(&dir.path),
+        ));
+        let loaded = store.load().unwrap();
+        let nums: Vec<u64> = loaded
+            .find_repo("owner/repo")
+            .unwrap()
+            .milestones
+            .iter()
+            .map(|m| m.number)
+            .collect();
+        assert_eq!(nums, vec![2, 3]);
+
+        // Passive PATCH single object via output string updates existing entry.
+        let patch_resp = json!({
+            "output": r#"{"number":3,"title":"M3","state":"closed","open_issues":0,"closed_issues":4}"#
+        });
+        assert!(maybe_update_milestone_cache_from_tool_call(
+            "run_command",
+            Some(&json!({"CommandLine": "gh api -X PATCH repos/owner/repo/milestones/3 -f state=closed"})),
+            Some(&patch_resp),
+            false,
+            Some(&dir.path),
+        ));
+        let m3 = store
+            .load()
+            .unwrap()
+            .find_repo("owner/repo")
+            .unwrap()
+            .milestones
+            .iter()
+            .find(|m| m.number == 3)
+            .cloned()
+            .unwrap();
+        assert_eq!(m3.state, "closed");
+        assert_eq!(m3.closed_issues, 4);
+
+        // Empty, malformed, error, or non-milestone responses must NEVER overwrite cache.
+        for (resp, has_err) in [
+            (json!("[]"), false),
+            (json!("not json"), false),
+            (json!([{"number": 99, "title": "PR", "pull_request": {}}]), false),
+            (json!([{"number": 99, "title": "Err", "state": "open"}]), true),
+        ] {
+            assert!(!maybe_update_milestone_cache_from_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "gh api repos/owner/repo/milestones"})),
+                Some(&resp),
+                has_err,
+                Some(&dir.path),
+            ));
+        }
+        assert_eq!(
+            store.load().unwrap().find_repo("owner/repo").unwrap().milestones.len(),
+            2
+        );
+
+        assert!(store.clear().unwrap());
+        assert!(!store.clear().unwrap());
+        assert!(store.load().is_none());
+    }
+
+    #[test]
+    fn detect_repo_from_git_config_standard_worktree_and_url_formats() {
+        // Standard .git/config with https, ssh, git@ and nested cwd.
+        let repo_https = TempDir::new("git-https");
+        repo_https.write(
+            ".git/config",
+            b"[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/Owner/My-Repo.git\n",
+        );
+        let sub = repo_https.path.join("src/nested");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            detect_repo_from_git_config(&[], Some(&sub.to_string_lossy())),
+            Some("owner/my-repo".to_string())
+        );
+
+        let repo_ssh = TempDir::new("git-ssh");
+        repo_ssh.write(
+            ".git/config",
+            b"[remote \"origin\"]\n\turl = git@github.com:Org/Service.git\n",
+        );
+        assert_eq!(
+            detect_repo_from_git_config(&[repo_ssh.path.to_string_lossy().into_owned()], None),
+            Some("org/service".to_string())
+        );
+
+        let repo_ssh_scheme = TempDir::new("git-ssh-scheme");
+        repo_ssh_scheme.write(
+            ".git/config",
+            b"[remote \"origin\"]\n\turl = ssh://git@github.com:22/Org/Tool\n",
+        );
+        assert_eq!(
+            detect_repo_from_git_config(
+                &[repo_ssh_scheme.path.to_string_lossy().into_owned()],
+                None
+            ),
+            Some("org/tool".to_string())
+        );
+
+        // Git worktree `.git` file -> gitdir -> commondir -> main config.
+        let wt_root = TempDir::new("git-wt");
+        wt_root.write(
+            "main/.git/config",
+            b"[remote \"origin\"]\n\turl = https://github.com/Owner/Worktree-Repo.git\n",
+        );
+        wt_root.write("main/.git/worktrees/w1/commondir", b"../..\n");
+        let gitdir = wt_root.path.join("main/.git/worktrees/w1");
+        wt_root.write(
+            "wt1/.git",
+            format!("gitdir: {}\n", gitdir.to_string_lossy()).as_bytes(),
+        );
+        let wt_dir = wt_root.path.join("wt1");
+        assert_eq!(
+            detect_repo_from_git_config(&[wt_dir.to_string_lossy().into_owned()], None),
+            Some("owner/worktree-repo".to_string())
+        );
+
+        // Non-GitHub remotes must return None.
+        let non_gh = TempDir::new("git-non-gh");
+        non_gh.write(
+            ".git/config",
+            b"[remote \"origin\"]\n\turl = https://gitlab.com/owner/repo.git\n",
+        );
+        assert_eq!(
+            detect_repo_from_git_config(&[non_gh.path.to_string_lossy().into_owned()], None),
+            None
+        );
+    }
+
+    #[test]
+    fn today_utc_ymd_and_civil_from_days_leap_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_818), (2026, 12, 31));
+
+        let today = today_utc_ymd();
+        assert_eq!(today.len(), 10);
+        assert_eq!(&today[4..5], "-");
+        assert_eq!(&today[7..8], "-");
+        assert!(today[..4].bytes().all(|b| b.is_ascii_digit()));
+        assert!(today[5..7].bytes().all(|b| b.is_ascii_digit()));
+        assert!(today[8..10].bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn format_milestone_directive_hint_flags_overdue_completable_and_bounds() {
+        // No open milestones -> None.
+        let closed_only = vec![MilestoneInfo {
+            number: 1,
+            title: "Done".to_string(),
+            state: "closed".to_string(),
+            due_on: "2026-01-01T00:00:00Z".to_string(),
+            open_issues: 0,
+            closed_issues: 10,
+            description: String::new(),
+        }];
+        assert!(format_milestone_directive_hint("owner/repo", &closed_only, "2026-05-01", true).is_none());
+
+        let milestones = vec![
+            MilestoneInfo {
+                number: 1,
+                title: "M1".to_string(),
+                state: "open".to_string(),
+                due_on: "2026-04-01T00:00:00Z".to_string(),
+                open_issues: 12,
+                closed_issues: 2,
+                description: String::new(),
+            },
+            MilestoneInfo {
+                number: 2,
+                title: "M2".to_string(),
+                state: "open".to_string(),
+                due_on: String::new(),
+                open_issues: 0,
+                closed_issues: 5,
+                description: String::new(),
+            },
+            MilestoneInfo {
+                number: 3,
+                title: "한글마일스톤".to_string(),
+                state: "open".to_string(),
+                due_on: "한글날짜테스트".to_string(),
+                open_issues: 1,
+                closed_issues: 0,
+                description: String::new(),
+            },
+        ];
+
+        let hint = format_milestone_directive_hint("Owner/Repo", &milestones, "2026-05-01", true)
+            .expect("directive hint");
+        assert!(!hint.contains('\n'));
+        assert!(hint.starts_with("[milestone] "));
+        assert!(hint.contains("required"));
+        assert!(hint.contains("#1 M1(due:2026-04-01,12o/2c)"));
+        assert!(hint.contains("#2 M2(0o/5c)"));
+        assert!(hint.contains("overdue:#1"));
+        assert!(hint.contains("close:#2"));
+        assert!(hint.contains("gh api -X PATCH repos/owner/repo/issues/<n> -F milestone=<m>"));
+        assert!(hint.chars().count() <= MAX_DIRECTIVE_CHARS);
+
+        let optional_hint =
+            format_milestone_directive_hint("owner/repo", &milestones, "2026-05-01", false)
+                .expect("optional hint");
+        assert!(!optional_hint.contains("required"));
+    }
+
+    #[test]
+    fn evaluate_milestone_gate_fields_covers_issues_prs_exclusions_and_hint() {
+        let mut issues = IssueTracking::default();
+        apply_issue_event(
+            &mut issues,
+            IssueToolEvent::IssueFiledOrLinked {
+                number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                title: Some("Task".to_string()),
+            },
+        );
+
+        // Disabled gate returns None.
+        assert!(evaluate_milestone_gate_fields(&issues, "", None, None, "", false, &[]).is_none());
+
+        // Missing milestone on linked issue blocks.
+        let msg = evaluate_milestone_gate_fields(&issues, "", None, None, "", true, &[])
+            .expect("should block missing issue milestone");
+        assert!(msg.contains("#10"));
+        assert!(msg.contains("repos/owner/repo/issues/<n>"));
+
+        // Excluded issue passes.
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "", None, None, "", true, &[10]).is_none()
+        );
+
+        // Assigning milestone to linked issue clears issue gate.
+        apply_issue_event(
+            &mut issues,
+            IssueToolEvent::MilestoneAssigned {
+                target_number: Some(10),
+                repo: Some("owner/repo".to_string()),
+                url: None,
+                milestone_number: Some(3),
+                milestone_title: Some("M3".to_string()),
+            },
+        );
+        apply_issue_event(
+            &mut issues,
+            IssueToolEvent::PrBodyReferences { refs: vec![10] },
+        );
+        assert!(evaluate_milestone_gate_fields(&issues, "", None, None, "", true, &[]).is_none());
+
+        // Active OPEN PR without milestone blocks and suggests matching linked issue milestone.
+        let pr_msg =
+            evaluate_milestone_gate_fields(&issues, "OPEN", Some(25), None, "", true, &[])
+                .expect("should block missing PR milestone");
+        assert!(pr_msg.contains("PR #25"));
+        assert!(pr_msg.contains("#10"));
+        assert!(pr_msg.contains("#3 (M3)"));
+
+        // PR with milestone passes; excluded PR passes; MERGED/CLOSED PR passes.
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "OPEN", Some(25), Some(3), "", true, &[])
+                .is_none()
+        );
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "OPEN", Some(25), None, "M3", true, &[])
+                .is_none()
+        );
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "OPEN", Some(25), None, "", true, &[25])
+                .is_none()
+        );
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "MERGED", Some(25), None, "", true, &[])
+                .is_none()
+        );
+        assert!(
+            evaluate_milestone_gate_fields(&issues, "CLOSED", Some(25), None, "", true, &[])
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_gh_helpers_parse_milestones_and_unassigned_items_offline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("fake-gh");
+        let script = dir.path.join("fake-gh.sh");
+        let body = r#"#!/bin/sh
+case "$2" in
+  repos/owner/repo/milestones\?state=open\&per_page=100)
+    printf '%s\n' '[{"number":2,"title":"M2","state":"open","due_on":"2026-08-01T00:00:00Z","open_issues":4,"closed_issues":1,"description":"Desc"}]'
+    ;;
+  repos/owner/repo/issues\?state=open\&milestone=none\&per_page=100)
+    printf '%s\n' '[{"number":5,"title":"Unassigned PR","pull_request":{"url":"https://api.github.com/repos/owner/repo/pulls/5"}},{"number":2,"title":"Unassigned Issue"},{"number":9,"title":"Excluded Issue"}]'
+    ;;
+  *)
+    echo "unexpected endpoint: $2" >&2
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let bin = script.to_string_lossy().into_owned();
+        let ms = fetch_repo_milestones_via_gh("Owner/Repo", "open", Some(&bin)).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].number, 2);
+        assert_eq!(ms[0].title, "M2");
+        assert_eq!(ms[0].open_issues, 4);
+
+        assert!(fetch_repo_milestones_via_gh("Owner/Repo", "invalid", Some(&bin)).is_err());
+
+        let unassigned = fetch_unassigned_items_via_gh("Owner/Repo", &[9], Some(&bin)).unwrap();
+        assert_eq!(
+            unassigned,
+            vec![
+                (2, "Unassigned Issue".to_string(), false),
+                (5, "Unassigned PR".to_string(), true),
+            ]
+        );
     }
 }
