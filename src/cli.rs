@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 use crate::codex::{is_valid_codex_event, run_codex_hook_from_stdio};
 use crate::config::load_project_config;
+use crate::dup::{
+    audit_repo_work_duplicates, check_duplicates_against_snapshot, fetch_repo_work_snapshot_via_gh,
+    DuplicateCandidate, DuplicateKind, DuplicatePair, DuplicateQuery, GithubWorkCacheStore,
+    RepoWorkSnapshot,
+};
 use crate::github::{
     assign_issue_milestone_via_gh, create_repo_milestone_via_gh, detect_repo_from_git_config,
     discover_github_templates, fetch_repo_milestones_via_gh,
@@ -98,6 +103,10 @@ fn print_usage() {
            issue    link -c ID --url URL [--title TITLE] [--board-added] [--milestone VALUE]\n  \
            issue    clear -c ID\n  \
            issue    templates [--cwd DIR] [--json]\n  \
+           issue    sync [--repo OWNER/REPO] [--cwd DIR] [--with-files] [--gh-bin PATH] [--json]\n  \
+           issue    check-dup [--title TEXT] [--body TEXT] [--issue N] [--pr N] [-c ID] [--files CSV]... [--threshold FLOAT] [--repo OWNER/REPO] [--cwd DIR] [--refresh] [--strict] [--gh-bin PATH] [--json]\n  \
+           issue    audit [--repo OWNER/REPO] [--cwd DIR] [--with-files] [--threshold FLOAT] [--strict] [--gh-bin PATH] [--json]\n  \
+           issue    ack-dup -c ID (--number N... | --clear)\n  \
            milestone status -c ID [--cwd DIR] [--json]\n  \
            milestone list [--repo OWNER/REPO] [--cwd DIR] [--refresh] [--gh-bin PATH] [--json]\n  \
            milestone sync [--repo OWNER/REPO] [--cwd DIR] [--state open|closed|all] [--gh-bin PATH] [--json]\n  \
@@ -1641,7 +1650,9 @@ fn cmd_plan_clear(args: &[String], state_dir: Option<&Path>) -> i32 {
 
 fn cmd_issue(args: &[String], state_dir: Option<&Path>) -> i32 {
     if args.is_empty() {
-        eprintln!("issue requires subcommand: status | link | clear | templates");
+        eprintln!(
+            "issue requires subcommand: status | link | clear | templates | sync | check-dup | audit | ack-dup"
+        );
         return 2;
     }
     let sub = args[0].as_str();
@@ -1651,9 +1662,13 @@ fn cmd_issue(args: &[String], state_dir: Option<&Path>) -> i32 {
         "link" => cmd_issue_link(sub_args, state_dir),
         "clear" => cmd_issue_clear(sub_args, state_dir),
         "templates" => cmd_issue_templates(sub_args),
+        "sync" => cmd_issue_sync(sub_args, state_dir),
+        "check-dup" => cmd_issue_check_dup(sub_args, state_dir),
+        "audit" => cmd_issue_audit(sub_args, state_dir),
+        "ack-dup" => cmd_issue_ack_dup(sub_args, state_dir),
         other => {
             eprintln!(
-                "Unknown issue subcommand: {} (expected status|link|clear|templates)",
+                "Unknown issue subcommand: {} (expected status|link|clear|templates|sync|check-dup|audit|ack-dup)",
                 other
             );
             2
@@ -1955,6 +1970,798 @@ fn cmd_issue_templates(args: &[String]) -> i32 {
     if let Some(hint) = templates.format_directive_hint() {
         println!("Directive: {}", hint);
     }
+    0
+}
+
+fn parse_threshold_arg(raw: &str) -> Result<f64, String> {
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid --threshold: {} (expected float)", raw))?;
+    if !val.is_finite() {
+        return Err(format!("Invalid --threshold: {} (must be finite)", raw));
+    }
+    Ok(val.clamp(0.1, 1.0))
+}
+
+fn parse_positive_u64_arg(raw: &str, flag: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "Invalid {}: {} (expected positive integer >= 1)",
+            flag, raw
+        )),
+    }
+}
+
+fn is_high_confidence_dup(candidates: &[DuplicateCandidate]) -> bool {
+    candidates.iter().any(|c| {
+        c.score >= 0.60
+            || matches!(
+                c.kind,
+                DuplicateKind::DuplicateWorkPr
+                    | DuplicateKind::FileOverlapPr
+                    | DuplicateKind::ActiveClaim
+            )
+    })
+}
+
+fn print_duplicate_pairs(heading: &str, pairs: &[DuplicatePair]) {
+    if pairs.is_empty() {
+        return;
+    }
+    println!("{} ({}):", heading, pairs.len());
+    for p in pairs {
+        println!(
+            "  - #{} <-> #{} [{:?}] {:.0}% — {}",
+            p.left_number,
+            p.right_number,
+            p.kind,
+            p.score * 100.0,
+            p.reason
+        );
+    }
+}
+
+fn refresh_work_snapshot(
+    cache_store: &GithubWorkCacheStore,
+    repo: &str,
+    with_files: bool,
+    gh_bin: Option<&str>,
+) -> Result<RepoWorkSnapshot, String> {
+    let (issues, prs) = fetch_repo_work_snapshot_via_gh(repo, with_files, gh_bin)?;
+    let cache = cache_store
+        .upsert_repo(repo, issues, prs)
+        .map_err(|err| format!("failed saving work cache: {}", err))?;
+    Ok(cache.find_repo(repo).cloned().unwrap_or_default())
+}
+
+fn cmd_issue_sync(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut with_files = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--with-files" => with_files = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue sync: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let snap = match refresh_work_snapshot(&cache_store, &repo, with_files, gh_bin.as_deref()) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error syncing work cache for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let audit = audit_repo_work_duplicates(&snap, 0.60);
+
+    if as_json {
+        let out = json!({
+            "cache_path": cache_store.path().to_string_lossy(),
+            "repo": audit.repo,
+            "open_issues": audit.open_issues,
+            "open_prs": audit.open_prs,
+            "duplicate_issue_pairs": audit.duplicate_issue_pairs.len(),
+            "duplicate_pr_pairs": audit.duplicate_pr_pairs.len(),
+            "multi_pr_issue_collisions": audit.multi_pr_issue_collisions.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!(
+        "Synced work cache for {} (issues={}, prs={}, with_files={}) -> {}",
+        audit.repo,
+        audit.open_issues,
+        audit.open_prs,
+        with_files,
+        cache_store.path().display()
+    );
+    println!(
+        "Summary (threshold=0.60): dup_issue_pairs={} dup_pr_pairs={} multi_pr_collisions={}",
+        audit.duplicate_issue_pairs.len(),
+        audit.duplicate_pr_pairs.len(),
+        audit.multi_pr_issue_collisions.len()
+    );
+    0
+}
+
+fn cmd_issue_check_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut title = String::new();
+    let mut body = String::new();
+    let mut issue_num: Option<u64> = None;
+    let mut pr_num: Option<u64> = None;
+    let mut cid: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut threshold = 0.40_f64;
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut refresh = false;
+    let mut strict = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--refresh" => refresh = true,
+            "--strict" => strict = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--title"]) {
+                    Ok(Some(v)) => {
+                        title = v;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--body"]) {
+                        Ok(Some(v)) => {
+                            body = v;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--issue"]) {
+                        Ok(Some(v)) => {
+                            match parse_positive_u64_arg(&v, "--issue") {
+                                Ok(n) => issue_num = Some(n),
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--pr"]) {
+                        Ok(Some(v)) => {
+                            match parse_positive_u64_arg(&v, "--pr") {
+                                Ok(n) => pr_num = Some(n),
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                        Ok(Some(v)) => {
+                            if let Err(err) = set_single_cid(&mut cid, v) {
+                                eprintln!("Error: {}", err);
+                                return 2;
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--files"]) {
+                        Ok(Some(v)) => {
+                            for part in v.split(',') {
+                                let clean = part.trim();
+                                if !clean.is_empty() {
+                                    files.push(clean.to_string());
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--threshold"]) {
+                        Ok(Some(v)) => {
+                            match parse_threshold_arg(&v) {
+                                Ok(t) => threshold = t,
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--repo"]) {
+                        Ok(Some(v)) => {
+                            repo_arg = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue check-dup: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if title.trim().is_empty() && issue_num.is_none() && pr_num.is_none() && cid.is_none() {
+        eprintln!(
+            "issue check-dup requires at least one of --title, --issue, --pr, or --conversation-id"
+        );
+        return 2;
+    }
+
+    let mut issue_refs: Vec<u64> = Vec::new();
+    let mut exclude_issue_numbers: Vec<u64> = Vec::new();
+    let mut exclude_pr_numbers: Vec<u64> = Vec::new();
+    let mut acked_numbers: Vec<u64> = Vec::new();
+    let mut workspace_paths: Vec<String> = Vec::new();
+    let mut state_repo: Option<String> = None;
+    let mut state_title_fallback: Option<String> = None;
+
+    if let Some(n) = issue_num {
+        issue_refs.push(n);
+        exclude_issue_numbers.push(n);
+    }
+    if let Some(n) = pr_num {
+        exclude_pr_numbers.push(n);
+    }
+
+    if let Some(ref id) = cid {
+        let store = BoulderStore::new(state_dir);
+        let (st, load_status) = store.load(id);
+        if load_status == LoadStatus::Corrupt {
+            eprintln!("Error: state file for {} is corrupt.", id);
+            return 1;
+        }
+        for linked in &st.issues.linked {
+            if linked.number >= 1 {
+                issue_refs.push(linked.number);
+            }
+        }
+        for &n in &st.issues.pr_closes_refs {
+            if n >= 1 {
+                issue_refs.push(n);
+            }
+        }
+        if let Some(pn) = st.pr.number.or_else(|| parse_pr_number(&st.pr.url)) {
+            exclude_pr_numbers.push(pn);
+        }
+        files.extend(st.dirty_files.iter().cloned());
+        acked_numbers.extend(st.issues.acked_duplicate_numbers.iter().copied());
+        workspace_paths = st.workspace_paths.clone();
+        if !st.pr.repo.trim().is_empty() {
+            state_repo = Some(st.pr.repo.trim().to_string());
+        } else {
+            state_repo = st
+                .issues
+                .linked
+                .iter()
+                .find_map(|item| (!item.repo.trim().is_empty()).then(|| item.repo.trim().to_string()));
+        }
+        state_title_fallback = st
+            .issues
+            .linked
+            .iter()
+            .find_map(|item| {
+                let t = item.title.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .or_else(|| {
+                let g = st.goal.trim();
+                (!g.is_empty()).then(|| g.to_string())
+            });
+    }
+
+    let dir = current_dir_fallback(cwd);
+    let repo = repo_arg
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .or(state_repo)
+        .or_else(|| detect_repo_from_git_config(&workspace_paths, Some(&dir)));
+    let Some(repo) = repo else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let cached_snap = cache_store
+        .load()
+        .and_then(|c| c.find_repo(&repo).cloned());
+    let snap = if refresh || cached_snap.is_none() {
+        let fetch_files = !files.is_empty() || pr_num.is_some();
+        match refresh_work_snapshot(&cache_store, &repo, fetch_files, gh_bin.as_deref()) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Error fetching work cache for {}: {}", repo, err);
+                return 1;
+            }
+        }
+    } else {
+        cached_snap.unwrap()
+    };
+
+    if title.trim().is_empty() {
+        if let Some(n) = issue_num {
+            if let Some(found) = snap.issues.iter().find(|it| it.number == n) {
+                title = found.title.clone();
+            }
+        }
+    }
+    if let Some(n) = pr_num {
+        if let Some(found) = snap.prs.iter().find(|p| p.number == n) {
+            if title.trim().is_empty() {
+                title = found.title.clone();
+            }
+            issue_refs.extend(found.closes_issues.iter().copied());
+            files.extend(found.files.iter().cloned());
+        }
+    }
+    if title.trim().is_empty() {
+        if let Some(fallback) = state_title_fallback {
+            title = fallback;
+        }
+    }
+
+    issue_refs.retain(|&n| n >= 1);
+    issue_refs.sort_unstable();
+    issue_refs.dedup();
+    exclude_issue_numbers.sort_unstable();
+    exclude_issue_numbers.dedup();
+    exclude_pr_numbers.sort_unstable();
+    exclude_pr_numbers.dedup();
+    acked_numbers.sort_unstable();
+    acked_numbers.dedup();
+
+    let query = DuplicateQuery {
+        title: &title,
+        body: &body,
+        issue_refs: &issue_refs,
+        files: &files,
+        exclude_issue_numbers: &exclude_issue_numbers,
+        exclude_pr_numbers: &exclude_pr_numbers,
+        acked_numbers: &acked_numbers,
+        workspace_paths: &workspace_paths,
+        min_score: threshold,
+    };
+    let candidates = check_duplicates_against_snapshot(&snap, &query);
+    let has_high_confidence = is_high_confidence_dup(&candidates);
+    let clean = !has_high_confidence;
+
+    if as_json {
+        let out = json!({
+            "repo": snap.repo,
+            "candidates": candidates,
+            "has_high_confidence": has_high_confidence,
+            "clean": clean,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if candidates.is_empty() {
+        println!(
+            "No duplicates found for {} (threshold={:.2}).",
+            snap.repo, threshold
+        );
+    } else {
+        println!(
+            "Duplicate check for {} (candidates={}, high_confidence={}, threshold={:.2}):",
+            snap.repo,
+            candidates.len(),
+            has_high_confidence,
+            threshold
+        );
+        for c in &candidates {
+            let label = if c.is_pr {
+                format!("PR#{}", c.number)
+            } else {
+                format!("#{}", c.number)
+            };
+            println!(
+                "  - {} [{:?}] {:.0}% {} — {}",
+                label,
+                c.kind,
+                c.score * 100.0,
+                c.title,
+                c.reason
+            );
+        }
+    }
+
+    if strict && has_high_confidence {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_issue_audit(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut repo_arg: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut with_files = false;
+    let mut threshold = 0.60_f64;
+    let mut strict = false;
+    let mut gh_bin: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        match tok.as_str() {
+            "--with-files" => with_files = true,
+            "--strict" => strict = true,
+            "--json" => as_json = true,
+            _ => {
+                let matched = match match_flag(tok, args, &mut i, &["--repo"]) {
+                    Ok(Some(v)) => {
+                        repo_arg = Some(v);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--cwd"]) {
+                        Ok(Some(v)) => {
+                            cwd = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--threshold"]) {
+                        Ok(Some(v)) => {
+                            match parse_threshold_arg(&v) {
+                                Ok(t) => threshold = t,
+                                Err(err) => {
+                                    eprintln!("{}", err);
+                                    return 2;
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                let matched = if matched {
+                    true
+                } else {
+                    match match_flag(tok, args, &mut i, &["--gh-bin"]) {
+                        Ok(Some(v)) => {
+                            gh_bin = Some(v);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                };
+                if !matched {
+                    eprintln!("Unknown argument for issue audit: {}", tok);
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(repo) = resolve_repo_for_cli(repo_arg, cwd) else {
+        eprintln!("Error: could not determine GitHub repository; pass --repo OWNER/REPO");
+        return 2;
+    };
+
+    let cache_store = GithubWorkCacheStore::new(state_dir);
+    let snap = match refresh_work_snapshot(&cache_store, &repo, with_files, gh_bin.as_deref()) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error auditing duplicates for {}: {}", repo, err);
+            return 1;
+        }
+    };
+    let audit = audit_repo_work_duplicates(&snap, threshold);
+    let clean = audit.is_clean();
+
+    if as_json {
+        let out = json!({
+            "repo": audit.repo,
+            "open_issues": audit.open_issues,
+            "open_prs": audit.open_prs,
+            "duplicate_issue_pairs": audit.duplicate_issue_pairs,
+            "duplicate_pr_pairs": audit.duplicate_pr_pairs,
+            "multi_pr_issue_collisions": audit.multi_pr_issue_collisions,
+            "clean": clean,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!(
+            "Duplicate audit for {} (open_issues={}, open_prs={}, threshold={:.2}, clean={})",
+            audit.repo, audit.open_issues, audit.open_prs, threshold, clean
+        );
+        print_duplicate_pairs("Multi-PR issue collisions", &audit.multi_pr_issue_collisions);
+        print_duplicate_pairs("Duplicate PR pairs", &audit.duplicate_pr_pairs);
+        print_duplicate_pairs("Duplicate issue pairs", &audit.duplicate_issue_pairs);
+    }
+
+    if strict && !clean {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_issue_ack_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cid: Option<String> = None;
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--clear" {
+            clear = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                Ok(Some(v)) => {
+                    if let Err(err) = set_single_cid(&mut cid, v) {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--number"]) {
+                    Ok(Some(v)) => {
+                        match parse_positive_u64_arg(&v, "--number") {
+                            Ok(n) => numbers.push(n),
+                            Err(err) => {
+                                eprintln!("{}", err);
+                                return 2;
+                            }
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for issue ack-dup: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(id) = cid else {
+        eprintln!("issue ack-dup requires --conversation-id");
+        return 2;
+    };
+    if clear == !numbers.is_empty() {
+        eprintln!("issue ack-dup requires either --number N or --clear (mutually exclusive)");
+        return 2;
+    }
+
+    let store = BoulderStore::new(state_dir);
+    let Some(_lock) = store.lock_for(&id) else {
+        eprintln!("Error: failed to acquire state lock for {}", id);
+        return 1;
+    };
+    let (mut state, status) = store.load(&id);
+    if status == LoadStatus::Corrupt {
+        eprintln!("Error: state file for {} is corrupt; refusing to overwrite.", id);
+        return 1;
+    }
+
+    if clear {
+        state.issues.acked_duplicate_numbers.clear();
+    } else {
+        state.issues.acked_duplicate_numbers.extend(numbers);
+        state.issues.acked_duplicate_numbers.sort_unstable();
+        state.issues.acked_duplicate_numbers.dedup();
+    }
+    state.issues.last_updated_at = now_secs();
+
+    if let Err(err) = store.save(&mut state) {
+        eprintln!("Error saving acked duplicates: {}", err);
+        return 1;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "conversation_id": state.conversation_id,
+            "acked_duplicate_numbers": state.issues.acked_duplicate_numbers,
+        }))
+        .unwrap()
+    );
     0
 }
 
@@ -5398,6 +6205,490 @@ exit 1
                 ]
             ),
             0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    fn write_work_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-gh-work");
+        let log_path = log_file.to_string_lossy();
+        let dir_path = dir.to_string_lossy();
+        let body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log_path}"
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/*/issues*)
+      if [ -f "{dir_path}/work_issues.json" ]; then
+        cat "{dir_path}/work_issues.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    repos/*/pulls/*/files*)
+      pr_num=$(printf '%s' "$2" | sed -E 's|repos/[^/]+/[^/]+/pulls/([0-9]+)/files.*|\1|')
+      if [ -f "{dir_path}/pr_files_${{pr_num}}.json" ]; then
+        cat "{dir_path}/pr_files_${{pr_num}}.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    repos/*/pulls*)
+      if [ -f "{dir_path}/work_prs.json" ]; then
+        cat "{dir_path}/work_prs.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+            log_path = log_path,
+            dir_path = dir_path
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_sync_with_files_updates_work_cache() {
+        let tmp = make_tmp_dir("issue-sync-files");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 10, "title": "Fix login timeout bug", "state": "open"},
+  {"number": 11, "title": "Fix login timeout bug", "state": "open"},
+  {"number": 12, "title": "PR masquerading as issue", "pull_request": {"url": "https://example.invalid/pr/12"}}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("work_prs.json"),
+            r#"[
+  {"number": 20, "title": "Resolve login timeout", "state": "open", "body": "Closes #10"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("pr_files_20.json"),
+            r#"[{"filename": "src/auth.rs"}, {"filename": "src/session.rs"}]"#,
+        )
+        .unwrap();
+
+        // Missing repo without git config exits 2.
+        assert_eq!(run_args(&sd, &["issue", "sync", "--cwd", &repo_s]), 2);
+
+        // Failing gh exits 1.
+        let gh_fail = write_failing_fake_gh(&tmp);
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "sync",
+                    "--repo",
+                    "owner/repo",
+                    "--gh-bin",
+                    &gh_fail.to_string_lossy(),
+                ]
+            ),
+            1
+        );
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "sync",
+                    "--repo",
+                    "owner/repo",
+                    "--with-files",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        let cache = GithubWorkCacheStore::new(Some(&sd)).load().unwrap();
+        let snap = cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 2);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].files, vec!["src/auth.rs", "src/session.rs"]);
+        assert_eq!(snap.prs[0].closes_issues, vec![10]);
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("repos/owner/repo/pulls/20/files"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_check_dup_refresh_strict_and_session_enrichment() {
+        let tmp = make_tmp_dir("issue-check-dup");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // Validation errors.
+        assert_eq!(run_args(&sd, &["issue", "check-dup", "--repo", "owner/repo"]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "check-dup", "--title", "   ", "--repo", "owner/repo"]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Test",
+                    "--threshold",
+                    "NaN",
+                    "--repo",
+                    "owner/repo",
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "check-dup", "--title", "Test", "--cwd", &repo_s]
+            ),
+            2
+        );
+
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 42, "title": "Fix login timeout bug", "state": "open"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("work_prs.json"),
+            r#"[
+  {"number": 50, "title": "Patch auth timeout", "state": "open", "body": "Fixes #42"}
+]"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("pr_files_50.json"),
+            r#"[{"filename": "src/auth.rs"}, {"filename": "src/cli.rs"}]"#,
+        )
+        .unwrap();
+
+        // High-confidence duplicate with --refresh --strict -> exit 1.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Fix login timeout bug",
+                    "--repo",
+                    "owner/repo",
+                    "--refresh",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            1
+        );
+
+        // Unrelated title against cached snapshot (no --refresh) -> exit 0.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Add dark theme palette switch",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // --issue 42 excludes itself, but PR#50 still targets #42 -> DuplicateWorkPr (exit 1).
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--issue",
+                    "42",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // File overlap via --files + --refresh fetches PR files -> exit 1.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "check-dup",
+                    "--title",
+                    "Unrelated refactor",
+                    "--files",
+                    "src/auth.rs,src/cli.rs",
+                    "--repo",
+                    "owner/repo",
+                    "--refresh",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            1
+        );
+
+        // Session enrichment with ack unblocks --strict.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "link",
+                    "-c",
+                    "c-dup",
+                    "--url",
+                    "https://github.com/owner/repo/issues/42",
+                    "--title",
+                    "Fix login timeout bug",
+                ]
+            ),
+            0
+        );
+        // Without ack, PR#50 collides with linked #42 -> exit 1.
+        assert_eq!(
+            run_args(&sd, &["issue", "check-dup", "-c", "c-dup", "--strict"]),
+            1
+        );
+        // Ack PR#50 and issue #42 -> exit 0.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "ack-dup", "-c", "c-dup", "--number", "50", "--number", "42"]
+            ),
+            0
+        );
+        assert_eq!(
+            run_args(&sd, &["issue", "check-dup", "-c", "c-dup", "--strict", "--json"]),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_audit_strict_dirty_and_clean() {
+        let tmp = make_tmp_dir("issue-audit");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let log_file = tmp.join("gh.log");
+        let gh = write_work_fake_gh(&tmp, &log_file);
+        let gh_s = gh.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        assert_eq!(run_args(&sd, &["issue", "audit", "--cwd", &repo_s]), 2);
+
+        // Dirty: two identical open issues -> --strict exits 1.
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 1, "title": "Add retry backoff logic", "state": "open"},
+  {"number": 2, "title": "Add retry backoff logic", "state": "open"}
+]"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("work_prs.json"), "[]").unwrap();
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            1
+        );
+
+        // Non-strict returns 0 even when dirty.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--gh-bin",
+                    &gh_s,
+                ]
+            ),
+            0
+        );
+
+        // Clean: distinct issues and no colliding PRs -> --strict exits 0.
+        fs::write(
+            tmp.join("work_issues.json"),
+            r#"[
+  {"number": 1, "title": "Add retry backoff logic", "state": "open"},
+  {"number": 2, "title": "Update README install instructions", "state": "open"}
+]"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "audit",
+                    "--repo",
+                    "owner/repo",
+                    "--with-files",
+                    "--strict",
+                    "--gh-bin",
+                    &gh_s,
+                    "--json",
+                ]
+            ),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue_ack_dup_add_dedup_clear_and_validation() {
+        let tmp = make_tmp_dir("issue-ack-dup");
+        let sd = tmp.join("state");
+        fs::create_dir_all(&sd).unwrap();
+        let store = BoulderStore::new(Some(&sd));
+
+        // Validation errors.
+        assert_eq!(run_args(&sd, &["issue", "ack-dup", "--number", "5"]), 2);
+        assert_eq!(run_args(&sd, &["issue", "ack-dup", "-c", "c-ack"]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "ack-dup", "-c", "c-ack", "--number", "5", "--clear"]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-ack", "--number", "0"]),
+            2
+        );
+
+        // Add repeatable numbers -> sorted and deduped.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "issue",
+                    "ack-dup",
+                    "-c",
+                    "c-ack",
+                    "--number",
+                    "12",
+                    "--number",
+                    "3",
+                    "--number",
+                    "12",
+                ]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert_eq!(st.issues.acked_duplicate_numbers, vec![3, 12]);
+
+        // Subsequent add merges, sorts, and dedups.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["issue", "ack-dup", "-c", "c-ack", "--number", "7", "--number", "3"]
+            ),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert_eq!(st.issues.acked_duplicate_numbers, vec![3, 7, 12]);
+
+        // --clear empties list.
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-ack", "--clear"]),
+            0
+        );
+        let (st, _) = store.load("c-ack");
+        assert!(st.issues.acked_duplicate_numbers.is_empty());
+
+        // Corrupt state refused.
+        fs::write(sd.join("corrupt.json"), "{broken json").unwrap();
+        assert_eq!(
+            run_args(&sd, &["issue", "ack-dup", "-c", "corrupt", "--number", "9"]),
+            1
         );
 
         let _ = fs::remove_dir_all(&tmp);
