@@ -17,6 +17,9 @@ pub const MAX_VERIFICATION_HISTORY: usize = 20;
 pub const MAX_PENDING_VERIFICATIONS: usize = 16;
 const MAX_EDITED_THIS_TURN: usize = 64;
 const MAX_LAST_USER_INPUT_CHARS: usize = 512;
+const MAX_PLAN_STEPS: usize = 32;
+const MAX_COMPOUND_NOTES: usize = 8;
+const MAX_COMPOUND_NOTE_CHARS: usize = 160;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -152,6 +155,22 @@ pub struct BoulderState {
     pub plan_file: String,
     pub edited_this_turn: Vec<String>,
     pub active_blockers: Vec<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub plan_steps: Vec<ChecklistItem>,
+    #[serde(default)]
+    pub dynamic_promoted: bool,
+    #[serde(default)]
+    pub promotion_hint_pending: bool,
+    #[serde(default)]
+    pub turn_is_harness_notification: bool,
+    #[serde(default)]
+    pub context_rot_warned_step: usize,
+    #[serde(default)]
+    pub quality_warned_fingerprint: String,
+    #[serde(default)]
+    pub compound_notes: Vec<String>,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -164,6 +183,130 @@ impl BoulderState {
             self.last_user_input_hash == fingerprint_turn_input(raw)
         } else {
             self.last_user_input == normalize_turn_input(raw)
+        }
+    }
+
+    /// Derive the current workflow phase from live state signals:
+    /// `"done" | "ship" | "review" | "verify" | "implement" | "plan" | "explore"`.
+    pub fn compute_phase(&self) -> &'static str {
+        let pr_state = crate::pr::parse_pr_state(&self.pr.state);
+        let review_status = crate::pr::parse_review_status(&self.pr.review_status);
+        let has_dirty = self.dirty_files.iter().any(|p| !p.trim().is_empty());
+        let has_pending_verify = !self.pending_verifications.is_empty();
+        let last_verify_failed = self.last_verification_ok == Some(false);
+        let has_unlanded = !self.swarm.unlanded_done_workers().is_empty();
+        let has_in_flight_swarm = self.swarm.has_in_flight_async();
+        let has_pending_checklist =
+            self.checklist.iter().any(|i| !i.done) || self.plan_steps.iter().any(|i| !i.done);
+        let has_plan = !self.plan_file.trim().is_empty() || !self.plan_steps.is_empty();
+        let has_any_edits = self.last_edit_at.is_some() || !self.edited_this_turn.is_empty();
+
+        if pr_state == Some("OPEN") {
+            if has_dirty || last_verify_failed || has_pending_verify {
+                return "verify";
+            }
+            if review_status == Some("changes_requested") || self.swarm.verifier_failed {
+                return "implement";
+            }
+            if review_status == Some("pending") {
+                return "review";
+            }
+            if review_status == Some("approved") || self.pr.auto_merge_enabled {
+                return "ship";
+            }
+            return "review";
+        }
+
+        if self.swarm.verifier_failed || has_in_flight_swarm || has_unlanded {
+            return "implement";
+        }
+        if has_dirty || last_verify_failed || has_pending_verify {
+            return "verify";
+        }
+        if review_status == Some("pending") {
+            return "review";
+        }
+        if review_status == Some("changes_requested") {
+            return "implement";
+        }
+        if has_pending_checklist {
+            return if has_any_edits { "implement" } else { "plan" };
+        }
+        if matches!(pr_state, Some("MERGED") | Some("CLOSED")) {
+            return "done";
+        }
+        if self.last_verification_ok == Some(true) {
+            return if self.active { "ship" } else { "done" };
+        }
+        if has_plan && !has_any_edits {
+            return "plan";
+        }
+        if !self.turn_read_only && (self.active || has_any_edits || !self.goal.trim().is_empty()) {
+            return "implement";
+        }
+        "explore"
+    }
+
+    /// Reconcile stale pre-merge blockers when a PR settles (`merged == true` or closed).
+    pub fn reconcile_on_pr_settled(&mut self, merged: bool) {
+        if merged {
+            for worker in &mut self.swarm.workers {
+                let isolated = matches!(
+                    worker.workspace.trim().to_ascii_lowercase().as_str(),
+                    "share" | "branch"
+                );
+                if !crate::swarm::is_helper_worker_name(&worker.name)
+                    && isolated
+                    && (worker.status == "done" || worker.status == "killed")
+                {
+                    worker.landed = true;
+                }
+            }
+            self.dirty_files.clear();
+            self.pending_verifications.clear();
+            self.active_blockers.clear();
+            if self.last_verification_ok == Some(false) {
+                self.last_verification_ok = None;
+            }
+            self.swarm.verifier_failed = false;
+            self.phase = "done".to_string();
+            let has_pending_checklist = self.checklist.iter().any(|i| !i.done)
+                || self.plan_steps.iter().any(|i| !i.done);
+            if !has_pending_checklist {
+                self.active = false;
+                self.last_edit_at = None;
+            }
+        } else {
+            self.active_blockers.clear();
+            let has_pending_work = self.checklist.iter().any(|i| !i.done)
+                || self.plan_steps.iter().any(|i| !i.done)
+                || self.dirty_files.iter().any(|p| !p.trim().is_empty())
+                || !self.pending_verifications.is_empty()
+                || !self.swarm.unlanded_done_workers().is_empty()
+                || self.swarm.has_in_flight_async();
+            if !has_pending_work {
+                self.phase = "done".to_string();
+            }
+        }
+    }
+
+    /// Record a deduplicated single-line compound learning note (capped at 8, truncated to 160 chars).
+    pub fn record_compound_note(&mut self, note: &str) {
+        let cleaned = note
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let truncated = truncate_chars(&cleaned, MAX_COMPOUND_NOTE_CHARS);
+        if self.compound_notes.iter().any(|n| n == &truncated) {
+            return;
+        }
+        self.compound_notes.push(truncated);
+        if self.compound_notes.len() > MAX_COMPOUND_NOTES {
+            let drop_n = self.compound_notes.len() - MAX_COMPOUND_NOTES;
+            self.compound_notes.drain(0..drop_n);
         }
     }
 }
@@ -201,6 +344,14 @@ impl Default for BoulderState {
             plan_file: String::new(),
             edited_this_turn: Vec::new(),
             active_blockers: Vec::new(),
+            phase: String::new(),
+            plan_steps: Vec::new(),
+            dynamic_promoted: false,
+            promotion_hint_pending: false,
+            turn_is_harness_notification: false,
+            context_rot_warned_step: 0,
+            quality_warned_fingerprint: String::new(),
+            compound_notes: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -816,6 +967,25 @@ impl BoulderStore {
         workspace_paths: Option<&[String]>,
         last_user_input: Option<&str>,
     ) -> (BoulderState, LoadStatus) {
+        self.record_edit_with_options(
+            conversation_id,
+            file_paths,
+            workspace_paths,
+            last_user_input,
+            true,
+        )
+    }
+
+    /// Record unique edited paths with optional dynamic read-only -> edit promotion.
+    /// Refuses to overwrite corrupt state.
+    pub fn record_edit_with_options(
+        &self,
+        conversation_id: &str,
+        file_paths: &[String],
+        workspace_paths: Option<&[String]>,
+        last_user_input: Option<&str>,
+        auto_promote: bool,
+    ) -> (BoulderState, LoadStatus) {
         let Some(_lock) = self.lock_for(conversation_id) else {
             return (default_state(conversation_id, None), LoadStatus::Corrupt);
         };
@@ -871,6 +1041,17 @@ impl BoulderStore {
                 state.swarm.updated_at = now;
             }
             state.pending_verifications.clear();
+            if auto_promote && state.turn_read_only {
+                state.turn_read_only = false;
+                state.dynamic_promoted = true;
+                state.promotion_hint_pending = true;
+                if state.turn_intent.is_empty() || state.turn_intent == "read_only" {
+                    state.turn_intent = "single".to_string();
+                }
+                state.phase = "implement".to_string();
+            } else {
+                state.phase = state.compute_phase().to_string();
+            }
         }
         if state.last_user_input.is_empty() {
             if let Some(trimmed) = last_user_input.map(str::trim).filter(|s| !s.is_empty()) {
@@ -897,13 +1078,15 @@ impl BoulderStore {
         (state, LoadStatus::Ok)
     }
 
-    /// Record verification result; clears `dirty_files` on pass. Refuses to overwrite corrupt state.
-    pub fn record_verification(
+    /// Record verification result; clears `dirty_files` covered by `scope` on pass.
+    /// Refuses to overwrite corrupt state.
+    pub fn record_verification_scoped(
         &self,
         conversation_id: &str,
         command: &str,
         ok: bool,
         error: &str,
+        scope: &crate::context::VerifyScope,
     ) -> (BoulderState, LoadStatus) {
         let Some(_lock) = self.lock_for(conversation_id) else {
             return (default_state(conversation_id, None), LoadStatus::Corrupt);
@@ -929,8 +1112,72 @@ impl BoulderStore {
         if ok {
             state.last_verified_at = Some(now);
             state.last_verified_command = cmd_str;
-            state.dirty_files.clear();
+            state
+                .dirty_files
+                .retain(|path| !crate::context::verify_scope_covers_file(scope, path));
         }
+        state.phase = state.compute_phase().to_string();
+        if self.save(&mut state).is_err() {
+            return (state, LoadStatus::Corrupt);
+        }
+        (state, LoadStatus::Ok)
+    }
+
+    /// Record verification result; clears all `dirty_files` on pass. Refuses to overwrite corrupt state.
+    pub fn record_verification(
+        &self,
+        conversation_id: &str,
+        command: &str,
+        ok: bool,
+        error: &str,
+    ) -> (BoulderState, LoadStatus) {
+        self.record_verification_scoped(
+            conversation_id,
+            command,
+            ok,
+            error,
+            &crate::context::VerifyScope::Universal,
+        )
+    }
+
+    /// Record structured plan steps (bounded max 32 items) and refresh `state.phase`.
+    /// Refuses to overwrite corrupt state.
+    pub fn record_plan_steps(
+        &self,
+        conversation_id: &str,
+        steps: Vec<ChecklistItem>,
+    ) -> (BoulderState, LoadStatus) {
+        let Some(_lock) = self.lock_for(conversation_id) else {
+            return (default_state(conversation_id, None), LoadStatus::Corrupt);
+        };
+        let (mut state, status) = self.load(conversation_id);
+        if status == LoadStatus::Corrupt {
+            return (state, LoadStatus::Corrupt);
+        }
+        let cleaned: Vec<ChecklistItem> = steps
+            .into_iter()
+            .filter_map(|item| {
+                let title = truncate_chars(item.title.trim(), 200);
+                if title.is_empty() {
+                    return None;
+                }
+                let id = truncate_chars(item.id.trim(), 64);
+                Some((id, title, item.done))
+            })
+            .take(MAX_PLAN_STEPS)
+            .enumerate()
+            .map(|(idx, (id, title, done))| ChecklistItem {
+                id: if id.is_empty() {
+                    format!("step-{}", idx + 1)
+                } else {
+                    id
+                },
+                title,
+                done,
+            })
+            .collect();
+        state.plan_steps = cleaned;
+        state.phase = state.compute_phase().to_string();
         if self.save(&mut state).is_err() {
             return (state, LoadStatus::Corrupt);
         }
@@ -1019,10 +1266,14 @@ impl BoulderStore {
         }
         state.last_verification_ok = Some(ok);
         if ok {
+            let scope = crate::context::infer_verify_command_scope(&pending.command);
             state.last_verified_at = Some(now);
             state.last_verified_command = pending.command;
-            state.dirty_files.clear();
+            state
+                .dirty_files
+                .retain(|p| !crate::context::verify_scope_covers_file(&scope, p));
         }
+        state.phase = state.compute_phase().to_string();
         if self.save(&mut state).is_err() {
             return Some((state, LoadStatus::Corrupt));
         }
@@ -1956,5 +2207,171 @@ mod tests {
         assert_eq!(state.dirty_files, vec!["src/state.rs"]);
         assert!(state.pending_verifications.is_empty());
         assert!(state.last_turn_id.is_empty());
+        assert!(state.phase.is_empty());
+        assert!(state.plan_steps.is_empty());
+        assert!(!state.dynamic_promoted);
+        assert!(!state.promotion_hint_pending);
+        assert!(!state.turn_is_harness_notification);
+        assert_eq!(state.context_rot_warned_step, 0);
+        assert!(state.quality_warned_fingerprint.is_empty());
+        assert!(state.compound_notes.is_empty());
+    }
+
+    #[test]
+    fn compute_phase_reconcile_on_pr_settled_and_compound_notes() {
+        let mut st = default_state("phase-1", None);
+        assert_eq!(st.compute_phase(), "explore");
+
+        st.plan_file = "plan.md".to_string();
+        assert_eq!(st.compute_phase(), "plan");
+
+        st.dirty_files.push("src/lib.rs".to_string());
+        assert_eq!(st.compute_phase(), "verify");
+
+        st.dirty_files.clear();
+        st.last_verification_ok = Some(true);
+        st.pr.state = "OPEN".to_string();
+        assert_eq!(st.compute_phase(), "review");
+
+        st.pr.review_status = "approved".to_string();
+        assert_eq!(st.compute_phase(), "ship");
+
+        st.pr.review_status = "changes_requested".to_string();
+        assert_eq!(st.compute_phase(), "implement");
+
+        // Reconcile on PR merged clears stale pre-merge blockers and lands done/killed isolated workers.
+        st.active = true;
+        st.dirty_files.push("src/a.rs".to_string());
+        st.pending_verifications.push(PendingVerification {
+            session_id: "s1".to_string(),
+            command: "cargo test".to_string(),
+            started_at: 1.0,
+        });
+        st.active_blockers.push("dirty".to_string());
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-core".to_string(),
+            workspace: "share".to_string(),
+            status: "done".to_string(),
+            landed: false,
+            ..Default::default()
+        });
+        st.swarm.workers.push(crate::swarm::SwarmWorker {
+            name: "w-active".to_string(),
+            workspace: "branch".to_string(),
+            status: "active".to_string(),
+            landed: false,
+            ..Default::default()
+        });
+        st.reconcile_on_pr_settled(true);
+        assert!(st.swarm.workers[0].landed);
+        assert!(!st.swarm.workers[1].landed);
+        assert!(st.dirty_files.is_empty());
+        assert!(st.pending_verifications.is_empty());
+        assert!(st.active_blockers.is_empty());
+        assert_eq!(st.phase, "done");
+        assert!(!st.active);
+
+        // Reconcile on closed (not merged) clears blockers and sets phase="done" when no pending work.
+        let mut closed = default_state("phase-closed", None);
+        closed.active_blockers.push("review".to_string());
+        closed.reconcile_on_pr_settled(false);
+        assert!(closed.active_blockers.is_empty());
+        assert_eq!(closed.phase, "done");
+
+        // Compound notes deduplicate, normalize whitespace, truncate to 160 chars, and cap at 8.
+        let mut notes_st = default_state("notes", None);
+        notes_st.record_compound_note("   ");
+        assert!(notes_st.compound_notes.is_empty());
+        notes_st.record_compound_note("Line 1\n  Line 2");
+        notes_st.record_compound_note("Line 1 Line 2");
+        assert_eq!(notes_st.compound_notes, vec!["Line 1 Line 2"]);
+        let long_ko = "가".repeat(200);
+        notes_st.record_compound_note(&long_ko);
+        assert_eq!(notes_st.compound_notes[1].chars().count(), 160);
+        for i in 0..10 {
+            notes_st.record_compound_note(&format!("note-{}", i));
+        }
+        assert_eq!(notes_st.compound_notes.len(), MAX_COMPOUND_NOTES);
+        assert_eq!(notes_st.compound_notes.last().unwrap(), "note-9");
+    }
+
+    #[test]
+    fn record_edit_auto_promote_scoped_verification_and_plan_steps() {
+        let td = TestDir::new("wave1-store");
+        let store = BoulderStore::new(Some(&td.0));
+
+        // Seed read-only turn state
+        let mut st = default_state("prom-1", None);
+        st.turn_read_only = true;
+        st.turn_intent = "read_only".to_string();
+        store.save(&mut st).unwrap();
+
+        // With auto_promote = false, turn_read_only stays true.
+        let (no_prom, status) = store.record_edit_with_options(
+            "prom-1",
+            &["src/lib.rs".to_string()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(status, LoadStatus::Ok);
+        assert!(no_prom.turn_read_only);
+        assert!(!no_prom.dynamic_promoted);
+
+        // With auto_promote = true (default via record_edit_with_input), flips to implement.
+        let (prom, status) = store.record_edit_with_input(
+            "prom-1",
+            &["scripts/eval.py".to_string(), "README.md".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(status, LoadStatus::Ok);
+        assert!(!prom.turn_read_only);
+        assert!(prom.dynamic_promoted);
+        assert!(prom.promotion_hint_pending);
+        assert_eq!(prom.turn_intent, "single");
+        assert_eq!(prom.phase, "implement");
+        assert_eq!(
+            prom.dirty_files,
+            vec!["src/lib.rs", "scripts/eval.py", "README.md"]
+        );
+
+        // Scoped Rust verification clears .rs and README.md, keeping .py dirty!
+        let (after_rs, status) = store.record_verification_scoped(
+            "prom-1",
+            "cargo test",
+            true,
+            "",
+            &crate::context::VerifyScope::Languages(vec!["rust"]),
+        );
+        assert_eq!(status, LoadStatus::Ok);
+        assert_eq!(after_rs.dirty_files, vec!["scripts/eval.py"]);
+        assert_eq!(after_rs.phase, "verify");
+
+        // Scoped Python verification clears remaining .py dirty file!
+        let (after_py, status) = store.record_verification_scoped(
+            "prom-1",
+            "pytest",
+            true,
+            "",
+            &crate::context::VerifyScope::Languages(vec!["python"]),
+        );
+        assert_eq!(status, LoadStatus::Ok);
+        assert!(after_py.dirty_files.is_empty());
+        assert_eq!(after_py.phase, "done");
+
+        // record_plan_steps bounds to 32 items and refreshes phase.
+        let many_steps: Vec<ChecklistItem> = (1..=40)
+            .map(|i| ChecklistItem {
+                id: String::new(),
+                title: format!("Step {}", i),
+                done: false,
+            })
+            .collect();
+        let (planned, p_status) = store.record_plan_steps("plan-1", many_steps);
+        assert_eq!(p_status, LoadStatus::Ok);
+        assert_eq!(planned.plan_steps.len(), MAX_PLAN_STEPS);
+        assert_eq!(planned.plan_steps[0].id, "step-1");
+        assert_eq!(planned.phase, "plan");
     }
 }

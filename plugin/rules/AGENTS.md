@@ -10,14 +10,15 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
   - `@verifier` (`workspace:"inherit"`, read-only): `model:"gemini-4-neon-xhigh"`; posts `VERDICT: PASS|FAIL`.
   - Optional `@monitor`/`@narrator` only if in `<skills>` (omit `model`, default Flash).
 - **Optional OpenCode DeepSeek workers (explicit opt-in only)**: Only when explicitly requested in the prompt (`"딥시크로"`) or configured via `agentwf routing set --mode hybrid|deepseek`, run non-visual slices via `delegate_task(isolation:"worktree", mode:"async", target:{"driverKind":"opencode", "model":"<dynamic deepseek>"})` (discover models via `PreInvocation`, `agentwf routing status`, or `orchestrator_capabilities(search:"deepseek")`; keep `visual`/UI on Gemini unless requested).
-- Park with `swarm_wait{since:N}`. On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`). Land `share`/`branch` commits before `kill`. Post `[done] <summary>` (no `@`) before replying.
+- Park with `swarm_wait{since:N}` (`PostToolUse` tracks board messages and `VERDICT: PASS|FAIL` automatically). On quota limits: switch Gemini tier via `swarm{action:"model"}` (`neon`↔`carbon`, `helium`↔`hydrogen`). Land `share`/`branch` commits before `kill` (`PreToolUse` denies killing unlanded workers). Post `[done] <summary>` (no `@`) before replying.
 
 ## 2. Independent Verification (Native Gemini Only)
 - After non-trivial multi-file/PR edits, verify via read-only `@verifier` (`model:"gemini-4-neon-xhigh"`) inside `swarm` (or an Antigravity Gemini read-only reviewer subagent with `model:"gemini-4-neon-xhigh"` outside `swarm`) and fix valid P0/P1/P2 findings. Never use DeepSeek, `codex`, or `claude-*` for reviews.
+- `PreToolUse` guards `gh pr create` / `pull_request_create` on failed verification, issue/PR conflicts, and duplicates (manage global policy with `agentwf config status|set`).
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
-- Clear plan checkboxes, unlanded workers, verifier failures, and quality findings; respect Stop hooks (`agentwf pause` only if externally blocked).
+- Progress cleanly across phases (`explore → plan → implement → verify → review → ship → done`), clearing plan checkboxes, unlanded workers, verifier failures, and quality findings; respect Stop hooks (`agentwf pause` only if externally blocked).
 
 ## 4. GitHub Milestones (Strict Keep-Current)
 - Sync/check live open milestones (`agentwf milestone sync` or `gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100'`) when cache is missing or stale before filing or claiming issues/PRs.

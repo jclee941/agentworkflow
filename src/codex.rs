@@ -21,10 +21,10 @@ use crate::github::{
 use crate::hooks::{
     build_duplicate_directive_hint, build_milestone_directive_hint, classify_shell_response,
     collect_extra_stop_reasons, detect_tool_result_error, effective_workspace_list,
-    extract_edited_paths, extract_shell_command_str, format_dirty_files_reason,
-    format_failed_verification_reason, format_session_summary, is_edit_tool,
-    is_ephemeral_or_external_edit_path, is_verification_tool_call, maybe_mirror_milestone_to_pr,
-    ShellOutcome,
+    extract_edited_paths, extract_shell_command_str, extract_update_steps,
+    format_dirty_files_reason, format_failed_verification_reason, format_session_summary,
+    is_edit_tool, is_ephemeral_or_external_edit_path, is_verification_tool_call,
+    maybe_mirror_milestone_to_pr, ShellOutcome,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::pr::{
@@ -391,7 +391,7 @@ fn load_codex_config(payload: &Value, fallback_ws: &[String]) -> ProjectConfig {
     } else if !fallback_ws.is_empty() {
         load_project_config(fallback_ws, None)
     } else {
-        ProjectConfig::default()
+        load_project_config(&[], None)
     }
 }
 
@@ -650,7 +650,8 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
             && !cfg.is_path_ignored(t)
             && !is_ephemeral_or_external_edit_path(t, None, &state.workspace_paths, cwd)
     });
-    let has_pending = state.checklist.iter().any(|i| !i.done);
+    let has_pending =
+        state.checklist.iter().any(|i| !i.done) || state.plan_steps.iter().any(|i| !i.done);
     let has_plan = !state.plan_file.trim().is_empty();
     let has_issues = !state.issues.linked.is_empty();
     let has_swarm = state.swarm.has_activity();
@@ -723,6 +724,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         state.pending_continuation = false;
         state.edited_this_turn.clear();
         state.active_blockers.clear();
+        state.dynamic_promoted = false;
+        state.promotion_hint_pending = false;
+        state.context_rot_warned_step = 0;
+        state.quality_warned_fingerprint.clear();
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_prompt);
         state.last_user_input_hash = fingerprint_turn_input(&effective_prompt);
@@ -735,18 +740,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         let (classification, should_save, routing_input) = match notification {
             Some(HarnessNotification::PrMerged { number, url, repo }) => {
                 apply_pr_event(&mut state.pr, &PrToolEvent::PrMerged { number, url, repo });
+                state.reconcile_on_pr_settled(true);
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
-                let has_pending = state.checklist.iter().any(|i| !i.done);
-                let has_dirty = state.dirty_files.iter().any(|p| {
-                    let t = p.trim();
-                    !t.is_empty()
-                        && !cfg.is_path_ignored(t)
-                        && !is_ephemeral_or_external_edit_path(t, None, &eff_ws, cwd)
-                });
-                if !has_pending && !has_dirty && state.swarm.unlanded_done_workers().is_empty() {
-                    state.active = false;
-                }
+                state.turn_is_harness_notification = true;
                 (
                     read_only_codex_harness_classification("harness_pr_merged"),
                     true,
@@ -755,8 +752,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             }
             Some(HarnessNotification::PrClosed { number, url, repo }) => {
                 apply_pr_event(&mut state.pr, &PrToolEvent::PrClosed { number, url, repo });
+                state.reconcile_on_pr_settled(false);
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_codex_harness_classification("harness_pr_closed"),
                     true,
@@ -767,6 +766,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
                 if !has_failure {
                     state.turn_read_only = true;
                     state.turn_intent = "read_only".to_string();
+                    state.turn_is_harness_notification = true;
                     (
                         read_only_codex_harness_classification("harness_pr_update"),
                         true,
@@ -786,12 +786,14 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
                     };
                     state.turn_intent = c.intent.clone();
                     state.turn_read_only = false;
+                    state.turn_is_harness_notification = false;
                     (c, status == LoadStatus::Ok, effective_prompt.clone())
                 }
             }
             Some(HarnessNotification::SessionResume) => {
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_codex_harness_classification("harness_session_resume"),
                     true,
@@ -810,16 +812,19 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
                 );
                 state.turn_read_only = true;
                 state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
                 (
                     read_only_codex_harness_classification("harness_delegate_update"),
                     true,
                     effective_prompt.clone(),
                 )
             }
-            Some(HarnessNotification::InterThreadMessage { body }) => {
+            Some(HarnessNotification::InterThreadMessage { body })
+            | Some(HarnessNotification::ScheduledTask { body }) => {
                 let c = classify_effective_prompt(&body);
                 state.turn_intent = c.intent.clone();
                 state.turn_read_only = c.read_only;
+                state.turn_is_harness_notification = false;
                 let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
                 if c.should_boulder {
                     state.active = true;
@@ -831,10 +836,21 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
                 }
                 (c, save, body)
             }
+            Some(HarnessNotification::HarnessNoise { .. }) => {
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                state.turn_is_harness_notification = true;
+                (
+                    read_only_codex_harness_classification("harness_noise"),
+                    status == LoadStatus::Ok,
+                    effective_prompt.clone(),
+                )
+            }
             None => {
                 let c = classify_effective_prompt(&effective_prompt);
                 state.turn_intent = c.intent.clone();
                 state.turn_read_only = c.read_only;
+                state.turn_is_harness_notification = false;
                 let mut save = status == LoadStatus::Ok || c.should_boulder || c.read_only;
                 if c.should_boulder {
                     state.active = true;
@@ -848,6 +864,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             }
         };
 
+        state.phase = state.compute_phase().to_string();
         if should_save || !state.last_turn_id.is_empty() {
             let _ = store.save(&mut state);
         }
@@ -878,6 +895,26 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::PreInvocation]);
         return json!({});
     }
+    let context_hint = if cfg.inject_workspace_context {
+        let last_failed_cmd = if state_snapshot.last_verification_ok == Some(false) {
+            state_snapshot
+                .verifications
+                .iter()
+                .rev()
+                .find(|v| !v.ok && !v.command.trim().is_empty())
+                .map(|v| v.command.as_str())
+        } else {
+            None
+        };
+        crate::context::format_workspace_context_hint(
+            &effective_ws,
+            cwd,
+            state_snapshot.compute_phase(),
+            last_failed_cmd,
+        )
+    } else {
+        None
+    };
     let template_hint = if cfg.inject_github_templates && !effective_ws.is_empty() {
         discover_github_templates(&effective_ws).format_directive_hint()
     } else {
@@ -901,6 +938,9 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     );
     let directive = if classification.intent == "single" {
         let mut parts = Vec::new();
+        if let Some(ctx) = context_hint {
+            parts.push(ctx);
+        }
         if let Some(hint) = template_hint {
             parts.push(hint);
         }
@@ -923,6 +963,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             state_dir,
         );
         let mut text = build_prompt_directive(&classification, &routing_plan);
+        if let Some(ctx) = context_hint {
+            text.push(' ');
+            text.push_str(&ctx);
+        }
         if let Some(hint) = template_hint {
             text.push(' ');
             text.push_str(&hint);
@@ -976,7 +1020,7 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
             let c = load_project_config(&st.workspace_paths, None);
             (c, st.workspace_paths)
         } else {
-            (ProjectConfig::default(), Vec::new())
+            (load_project_config(&[], None), Vec::new())
         }
     };
     if cfg.disabled {
@@ -998,8 +1042,13 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                 let ws_vec = cwd.map(|d| vec![d.to_string()]);
                 let ws_opt = ws_vec.as_deref();
                 let prompt = payload.get("prompt").and_then(|v| v.as_str());
-                let (_, edit_status) =
-                    store.record_edit_with_input(sid, &paths, ws_opt, prompt);
+                let (_, edit_status) = store.record_edit_with_options(
+                    sid,
+                    &paths,
+                    ws_opt,
+                    prompt,
+                    cfg.auto_promote_on_edit,
+                );
                 if edit_status == LoadStatus::Ok {
                     metric_events.push(MetricEvent::PostToolEdit);
                 }
@@ -1009,8 +1058,17 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         return json!({});
     }
 
-    let verify_cmd = detect_codex_verification(tool_name, tool_input)
-        .or_else(|| detect_codex_extra_verification(tool_name, tool_input, &cfg));
+    let norm_tool = tool_name.trim().to_ascii_lowercase();
+    let is_fast_run_checks =
+        norm_tool == "mcp_agy-fast_fast_run_checks" || norm_tool == "fast_run_checks";
+    let (verify_cmd, matched_extra) =
+        if let Some(cmd) = detect_codex_verification(tool_name, tool_input) {
+            (Some(cmd), false)
+        } else if let Some(cmd) = detect_codex_extra_verification(tool_name, tool_input, &cfg) {
+            (Some(cmd), true)
+        } else {
+            (None, false)
+        };
     if let Some(cmd_summary) = verify_cmd {
         let shell_outcome = if is_shell {
             classify_shell_response(tool_response, has_error)
@@ -1024,11 +1082,25 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                 }
             }
             ShellOutcome::Terminal => {
-                let (_, ver_status) = store.record_verification(
+                let scope = if is_fast_run_checks || matched_extra {
+                    crate::context::VerifyScope::Universal
+                } else {
+                    let raw_shell_cmd = extract_shell_command_args(tool_input)
+                        .and_then(|v| {
+                            v.get("command")
+                                .and_then(|c| c.as_str())
+                                .map(str::to_string)
+                        });
+                    crate::context::infer_verify_command_scope(
+                        raw_shell_cmd.as_deref().unwrap_or(&cmd_summary),
+                    )
+                };
+                let (_, ver_status) = store.record_verification_scoped(
                     sid,
                     &cmd_summary,
                     !has_error,
                     if has_error { &error_str } else { "" },
+                    &scope,
                 );
                 if ver_status == LoadStatus::Ok {
                     metric_events.push(if has_error {
@@ -1056,6 +1128,10 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                 }
             }
         }
+    }
+
+    if let Some(steps) = extract_update_steps(tool_name, tool_input, has_error) {
+        let _ = store.record_plan_steps(sid, steps);
     }
 
     let default_repo = detect_repo_from_git_config(&effective_ws, cwd);
@@ -1103,12 +1179,26 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
+                    let (prev_pass, prev_fail) =
+                        (state.swarm.verifier_passed, state.swarm.verifier_failed);
                     let eff_ws = effective_workspace_list(&state.workspace_paths, cwd);
                     apply_swarm_event_with_workspaces(&mut state.swarm, ev, &eff_ws, cwd);
+                    let newly_passed = !prev_pass && state.swarm.verifier_passed;
+                    let newly_failed = !prev_fail && state.swarm.verifier_failed;
+                    if newly_passed || newly_failed {
+                        let routing_cfg =
+                            crate::routing::load_effective_routing_config(&cfg.routing);
+                        crate::pr::apply_swarm_verdict_to_pr(
+                            &mut state.pr,
+                            state.swarm.verifier_passed,
+                            &routing_cfg.gemini_verifier,
+                        );
+                    }
                 }
                 if let Some(dir) = cwd {
                     state.workspace_paths = vec![dir.to_string()];
                 }
+                state.phase = state.compute_phase().to_string();
                 let _ = store.save(&mut state);
             }
         }
@@ -1190,6 +1280,17 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
 
+    if state.turn_is_harness_notification && state.edited_this_turn.is_empty() {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
+            let _ = store.save(&mut state);
+        }
+        drop(_lock);
+        metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::StopTotal]);
+        return json!({});
+    }
+
     let dirty_files: Vec<&str> = state
         .dirty_files
         .iter()
@@ -1229,6 +1330,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     {
         if state.pending_continuation {
             state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -1250,6 +1352,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     if stop_hook_active && state.continuation_count == 0 {
         if state.pending_continuation {
             state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -1263,6 +1366,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     if state.continuation_count >= max_c {
         if state.pending_continuation {
             state.pending_continuation = false;
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -1312,6 +1416,7 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             state.pending_continuation = false;
             state.active_blockers.clear();
             clear_stop_blocker_progress(&mut state.swarm);
+            state.phase = state.compute_phase().to_string();
             let _ = store.save(&mut state);
         }
         drop(_lock);
@@ -1326,10 +1431,16 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         ));
     }
     let escalation_hint = record_stop_blocker_progress(&mut state.swarm, &reasons);
+    if escalation_hint.is_some() {
+        if let Some(primary) = reasons.first() {
+            state.record_compound_note(primary);
+        }
+    }
     let next_count = state.continuation_count + 1;
     state.continuation_count = next_count;
     state.pending_continuation = true;
     state.active_blockers = reasons.clone();
+    state.phase = state.compute_phase().to_string();
     if let Some(esc) = escalation_hint {
         reasons.push(esc);
     }
@@ -2670,5 +2781,196 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn codex_wave2_context_scoped_verify_steps_bridge_and_guard4() {
+        let td = TestDir::new("wave2");
+        let state_dir = td.0.join("state");
+        let repo = td.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/feat/codex-w2\n").unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            repo.join(".agentworkflow.json"),
+            r#"{"require_peer_review": true}"#,
+        )
+        .unwrap();
+        let ws = repo.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&state_dir));
+        let sid = "s-wave2";
+
+        // 1. UserPromptSubmit injects [context] for single prompt.
+        let up = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "prompt": "Fix typo in src/lib.rs"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &up).is_empty());
+        let ctx = up["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ctx.contains("[context]"), "ctx: {}", ctx);
+        assert!(ctx.contains("branch=feat/codex-w2"), "ctx: {}", ctx);
+        assert!(ctx.contains("verify=cargo test"), "ctx: {}", ctx);
+
+        // 2. Scoped verification clears .rs while keeping .py dirty.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "edit",
+                "tool_input": {"path": "src/lib.rs"}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "edit",
+                "tool_input": {"path": "scripts/check.py"}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.dirty_files, vec!["scripts/check.py"]);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "pytest"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(sid).0.dirty_files.is_empty());
+
+        // 3. update_steps + swarm @verifier bridge into state.pr.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "update_steps",
+                "tool_input": {
+                    "steps": [
+                        {"title": "Code", "status": "done"},
+                        {"title": "Verify", "status": "in_progress"}
+                    ]
+                }
+            }),
+            Some(&state_dir),
+        );
+        let ss = dispatch_codex_hook(
+            "SessionStart",
+            &json!({"session_id": sid, "cwd": ws.clone()}),
+            Some(&state_dir),
+        );
+        let ss_ctx = ss["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ss_ctx.contains("steps=1/2"), "ss_ctx: {}", ss_ctx);
+
+        // Repeated Stop blocker records compound_notes.
+        let s1 = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws.clone()}),
+            Some(&state_dir),
+        );
+        assert_eq!(s1["decision"], "block");
+        assert!(s1["reason"]
+            .as_str()
+            .unwrap()
+            .contains("1 unfinished step(s) in update_steps"));
+        let s2 = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws.clone()}),
+            Some(&state_dir),
+        );
+        assert_eq!(s2["decision"], "block");
+        assert_eq!(store.load(sid).0.compound_notes.len(), 1);
+
+        // Complete steps + @verifier PASS bridges into state.pr -> Stop passes.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "update_steps",
+                "tool_input": {"steps": [{"title": "Code", "status": "done"}, {"title": "Verify", "status": "done"}]}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "swarm",
+                "tool_input": {"action": "add", "name": "verifier", "brief": "audit"}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws.clone(),
+                "tool_name": "read_board",
+                "tool_input": {},
+                "tool_response": {
+                    "messages": [{"seq": 1, "from": "verifier", "text": "@coordinator [done] VERDICT: PASS"}]
+                }
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.pr.review_status, "approved");
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "cwd": ws.clone()}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+
+        // 4. Guard 4 harness notification immunity on stale dirty files.
+        let (mut st_h, _) = store.load(sid);
+        st_h.dirty_files = vec!["src/stale.rs".to_string()];
+        store.save(&mut st_h).unwrap();
+        dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "turn_id": "t-harness",
+                "cwd": ws.clone(),
+                "prompt": "Update on pull request #40 (https://github.com/acme/demo/pull/40):\nNew comment."
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(sid).0.turn_is_harness_notification);
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "cwd": ws}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
     }
 }

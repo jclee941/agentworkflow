@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::github::{
-    extract_json_value_from_text, extract_milestone_from_obj, merge_milestone_pair,
-    parse_milestone_value,
+    extract_closes_refs, extract_json_value_from_text, extract_milestone_from_obj,
+    merge_milestone_pair, parse_milestone_value,
 };
 use crate::hooks::final_clause_safe_and_segments;
 use crate::state::{now_secs, truncate_chars};
@@ -27,6 +27,7 @@ pub const PR_TOOL_NAMES: &[&str] = &[
     "task_status",
     "mcp_t3-code_task_status",
     "mcp__t3_code__task_status",
+    "invoke_subagent",
     "tool_call",
     "mcp_t3-code_tool_call",
     "mcp__t3_code__tool_call",
@@ -1261,7 +1262,7 @@ fn extract_pr_url_from_response(response: Option<&Value>) -> Option<String> {
 }
 
 fn extract_verdict_from_value(val: &Value, depth: u8) -> Option<bool> {
-    if depth > 2 {
+    if depth > 3 {
         return None;
     }
     match val {
@@ -1274,7 +1275,33 @@ fn extract_verdict_from_value(val: &Value, depth: u8) -> Option<bool> {
             crate::swarm::find_last_verdict(s)
         }
         Value::Object(map) => {
-            for key in ["summary", "output", "result", "text", "message"] {
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(v) = extract_verdict_from_value(child, depth + 1) {
+                        return Some(v);
+                    }
+                }
+            }
+            if let Some(items) = map.get("content").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        if let Some(v) = extract_verdict_from_value(text_val, depth + 1) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            for key in [
+                "summary",
+                "output",
+                "result",
+                "response",
+                "reply",
+                "finalResponse",
+                "final_response",
+                "text",
+                "message",
+            ] {
                 if let Some(child) = map.get(key) {
                     if let Some(v) = extract_verdict_from_value(child, depth + 1) {
                         return Some(v);
@@ -1285,6 +1312,449 @@ fn extract_verdict_from_value(val: &Value, depth: u8) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+fn contains_ascii_prefix_word(lower: &str, keyword: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let kbytes = keyword.as_bytes();
+    if kbytes.is_empty() || bytes.len() < kbytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(keyword) {
+        let idx = start + rel;
+        let left_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if left_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_review_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["review", "verif", "audit"]
+        .iter()
+        .any(|kw| contains_ascii_prefix_word(&lower, kw))
+        || ["리뷰", "검증", "감사"].iter().any(|kw| text.contains(kw))
+}
+
+fn prompt_starts_with_impl_verb(prompt_lower: &str, prompt_raw: &str) -> bool {
+    let stripped_l = prompt_lower
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '-' | '>' | ' ' | '\t'))
+        .trim_start();
+    let ascii_impl = [
+        "implement ",
+        "add ",
+        "fix ",
+        "update ",
+        "refactor ",
+        "create ",
+        "write ",
+        "build ",
+        "edit ",
+        "modify ",
+        "delete ",
+        "remove ",
+        "migrate ",
+        "port ",
+        "wire ",
+    ];
+    if ascii_impl.iter().any(|p| stripped_l.starts_with(p)) {
+        return true;
+    }
+    let stripped_raw = prompt_raw
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '-' | '>' | ' ' | '\t'))
+        .trim_start();
+    ["구현", "수정", "추가", "작성", "리팩터", "리팩토", "생성"]
+        .iter()
+        .any(|p| stripped_raw.starts_with(p))
+}
+
+fn is_explicit_non_review_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| {
+            matches!(
+                w,
+                "implementation"
+                    | "impl"
+                    | "coder"
+                    | "developer"
+                    | "author"
+                    | "writer"
+                    | "builder"
+                    | "test"
+                    | "tester"
+                    | "fix"
+                    | "fixer"
+                    | "refactor"
+                    | "general"
+                    | "ops"
+            )
+        })
+}
+
+fn is_subagent_review_invocation(args: &Value) -> bool {
+    let role = ["Role", "role"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if !role.is_empty() {
+        if contains_review_keyword(role) {
+            return true;
+        }
+        if is_explicit_non_review_role(role) {
+            return false;
+        }
+    }
+
+    let prompt = ["Prompt", "prompt"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if prompt.is_empty() {
+        return false;
+    }
+    let prompt_lower = prompt.to_ascii_lowercase();
+
+    let first_line_raw = prompt
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '-' | '>' | ' ' | '\t'))
+        .trim_start();
+    let mut opening_l = prompt_lower
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '-' | '>' | ' ' | '\t'))
+        .trim_start();
+
+    if first_line_raw.starts_with('[') {
+        if let Some(close) = first_line_raw.find(']') {
+            let tag = &first_line_raw[1..close];
+            if contains_review_keyword(tag) {
+                return true;
+            }
+        }
+    }
+    if opening_l.starts_with('[') {
+        if let Some(close) = opening_l.find(']') {
+            opening_l = opening_l[close + 1..].trim_start();
+        }
+    }
+    for prefix in [
+        "please ",
+        "you are a ",
+        "you are the ",
+        "you are an ",
+        "act as a ",
+        "act as the ",
+        "act as an ",
+        "perform a ",
+        "perform an ",
+        "run a ",
+        "run an ",
+        "do a ",
+        "conduct a ",
+        "conduct an ",
+    ] {
+        if let Some(rest) = opening_l.strip_prefix(prefix) {
+            opening_l = rest.trim_start();
+            break;
+        }
+    }
+
+    let starts_with_review_ascii = [
+        "review",
+        "code review",
+        "peer review",
+        "pr review",
+        "diff review",
+        "audit",
+        "security audit",
+        "verif",
+        "read-only review",
+        "readonly review",
+        "read-only verif",
+        "readonly verif",
+        "read-only audit",
+        "readonly audit",
+    ]
+    .iter()
+    .any(|kw| opening_l.starts_with(kw));
+    if starts_with_review_ascii {
+        return true;
+    }
+
+    let starts_with_review_ko = [
+        "리뷰",
+        "코드 리뷰",
+        "코드리뷰",
+        "pr 리뷰",
+        "diff 리뷰",
+        "검증",
+        "감사",
+        "보안 감사",
+        "읽기 전용 리뷰",
+        "읽기 전용 검증",
+        "읽기 전용 감사",
+    ]
+    .iter()
+    .any(|kw| first_line_raw.starts_with(kw) || opening_l.starts_with(kw));
+    if starts_with_review_ko {
+        return true;
+    }
+
+    let has_readonly = [
+        "read-only",
+        "readonly",
+        "read only",
+        "do not edit",
+        "do not modify",
+        "don't edit",
+        "don't modify",
+    ]
+    .iter()
+    .any(|m| prompt_lower.contains(m))
+        || ["읽기 전용", "읽기전용", "수정하지 말", "수정 금지"]
+            .iter()
+            .any(|m| prompt.contains(m));
+
+    let has_verdict_req = contains_ascii_prefix_word(&prompt_lower, "verdict:");
+    let has_review_kw = contains_review_keyword(prompt);
+
+    let impl_lead = prompt_starts_with_impl_verb(&prompt_lower, prompt);
+    if has_readonly && (has_review_kw || has_verdict_req) && !impl_lead {
+        return true;
+    }
+    if has_verdict_req && has_review_kw && !impl_lead {
+        return true;
+    }
+    false
+}
+
+fn extract_subagent_task_id_from_obj(val: &Value) -> Option<String> {
+    ["conversationId", "conversation_id", "taskId", "task_id", "id"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, MAX_TASK_ID_CHARS))
+        .or_else(|| {
+            val.get("output")
+                .and_then(parse_json_object_value)
+                .and_then(|obj| extract_subagent_task_id_from_obj(&obj))
+        })
+}
+
+fn parse_gh_pr_create_preflight(
+    args: &[ShellToken],
+    mut repo: Option<String>,
+) -> Option<(Option<String>, Vec<u64>)> {
+    let mut body: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--help" || t == "-h" || t == "--dry-run" {
+            return None;
+        }
+        if t == "--repo" || t == "-R" {
+            if let Some(val) = args.get(i + 1) {
+                repo = normalize_repo(&val.text);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            repo = normalize_repo(val);
+            i += 1;
+            continue;
+        }
+        if t == "--body" || t == "-b" {
+            if let Some(val) = args.get(i + 1) {
+                body = Some(val.text.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--body=") {
+            body = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("-b").filter(|v| !v.is_empty()) {
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            body = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t,
+            "--title"
+                | "-t"
+                | "--body-file"
+                | "-F"
+                | "--head"
+                | "-H"
+                | "--base"
+                | "-B"
+                | "--label"
+                | "-l"
+                | "--assignee"
+                | "-a"
+                | "--reviewer"
+                | "-r"
+                | "--project"
+                | "-p"
+                | "--milestone"
+                | "-m"
+                | "--template"
+                | "-T"
+                | "--url"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let closes = body
+        .as_deref()
+        .map(extract_closes_refs)
+        .unwrap_or_default();
+    Some((repo, closes))
+}
+
+fn detect_gh_pr_create_segment_direct(segment: &str) -> Option<(Option<String>, Vec<u64>)> {
+    let raw_tokens = strip_redirections(tokenize_shell_segment(segment));
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = &raw_tokens[idx];
+        if !tok.quoted && is_env_assignment(&tok.text) {
+            idx += 1;
+            continue;
+        }
+        let base = cmd_basename(&tok.text);
+        if base == "env" || base == "command" || base == "exec" {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    if idx >= raw_tokens.len() || cmd_basename(&raw_tokens[idx].text) != "gh" {
+        return None;
+    }
+    idx += 1;
+
+    let mut global_repo: Option<String> = None;
+    while idx < raw_tokens.len() {
+        let t = raw_tokens[idx].text.as_str();
+        if t == "-R" || t == "--repo" {
+            if let Some(val) = raw_tokens.get(idx + 1) {
+                global_repo = normalize_repo(&val.text);
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("--repo=") {
+            global_repo = normalize_repo(val);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("-R").filter(|v| !v.is_empty()) {
+            global_repo = normalize_repo(val);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    if raw_tokens.get(idx).map(|t| t.text.as_str()) != Some("pr") {
+        return None;
+    }
+    if raw_tokens.get(idx + 1).map(|t| t.text.as_str()) != Some("create") {
+        return None;
+    }
+    parse_gh_pr_create_preflight(&raw_tokens[idx + 2..], global_repo)
+}
+
+fn detect_gh_pr_create_segment(segment: &str) -> Option<(Option<String>, Vec<u64>)> {
+    if let Some(inner) = unwrap_command_subst_assignment(segment) {
+        let inner_segs = final_clause_safe_and_segments(&inner)?;
+        for inner_seg in inner_segs {
+            if let Some(found) = detect_gh_pr_create_segment_direct(&inner_seg) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    detect_gh_pr_create_segment_direct(segment)
+}
+
+/// Detect an upcoming PR creation call (`pull_request_create`, `tool_call(pull_request_create)`,
+/// or `gh pr create` shell command) before execution, returning `(repo_opt, closes_issue_refs)`.
+pub fn detect_pr_create_call(tool_name: &str, args: &Value) -> Option<(Option<String>, Vec<u64>)> {
+    let norm = normalize_tool_name(tool_name);
+    if norm == "tool_call" {
+        let inner_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if normalize_tool_name(inner_name) == "tool_call" {
+            return None;
+        }
+        let parsed_inner_args = match args.get("arguments") {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => Value::Object(serde_json::Map::new()),
+        };
+        return detect_pr_create_call(inner_name, &parsed_inner_args);
+    }
+
+    if norm == "pull_request_create" {
+        let repo = extract_repo_field(args)
+            .or_else(|| extract_optional_url(args).as_deref().and_then(parse_pr_repo));
+        let body = ["body", "description", "pr_body", "prBody"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(|v| v.as_str()));
+        let closes = body.map(extract_closes_refs).unwrap_or_default();
+        return Some((repo, closes));
+    }
+
+    if is_shell_tool(&norm) {
+        let cmd = ["CommandLine", "command", "cmd"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if cmd.is_empty() {
+            return None;
+        }
+        for clause in crate::hooks::split_top_level_clauses(cmd) {
+            for seg in crate::hooks::split_clause_subcommands(&clause) {
+                if let Some(found) = detect_gh_pr_create_segment(&seg) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_task_id(val: &Value) -> Option<String> {
@@ -1521,6 +1991,40 @@ pub fn detect_pr_or_review_tool_events(
                 model: (!model.is_empty()).then_some(model),
                 task_id,
             }]
+        }
+        "invoke_subagent" => {
+            if !is_subagent_review_invocation(args) {
+                return Vec::new();
+            }
+            let model = ["Model", "model"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+                .map(|s| truncate_chars(s, MAX_MODEL_CHARS));
+            let task_id = resp_obj
+                .as_ref()
+                .and_then(extract_subagent_task_id_from_obj)
+                .or_else(|| response.and_then(extract_subagent_task_id_from_obj));
+            let mut events = vec![PrToolEvent::PeerReviewStarted {
+                provider: "gemini".to_string(),
+                model: model.clone(),
+                task_id: task_id.clone(),
+            }];
+            if let Some(passed) = response.and_then(|r| extract_verdict_from_value(r, 0)) {
+                let status = if passed {
+                    "approved"
+                } else {
+                    "changes_requested"
+                };
+                events.push(PrToolEvent::PeerReviewCompleted {
+                    provider: "gemini".to_string(),
+                    model,
+                    task_id,
+                    status: status.to_string(),
+                });
+            }
+            events
         }
         "task_status" => {
             let role = args
@@ -1928,6 +2432,21 @@ pub fn apply_pr_event(pr: &mut PrTracking, event: &PrToolEvent) {
             pr.updated_at = now_secs();
         }
     }
+}
+
+/// Apply a swarm `@verifier` PASS/FAIL verdict directly to `PrTracking`.
+pub fn apply_swarm_verdict_to_pr(pr: &mut PrTracking, passed: bool, verifier_model: &str) {
+    pr.review_status = if passed {
+        "approved".to_string()
+    } else {
+        "changes_requested".to_string()
+    };
+    pr.review_provider = "gemini".to_string();
+    let clean_model = truncate_chars(verifier_model.trim(), MAX_MODEL_CHARS);
+    if !clean_model.is_empty() {
+        pr.review_model = clean_model;
+    }
+    pr.updated_at = now_secs();
 }
 
 /// Evaluate PR / peer-review completion gates.
@@ -3681,5 +4200,269 @@ mod tests {
             },
         );
         assert_eq!(active_pr.state, "MERGED");
+    }
+
+    #[test]
+    fn invoke_subagent_review_detection_verdict_and_non_review_filtering() {
+        assert!(PR_TOOL_NAMES.contains(&"invoke_subagent"));
+
+        // 1. Role-based verifier with explicit model & PASS verdict in response.
+        let evs_pass = detect_pr_or_review_tool_events(
+            "invoke_subagent",
+            &json!({
+                "Role": "read-only verifier",
+                "Model": "gemini-4-neon-xhigh",
+                "Prompt": "Inspect PR #12 diff."
+            }),
+            Some(&json!({
+                "conversationId": "conv-verif-1",
+                "output": "Checked all files.\nVERDICT: PASS"
+            })),
+            false,
+        );
+        assert_eq!(
+            evs_pass,
+            vec![
+                PrToolEvent::PeerReviewStarted {
+                    provider: "gemini".to_string(),
+                    model: Some("gemini-4-neon-xhigh".to_string()),
+                    task_id: Some("conv-verif-1".to_string()),
+                },
+                PrToolEvent::PeerReviewCompleted {
+                    provider: "gemini".to_string(),
+                    model: Some("gemini-4-neon-xhigh".to_string()),
+                    task_id: Some("conv-verif-1".to_string()),
+                    status: "approved".to_string(),
+                },
+            ]
+        );
+
+        let mut pr = PrTracking::default();
+        for ev in &evs_pass {
+            apply_pr_event(&mut pr, ev);
+        }
+        assert_eq!(pr.review_status, "approved");
+        assert_eq!(pr.review_provider, "gemini");
+        assert_eq!(pr.review_model, "gemini-4-neon-xhigh");
+        assert_eq!(pr.review_task_id, "conv-verif-1");
+
+        // 2. Model == "inherit" maps to None; FAIL verdict via MCP content[i].text.
+        let evs_fail = detect_pr_or_review_tool_events(
+            "invoke_subagent",
+            &json!({
+                "role": "security-audit",
+                "model": "inherit",
+                "prompt": "Check auth boundaries"
+            }),
+            Some(&json!({
+                "conversation_id": "conv-audit-2",
+                "content": [{"type": "text", "text": "Found bypass.\nVERDICT: FAIL"}]
+            })),
+            false,
+        );
+        assert_eq!(
+            evs_fail,
+            vec![
+                PrToolEvent::PeerReviewStarted {
+                    provider: "gemini".to_string(),
+                    model: None,
+                    task_id: Some("conv-audit-2".to_string()),
+                },
+                PrToolEvent::PeerReviewCompleted {
+                    provider: "gemini".to_string(),
+                    model: None,
+                    task_id: Some("conv-audit-2".to_string()),
+                    status: "changes_requested".to_string(),
+                },
+            ]
+        );
+
+        // 3. Prompt-only Korean & English review requests without verdict emit PeerReviewStarted only.
+        let evs_ko = detect_pr_or_review_tool_events(
+            "invoke_subagent",
+            &json!({
+                "Prompt": "코드 리뷰: PR #20 변경사항을 읽기 전용으로 점검하고 VERDICT: PASS 또는 FAIL로 판정해줘."
+            }),
+            Some(&json!({"id": "conv-ko-3", "output": "Reviewing changes..."})),
+            false,
+        );
+        assert_eq!(
+            evs_ko,
+            vec![PrToolEvent::PeerReviewStarted {
+                provider: "gemini".to_string(),
+                model: None,
+                task_id: Some("conv-ko-3".to_string()),
+            }]
+        );
+
+        let evs_prompt_en = detect_pr_or_review_tool_events(
+            "invoke_subagent",
+            &json!({
+                "Prompt": "You are a read-only verifier. Audit src/swarm.rs and end with VERDICT: PASS or VERDICT: FAIL."
+            }),
+            None,
+            false,
+        );
+        assert_eq!(
+            evs_prompt_en,
+            vec![PrToolEvent::PeerReviewStarted {
+                provider: "gemini".to_string(),
+                model: None,
+                task_id: None,
+            }]
+        );
+
+        // 4. Ordinary implementation / exploration prompts and false-substring roles MUST NOT trigger.
+        for non_review in [
+            json!({
+                "Role": "coder",
+                "Prompt": "Implement src/pr.rs and verify all unit tests pass."
+            }),
+            json!({
+                "Prompt": "Fix the bug reported in code review and run cargo test."
+            }),
+            json!({
+                "Prompt": "Add audit logging table to the Postgres schema."
+            }),
+            json!({
+                "Prompt": "Implement VERDICT: PASS parsing in src/pr.rs and add unit tests."
+            }),
+            json!({
+                "Prompt": "구현 후 테스트로 검증해줘."
+            }),
+            json!({
+                "Role": "preview-builder",
+                "Prompt": "Build UI preview bundle."
+            }),
+        ] {
+            assert!(
+                detect_pr_or_review_tool_events("invoke_subagent", &non_review, None, false)
+                    .is_empty(),
+                "unexpected review trigger for {:?}",
+                non_review
+            );
+        }
+
+        // Failed tool call must be ignored.
+        assert!(
+            detect_pr_or_review_tool_events(
+                "invoke_subagent",
+                &json!({"Role": "verifier", "Prompt": "Review PR"}),
+                Some(&json!({"output": "VERDICT: PASS"})),
+                true,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn apply_swarm_verdict_to_pr_updates_status_provider_model_and_timestamp() {
+        let mut pr = PrTracking::default();
+        apply_swarm_verdict_to_pr(&mut pr, true, "gemini-4-neon-xhigh");
+        assert_eq!(pr.review_status, "approved");
+        assert_eq!(pr.review_provider, "gemini");
+        assert_eq!(pr.review_model, "gemini-4-neon-xhigh");
+        assert!(pr.updated_at > 0.0);
+
+        // Empty verifier_model preserves previous review_model while updating verdict to changes_requested.
+        apply_swarm_verdict_to_pr(&mut pr, false, "   ");
+        assert_eq!(pr.review_status, "changes_requested");
+        assert_eq!(pr.review_provider, "gemini");
+        assert_eq!(pr.review_model, "gemini-4-neon-xhigh");
+    }
+
+    #[test]
+    fn detect_pr_create_call_covers_mcp_tool_call_and_gh_shell() {
+        // 1. Direct pull_request_create (native & prefixed)
+        assert_eq!(
+            detect_pr_create_call(
+                "pull_request_create",
+                &json!({
+                    "repo": "Jclee941/AgentWorkflow",
+                    "title": "feat: add guard",
+                    "body": "## 요약\nCloses #12\nFixes #7"
+                }),
+            ),
+            Some((Some("jclee941/agentworkflow".to_string()), vec![7, 12]))
+        );
+        assert_eq!(
+            detect_pr_create_call(
+                "mcp_t3-code_pull_request_create",
+                &json!({
+                    "owner": "jclee941",
+                    "repo": "agentworkflow",
+                    "body": "Resolves #42"
+                }),
+            ),
+            Some((Some("jclee941/agentworkflow".to_string()), vec![42]))
+        );
+
+        // 2. Wrapped tool_call(pull_request_create) with JSON string & object arguments
+        assert_eq!(
+            detect_pr_create_call(
+                "mcp_t3-code_tool_call",
+                &json!({
+                    "name": "pull_request_create",
+                    "arguments": "{\"repo\": \"o/r\", \"body\": \"Closes #3 and Closes #9\"}"
+                }),
+            ),
+            Some((Some("o/r".to_string()), vec![3, 9]))
+        );
+        assert_eq!(
+            detect_pr_create_call(
+                "tool_call",
+                &json!({
+                    "name": "pull_request_create",
+                    "arguments": {"body": "no closes ref"}
+                }),
+            ),
+            Some((None, vec![]))
+        );
+
+        // 3. Shell `gh pr create` variants
+        assert_eq!(
+            detect_pr_create_call(
+                "run_command",
+                &json!({
+                    "CommandLine": "git push -u origin feat && gh -R Owner/Repo pr create --title \"feat: x\" --body \"Closes #15, Fixes #2\""
+                }),
+            ),
+            Some((Some("owner/repo".to_string()), vec![2, 15]))
+        );
+        assert_eq!(
+            detect_pr_create_call(
+                "bash",
+                &json!({
+                    "command": "PR_URL=$(gh pr create --repo=o/r -b \"Resolves #88\")"
+                }),
+            ),
+            Some((Some("o/r".to_string()), vec![88]))
+        );
+        assert_eq!(
+            detect_pr_create_call(
+                "exec_command",
+                &json!({"cmd": "gh pr create --fill"}),
+            ),
+            Some((None, vec![]))
+        );
+
+        // 4. Non-create / dry-run / help / prose commands return None.
+        for (tool, args) in [
+            ("run_command", json!({"CommandLine": "gh pr create --dry-run --body \"Closes #1\""})),
+            ("run_command", json!({"CommandLine": "gh pr create --help"})),
+            ("run_command", json!({"CommandLine": "echo \"gh pr create --body 'Closes #1'\""})),
+            ("run_command", json!({"CommandLine": "gh pr merge 12 --auto --squash"})),
+            ("run_command", json!({"CommandLine": "gh pr view 12"})),
+            ("delegate_task", json!({"role": "review"})),
+            ("tool_call", json!({"name": "tool_call", "arguments": {}})),
+        ] {
+            assert_eq!(
+                detect_pr_create_call(tool, &args),
+                None,
+                "expected None for {} {:?}",
+                tool,
+                args
+            );
+        }
     }
 }

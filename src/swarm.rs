@@ -14,6 +14,7 @@ pub const SWARM_TOOL_NAMES: &[&str] = &[
     "swarm",
     "post_message",
     "read_board",
+    "swarm_wait",
     "task_cancel",
     "mcp_t3-code_task_cancel",
     "mcp__t3_code__task_cancel",
@@ -1781,6 +1782,69 @@ fn parse_git_landing_segment(segment: &str) -> Option<(Option<String>, Vec<Strin
         return Some((target_dir, refs, false));
     }
 
+    if subcmd == "rebase" {
+        let mut refs: Vec<String> = Vec::new();
+        let mut is_continue = false;
+        let mut end_of_flags = false;
+        let mut i = idx + 1;
+        while i < tokens.len() {
+            let t = tokens[i].text.as_str();
+            if !end_of_flags {
+                if matches!(
+                    t,
+                    "--abort"
+                        | "--quit"
+                        | "--skip"
+                        | "--help"
+                        | "-h"
+                        | "--show-current-patch"
+                        | "--edit-todo"
+                ) {
+                    return None;
+                }
+                if t == "--continue" {
+                    is_continue = true;
+                    i += 1;
+                    continue;
+                }
+                if t == "--" {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    t,
+                    "--onto"
+                        | "-s"
+                        | "--strategy"
+                        | "-X"
+                        | "--strategy-option"
+                        | "-x"
+                        | "--exec"
+                        | "--empty"
+                        | "--whitespace"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+            }
+            let cleaned = t.trim();
+            if !cleaned.is_empty() {
+                refs.push(truncate_chars(cleaned, MAX_PATH_CHARS));
+            }
+            i += 1;
+        }
+
+        if refs.is_empty() && !is_continue {
+            return None;
+        }
+        return Some((target_dir, refs, is_continue));
+    }
+
     if subcmd != "cherry-pick" && subcmd != "merge" {
         return None;
     }
@@ -1840,35 +1904,168 @@ fn parse_git_landing_segment(segment: &str) -> Option<(Option<String>, Vec<Strin
     Some((target_dir, refs, is_continue))
 }
 
+fn parse_board_message_object(
+    m: &serde_json::Map<String, Value>,
+    require_agent: bool,
+) -> Option<(Option<u64>, String, String)> {
+    let seq = m.get("seq").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    let agent = ["agent", "from", "sender", "author"]
+        .iter()
+        .find_map(|k| m.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if require_agent && agent.is_empty() {
+        return None;
+    }
+    let text = ["text", "message", "body", "content"]
+        .iter()
+        .find_map(|k| m.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if text.is_empty() {
+        return None;
+    }
+    Some((seq, truncate_chars(agent, MAX_NAME_CHARS), text.to_string()))
+}
+
+fn collect_board_messages_from_value(
+    val: &Value,
+    depth: u8,
+    out: &mut Vec<(Option<u64>, String, String)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    match val {
+        Value::String(raw) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw.trim()) {
+                if parsed.is_object() || parsed.is_array() {
+                    collect_board_messages_from_value(&parsed, depth + 1, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(m) = item.as_object() {
+                    if m.get("type").and_then(|v| v.as_str()) == Some("text")
+                        && m.get("agent").is_none()
+                        && m.get("from").is_none()
+                        && m.get("sender").is_none()
+                        && m.get("author").is_none()
+                    {
+                        if let Some(text_val) = m.get("text") {
+                            collect_board_messages_from_value(text_val, depth + 1, out);
+                            continue;
+                        }
+                    }
+                    if let Some(msg) = parse_board_message_object(m, false) {
+                        out.push(msg);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in ["messages", "events", "posts"] {
+                if let Some(items) = map.get(key).and_then(|v| v.as_array()) {
+                    for item in items {
+                        if let Some(m) = item.as_object() {
+                            if let Some(msg) = parse_board_message_object(m, false) {
+                                out.push(msg);
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return;
+                    }
+                }
+            }
+
+            for key in ["structuredContent", "structured_content"] {
+                if let Some(child) = map.get(key) {
+                    let before = out.len();
+                    collect_board_messages_from_value(child, depth + 1, out);
+                    if out.len() > before {
+                        return;
+                    }
+                }
+            }
+            if let Some(items) = map.get("content").and_then(|v| v.as_array()) {
+                let before = out.len();
+                for item in items {
+                    if let Some(text_val) = item.get("text") {
+                        collect_board_messages_from_value(text_val, depth + 1, out);
+                    }
+                }
+                if out.len() > before {
+                    return;
+                }
+            }
+            if let Some(output_val) = map.get("output") {
+                let before = out.len();
+                collect_board_messages_from_value(output_val, depth + 1, out);
+                if out.len() > before {
+                    return;
+                }
+            }
+
+            if let Some(msg) = parse_board_message_object(map, true) {
+                out.push(msg);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_board_messages(response: Option<&Value>) -> Vec<(Option<u64>, String, String)> {
-    let Some(obj) = parse_response_obj(response) else {
-        return Vec::new();
-    };
-    let Some(items) = obj.get("messages").and_then(|v| v.as_array()) else {
+    let Some(resp) = response else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in items {
-        let Some(m) = item.as_object() else {
-            continue;
-        };
-        let seq = m.get("seq").and_then(|v| v.as_u64());
-        let agent = ["agent", "from", "sender", "author"]
-            .iter()
-            .find_map(|k| m.get(*k).and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .trim();
-        let text = ["text", "message", "body", "content"]
-            .iter()
-            .find_map(|k| m.get(*k).and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .trim();
-        if text.is_empty() {
-            continue;
-        }
-        out.push((seq, truncate_chars(agent, MAX_NAME_CHARS), text.to_string()));
-    }
+    collect_board_messages_from_value(resp, 0, &mut out);
     out
+}
+
+/// Extract the target worker name when `tool_name` normalizes to `"swarm"` and `args.action == "kill"`.
+pub fn detect_swarm_kill_target(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    if normalize_tool_name(tool_name) != "swarm" {
+        return None;
+    }
+    let args_val = args?;
+    let action = args_val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)?;
+    if !action.eq_ignore_ascii_case("kill") {
+        return None;
+    }
+    let name = args_val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(truncate_chars(name, MAX_NAME_CHARS))
+}
+
+/// Return the matching worker if `name` refers to a non-helper isolated (`share`/`branch`)
+/// worker that has not yet landed and is done, was previously done, or has recorded commit refs.
+pub fn find_unlanded_worker_for_kill<'a>(
+    tracking: &'a SwarmTracking,
+    name: &str,
+) -> Option<&'a SwarmWorker> {
+    let target = name.trim();
+    if target.is_empty() || is_helper_worker_name(target) {
+        return None;
+    }
+    tracking.workers.iter().find(|w| {
+        w.name == target
+            && !is_helper_worker_name(&w.name)
+            && is_isolated_workspace(&w.workspace)
+            && !w.landed
+            && (w.status == "done" || w.was_done || !w.commit_refs.is_empty())
+    })
 }
 
 /// Detect a swarm, board, delegate, or git-landing event from a completed tool call.
@@ -2067,7 +2264,7 @@ pub fn detect_swarm_tool_call(
                 messages: vec![(None, "coordinator".to_string(), text.to_string())],
             })
         }
-        "read_board" => {
+        "read_board" | "swarm_wait" => {
             let messages = parse_board_messages(response);
             if messages.is_empty() {
                 None
@@ -4047,5 +4244,384 @@ Run git diff src/pr.rs
             Some("/repo/main"),
         );
         assert!(tracking.unlanded_done_workers().is_empty());
+    }
+
+    #[test]
+    fn swarm_wait_all_payload_shapes_update_done_refs_and_verdict() {
+        assert!(SWARM_TOOL_NAMES.contains(&"swarm_wait"));
+
+        let mut tracking = SwarmTracking::default();
+        for (name, ws, brief) in [
+            ("w-core", "share", "Own src/swarm.rs"),
+            ("w-pr", "branch", "Own src/pr.rs"),
+            ("w-cli", "share", "Own src/cli.rs"),
+            ("verifier", "inherit", "Read-only verifier"),
+        ] {
+            let add_ev = detect_swarm_tool_call(
+                "swarm",
+                Some(&json!({"action": "add", "name": name, "workspace": ws, "brief": brief})),
+                None,
+                false,
+            )
+            .unwrap();
+            apply_swarm_event(&mut tracking, add_ev);
+        }
+
+        // 1. {"messages": [...]}
+        let ev1 = detect_swarm_tool_call(
+            "swarm_wait",
+            Some(&json!({"since": 0})),
+            Some(&json!({
+                "messages": [
+                    {"seq": 1, "agent": "w-core", "text": "@coordinator [done] a1b2c3d landed core"}
+                ]
+            })),
+            false,
+        )
+        .expect("messages payload");
+        apply_swarm_event(&mut tracking, ev1);
+        let core = tracking.workers.iter().find(|w| w.name == "w-core").unwrap();
+        assert_eq!(core.status, "done");
+        assert!(core.was_done);
+        assert_eq!(core.commit_refs, vec!["a1b2c3d".to_string()]);
+
+        // 2. {"events": [...]} with from + message
+        let ev2 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!({
+                "events": [
+                    {"seq": 2, "from": "w-pr", "message": "@coordinator [done] `def4567` pr done"}
+                ]
+            })),
+            false,
+        )
+        .expect("events payload");
+        apply_swarm_event(&mut tracking, ev2);
+        let pr_w = tracking.workers.iter().find(|w| w.name == "w-pr").unwrap();
+        assert_eq!(pr_w.status, "done");
+        assert_eq!(pr_w.commit_refs, vec!["def4567".to_string()]);
+
+        // 3. {"posts": [...]} inside structuredContent with sender + body
+        let ev3 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!({
+                "structuredContent": {
+                    "posts": [
+                        {"seq": 3, "sender": "verifier", "body": "@coordinator VERDICT: FAIL found issue"}
+                    ]
+                }
+            })),
+            false,
+        )
+        .expect("posts in structuredContent payload");
+        apply_swarm_event(&mut tracking, ev3);
+        assert!(tracking.verifier_failed);
+        assert!(!tracking.verifier_passed);
+
+        // 4. Top-level JSON array [...]
+        let ev4 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!([
+                {"seq": 4, "agent": "w-cli", "text": "@coordinator [done] swarm-w-cli-99aabbcc done"}
+            ])),
+            false,
+        )
+        .expect("top-level array payload");
+        apply_swarm_event(&mut tracking, ev4);
+        let cli_w = tracking.workers.iter().find(|w| w.name == "w-cli").unwrap();
+        assert_eq!(cli_w.status, "done");
+        assert_eq!(cli_w.commit_refs, vec!["swarm-w-cli-99aabbcc".to_string()]);
+
+        // 5. Stringified JSON array inside MCP content[i].text
+        let arr_str = serde_json::to_string(&json!([
+            {"seq": 5, "agent": "verifier", "text": "@coordinator VERDICT: PASS all checks green"}
+        ]))
+        .unwrap();
+        let ev5 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!({
+                "content": [{"type": "text", "text": arr_str}]
+            })),
+            false,
+        )
+        .expect("MCP content[i].text stringified array payload");
+        apply_swarm_event(&mut tracking, ev5);
+        assert!(tracking.verifier_passed);
+        assert!(!tracking.verifier_failed);
+
+        // 6. Stringified single message object inside output
+        let single_str = serde_json::to_string(&json!({
+            "seq": 6,
+            "sender": "verifier",
+            "body": "VERDICT: FAIL regression detected"
+        }))
+        .unwrap();
+        let ev6 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!({"output": single_str})),
+            false,
+        )
+        .expect("stringified single message in output");
+        apply_swarm_event(&mut tracking, ev6);
+        assert!(tracking.verifier_failed);
+        assert!(!tracking.verifier_passed);
+
+        // 7. Direct single message object with agent/from/sender + text/message/body
+        let ev7 = detect_swarm_tool_call(
+            "swarm_wait",
+            None,
+            Some(&json!({
+                "seq": 7,
+                "from": "verifier",
+                "message": "VERDICT: PASS fixed"
+            })),
+            false,
+        )
+        .expect("direct single message object");
+        apply_swarm_event(&mut tracking, ev7);
+        assert!(tracking.verifier_passed);
+        assert!(!tracking.verifier_failed);
+
+        // 8. Arbitrary object without agent/from/sender/author must NOT produce a board message.
+        assert_eq!(
+            detect_swarm_tool_call(
+                "swarm_wait",
+                None,
+                Some(&json!({"text": "VERDICT: FAIL"})),
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn git_rebase_landing_flags_continue_rejects_and_applies() {
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "git rebase a1b2c3d"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["a1b2c3d".into()],
+                is_continue: false,
+            })
+        );
+
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({
+                    "CommandLine": "git -C /repo/main rebase -i --autostash --rebase-merges --onto origin/main -X theirs -m swarm-core-1234abcd"
+                })),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: Some("/repo/main".into()),
+                refs: vec!["swarm-core-1234abcd".into()],
+                is_continue: false,
+            })
+        );
+
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({
+                    "CommandLine": "git rebase --onto=main -x \"cargo test\" --strategy ort swarm-pr"
+                })),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["swarm-pr".into()],
+                is_continue: false,
+            })
+        );
+
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "git rebase --continue"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec![],
+                is_continue: true,
+            })
+        );
+
+        for rejected in [
+            "git rebase",
+            "git rebase --abort",
+            "git rebase --skip",
+            "git rebase --quit",
+            "git rebase --help",
+            "git rebase -h",
+            "git rebase --show-current-patch",
+            "git rebase --edit-todo",
+        ] {
+            assert_eq!(
+                detect_swarm_tool_call(
+                    "run_command",
+                    Some(&json!({"CommandLine": rejected})),
+                    None,
+                    false,
+                ),
+                None,
+                "expected None for {}",
+                rejected
+            );
+        }
+
+        // End-to-end landing clears unlanded worker via `git rebase <sha>`.
+        let mut tracking = SwarmTracking::default();
+        apply_swarm_event(
+            &mut tracking,
+            SwarmToolEvent::WorkersAdded {
+                workers: vec![SwarmWorker {
+                    name: "core".into(),
+                    workspace: "share".into(),
+                    status: "done".into(),
+                    was_done: true,
+                    commit_refs: vec!["a1b2c3d".into()],
+                    ..Default::default()
+                }],
+            },
+        );
+        assert_eq!(tracking.unlanded_done_workers().len(), 1);
+        let ev = detect_swarm_tool_call(
+            "run_command",
+            Some(&json!({"CommandLine": "git rebase --autostash a1b2c3d"})),
+            None,
+            false,
+        )
+        .unwrap();
+        apply_swarm_event(&mut tracking, ev);
+        assert!(tracking.unlanded_done_workers().is_empty());
+    }
+
+    #[test]
+    fn find_unlanded_worker_for_kill_and_detect_swarm_kill_target_rules() {
+        let mut tracking = SwarmTracking::default();
+        tracking.workers = vec![
+            SwarmWorker {
+                name: "w-done".into(),
+                workspace: "share".into(),
+                status: "done".into(),
+                was_done: true,
+                landed: false,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "w-was-done".into(),
+                workspace: "branch".into(),
+                status: "active".into(),
+                was_done: true,
+                landed: false,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "w-commits".into(),
+                workspace: "share".into(),
+                status: "active".into(),
+                was_done: false,
+                commit_refs: vec!["deadbee".into()],
+                landed: false,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "w-landed".into(),
+                workspace: "share".into(),
+                status: "done".into(),
+                was_done: true,
+                landed: true,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "w-active-clean".into(),
+                workspace: "share".into(),
+                status: "active".into(),
+                was_done: false,
+                landed: false,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "w-inherit".into(),
+                workspace: "inherit".into(),
+                status: "done".into(),
+                was_done: true,
+                landed: false,
+                ..Default::default()
+            },
+            SwarmWorker {
+                name: "monitor".into(),
+                workspace: "share".into(),
+                status: "done".into(),
+                was_done: true,
+                landed: false,
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            find_unlanded_worker_for_kill(&tracking, " w-done ").map(|w| w.name.as_str()),
+            Some("w-done")
+        );
+        assert_eq!(
+            find_unlanded_worker_for_kill(&tracking, "w-was-done").map(|w| w.name.as_str()),
+            Some("w-was-done")
+        );
+        assert_eq!(
+            find_unlanded_worker_for_kill(&tracking, "w-commits").map(|w| w.name.as_str()),
+            Some("w-commits")
+        );
+        assert!(find_unlanded_worker_for_kill(&tracking, "w-landed").is_none());
+        assert!(find_unlanded_worker_for_kill(&tracking, "w-active-clean").is_none());
+        assert!(find_unlanded_worker_for_kill(&tracking, "w-inherit").is_none());
+        assert!(find_unlanded_worker_for_kill(&tracking, "monitor").is_none());
+        assert!(find_unlanded_worker_for_kill(&tracking, "unknown").is_none());
+        assert!(find_unlanded_worker_for_kill(&tracking, "   ").is_none());
+
+        assert_eq!(
+            detect_swarm_kill_target(
+                "swarm",
+                Some(&json!({"action": "kill", "name": " w-done "}))
+            ),
+            Some("w-done".to_string())
+        );
+        assert_eq!(
+            detect_swarm_kill_target(
+                "CORTEX_STEP_TYPE_SWARM",
+                Some(&json!({"action": "KILL", "name": "w-commits"}))
+            ),
+            Some("w-commits".to_string())
+        );
+        assert_eq!(
+            detect_swarm_kill_target("swarm", Some(&json!({"action": "add", "name": "w-done"}))),
+            None
+        );
+        assert_eq!(
+            detect_swarm_kill_target("swarm", Some(&json!({"action": "kill", "name": "   "}))),
+            None
+        );
+        assert_eq!(detect_swarm_kill_target("swarm", None), None);
+        assert_eq!(
+            detect_swarm_kill_target(
+                "run_command",
+                Some(&json!({"action": "kill", "name": "w-done"}))
+            ),
+            None
+        );
     }
 }

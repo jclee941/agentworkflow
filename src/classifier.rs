@@ -232,6 +232,25 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "점검및개선",
         "실측및개선",
         "상류수정",
+        "착수",
+        "리빌드",
+        "정리",
+        "이식",
+        "선별이식",
+        "반영",
+        "처리",
+        "무조건해",
+        "너가해",
+        "헤결",
+        "제거",
+        "교체",
+        "전환",
+        "보강",
+        "정규화",
+        "안정화",
+        "최적화",
+        "업그레이드",
+        "고도화",
     ];
     const EN_PHRASES: &[&str] = &[
         "implement",
@@ -261,7 +280,7 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "open pr",
         "open a pr",
     ];
-    compact == "ㅇㅇ"
+    matches!(compact, "ㅇ" | "ㅇㅇ" | "ㅇㅇㅇ" | "ㄱ" | "ㄱㄱ" | "ㄱㄱㄱ")
         || contains_any_compact(compact, KO_TERMS)
         || contains_any_en(lower, EN_PHRASES)
 }
@@ -286,6 +305,7 @@ fn has_question(trimmed: &str, compact: &str, lower: &str) -> bool {
         "어떻게생겼",
         "어디에있",
         "이거자동",
+        "판단좀",
     ];
     if contains_any_compact(compact, KO_TERMS) {
         return true;
@@ -326,6 +346,10 @@ fn has_ultrawork(compact: &str, lower: &str) -> bool {
         "pr까지",
         "전체구현",
         "본격개발",
+        "싹다",
+        "선별이식",
+        "다처리",
+        "모두다",
     ];
     const EN_PHRASES: &[&str] = &[
         "ulw",
@@ -464,6 +488,15 @@ fn is_diagnostic_question(compact: &str, lower: &str) -> bool {
         "원인이뭐",
         "이유가뭐",
         "어떻게동작",
+        "어떻게돼",
+        "판단좀",
+        "좋을까",
+        "괜찮을까",
+        "필요할까",
+        "필요한가",
+        "맞을까",
+        "맞나",
+        "할까",
     ];
     const KO_EXEC_OVERRIDE: &[&str] = &[
         "확인후수정",
@@ -474,8 +507,14 @@ fn is_diagnostic_question(compact: &str, lower: &str) -> bool {
         "구현해줘",
         "다해",
         "끝까지",
+        "착수",
+        "선별이식",
+        "무조건해",
+        "다ㄱㄱ",
     ];
-    if contains_any_compact(compact, KO_DIAGNOSTIC)
+    if (contains_any_compact(compact, KO_DIAGNOSTIC)
+        || (compact.contains("왜")
+            && (compact.contains("안됨") || compact.contains("안돼") || compact.contains("안되"))))
         && !contains_any_compact(compact, KO_EXEC_OVERRIDE)
     {
         return true;
@@ -791,11 +830,46 @@ pub fn extract_effective_user_prompt(raw: &str) -> String {
     }
 }
 
+/// Detect a nested sub-agent role prompt starting with `"act as the <role> sub-agent"`
+/// (or `"act as a <role> sub-agent"`, case-insensitive).
+pub fn detect_nested_subagent_role(text: &str) -> Option<&'static str> {
+    let lower = text.trim_start().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("act as the ")
+        .or_else(|| lower.strip_prefix("act as a "))?;
+    let rest = rest.trim_start();
+    let role_end = rest.find(char::is_whitespace)?;
+    let role_tok = &rest[..role_end];
+    let after_role = rest[role_end..].trim_start();
+    let after_sub = after_role
+        .strip_prefix("sub-agent")
+        .or_else(|| after_role.strip_prefix("subagent"))?;
+    if let Some(next_ch) = after_sub.chars().next() {
+        if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
+            return None;
+        }
+    }
+    match role_tok {
+        "review" | "reviewer" => Some("review"),
+        "research" | "researcher" => Some("research"),
+        "design" | "designer" => Some("design"),
+        "implementation" | "implementer" => Some("implementation"),
+        "test" | "tester" | "testing" => Some("test"),
+        "general" => Some("general"),
+        _ => None,
+    }
+}
+
 /// Classify an already-extracted effective user prompt (no wrapper stripping).
 pub(crate) fn classify_effective_prompt(effective: &str) -> Classification {
     let trimmed = effective.trim();
     if trimmed.is_empty() {
         return read_only_result(vec!["empty".to_string()], 1.0);
+    }
+
+    let nested_role = detect_nested_subagent_role(trimmed);
+    if matches!(nested_role, Some("review" | "research" | "design")) {
+        return read_only_result(vec!["nested_readonly_subagent".to_string()], 0.98);
     }
 
     let normalized = normalize_quotes(trimmed);
@@ -806,6 +880,20 @@ pub(crate) fn classify_effective_prompt(effective: &str) -> Classification {
     if has_explicit_read_only(&compact, &lower) {
         signals.push("explicit_read_only".to_string());
         return read_only_result(signals, 0.96);
+    }
+
+    if let Some(role) = nested_role {
+        return Classification {
+            intent: "single".to_string(),
+            category: classify_category(&compact, &lower, false, false, false, 1).to_string(),
+            read_only: false,
+            should_swarm: false,
+            should_boulder: false,
+            ultrawork: false,
+            estimated_slices: 1,
+            signals: vec![format!("nested_subagent:{}", role)],
+            confidence: 0.92,
+        };
     }
 
     let action = has_action(&compact, &lower);
@@ -949,6 +1037,43 @@ pub enum HarnessNotification {
     InterThreadMessage {
         body: String,
     },
+    HarnessNoise {
+        reason: String,
+    },
+    ScheduledTask {
+        body: String,
+    },
+}
+
+fn extract_task_id_from_json_substring(text: &str) -> Option<String> {
+    let mut scan = 0usize;
+    while let Some(rel) = text.get(scan..)?.find('{') {
+        let start = scan + rel;
+        let mut de =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(serde_json::Value::Object(map))) = de.next() {
+            if let Some(id) = map
+                .get("taskId")
+                .or_else(|| map.get("task_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().any(|c| c.is_alphanumeric()))
+            {
+                return Some(crate::state::truncate_chars(id, 128));
+            }
+        }
+        scan = start + 1;
+    }
+    None
+}
+
+fn normalize_delegate_status_word(word: &str) -> Option<&'static str> {
+    match word {
+        "completed" | "finished" => Some("completed"),
+        "failed" | "error" => Some("failed"),
+        "cancelled" | "canceled" => Some("cancelled"),
+        _ => None,
+    }
 }
 
 fn parse_leading_positive_u64(s: &str) -> Option<u64> {
@@ -1057,25 +1182,65 @@ pub fn detect_harness_notification(effective_prompt: &str) -> Option<HarnessNoti
         return Some(HarnessNotification::SessionResume);
     }
 
+    if first_line.starts_with("Predict the human user's next message") {
+        return Some(HarnessNotification::HarnessNoise {
+            reason: "predict_next_message".to_string(),
+        });
+    }
+
+    if first_line.starts_with("Read the message with t3_thread_read")
+        || (trimmed.contains("Read the message with t3_thread_read")
+            && (trimmed.contains('{') || trimmed.starts_with("[T3 Code:")))
+    {
+        return Some(HarnessNotification::HarnessNoise {
+            reason: "t3_thread_read".to_string(),
+        });
+    }
+
+    if trimmed.starts_with("[T3 Code: scheduled task ") {
+        return match extract_inter_thread_body(trimmed) {
+            Some(body) => Some(HarnessNotification::ScheduledTask { body }),
+            None => Some(HarnessNotification::HarnessNoise {
+                reason: "empty_scheduled_task".to_string(),
+            }),
+        };
+    }
+
     if let Some(rest) = trimmed.strip_prefix("Delegated task ") {
         let rest_trimmed = rest.trim_start();
-        let (raw_id, after_id) = match rest_trimmed.find(char::is_whitespace) {
+        let (first_tok, after_first) = match rest_trimmed.find(char::is_whitespace) {
             Some(idx) => (&rest_trimmed[..idx], rest_trimmed[idx..].trim()),
-            None => return None,
+            None => (rest_trimmed, ""),
         };
-        let task_id = raw_id.trim_end_matches([':', ',', '.', ';', '!', '?']);
+        let clean_first = first_tok.trim_end_matches([':', ',', '.', ';', '!', '?']);
+        let first_lower = clean_first.to_ascii_lowercase();
+        if let Some(status) = normalize_delegate_status_word(&first_lower) {
+            if let Some(task_id) = extract_task_id_from_json_substring(trimmed) {
+                return Some(HarnessNotification::DelegatedTaskUpdate {
+                    task_id,
+                    status: status.to_string(),
+                });
+            }
+            if after_first.to_ascii_lowercase().contains("task_status") {
+                return Some(HarnessNotification::DelegatedTaskUpdate {
+                    task_id: String::new(),
+                    status: status.to_string(),
+                });
+            }
+            return None;
+        }
+
+        if after_first.is_empty() {
+            return None;
+        }
+        let task_id = clean_first;
         if task_id.is_empty() || !task_id.chars().any(|c| c.is_alphanumeric()) {
             return None;
         }
-        let status_line = after_id.lines().next().unwrap_or("").to_ascii_lowercase();
+        let status_line = after_first.lines().next().unwrap_or("").to_ascii_lowercase();
         let status = status_line
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .find_map(|word| match word {
-                "completed" | "finished" => Some("completed"),
-                "failed" | "error" => Some("failed"),
-                "cancelled" | "canceled" => Some("cancelled"),
-                _ => None,
-            })?;
+            .find_map(normalize_delegate_status_word)?;
         return Some(HarnessNotification::DelegatedTaskUpdate {
             task_id: task_id.to_string(),
             status: status.to_string(),
@@ -1596,5 +1761,147 @@ mod tests {
                 normal
             );
         }
+    }
+
+    #[test]
+    fn detect_new_harness_notifications_noise_scheduled_and_task_status_json() {
+        assert_eq!(
+            detect_harness_notification(
+                r#"Delegated task finished. Read the result with task_status {"taskId":"abc-123"}"#
+            ),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "abc-123".to_string(),
+                status: "completed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                r#"Delegated task failed. Read the result with task_status {"taskId": "job-9"}"#
+            ),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "job-9".to_string(),
+                status: "failed".to_string(),
+            })
+        );
+        assert_eq!(
+            detect_harness_notification(
+                r#"Delegated task cancelled. Read the result with task_status {"taskId":"job-10"}"#
+            ),
+            Some(HarnessNotification::DelegatedTaskUpdate {
+                task_id: "job-10".to_string(),
+                status: "cancelled".to_string(),
+            })
+        );
+
+        assert!(matches!(
+            detect_harness_notification("Predict the human user's next message based on history."),
+            Some(HarnessNotification::HarnessNoise { .. })
+        ));
+        assert!(matches!(
+            detect_harness_notification(
+                r#"Read the message with t3_thread_read {"threadId":"t1"}"#
+            ),
+            Some(HarnessNotification::HarnessNoise { .. })
+        ));
+
+        assert_eq!(
+            detect_harness_notification(
+                "[T3 Code: scheduled task \"nightly-audit\"]\n\nCheck open PRs and report."
+            ),
+            Some(HarnessNotification::ScheduledTask {
+                body: "Check open PRs and report.".to_string(),
+            })
+        );
+        assert!(matches!(
+            detect_harness_notification("[T3 Code: scheduled task \"empty\"]\n   "),
+            Some(HarnessNotification::HarnessNoise { .. })
+        ));
+    }
+
+    #[test]
+    fn nested_subagent_role_and_expanded_korean_shorthands() {
+        assert_eq!(
+            detect_nested_subagent_role("Act as the review sub-agent for PR #12."),
+            Some("review")
+        );
+        assert_eq!(
+            detect_nested_subagent_role("  act as a research sub-agent and inspect src/a.rs"),
+            Some("research")
+        );
+        assert_eq!(
+            detect_nested_subagent_role("Act as the design sub-agent."),
+            Some("design")
+        );
+        assert_eq!(
+            detect_nested_subagent_role(
+                "Act as the implementation sub-agent. Edit src/a.rs and src/b.rs."
+            ),
+            Some("implementation")
+        );
+        assert_eq!(
+            detect_nested_subagent_role("Act as a test sub-agent for module X"),
+            Some("test")
+        );
+        assert_eq!(
+            detect_nested_subagent_role("Act as a general sub-agent."),
+            Some("general")
+        );
+        assert_eq!(
+            detect_nested_subagent_role("Please act as the review sub-agent"),
+            None
+        );
+
+        // Read-only nested sub-agents stay read_only even with action words & multiple paths
+        for ro_prompt in [
+            "Act as the review sub-agent. Implement checks across src/a.rs and src/b.rs.",
+            "Act as a research sub-agent. Update findings for src/a.rs and src/b.rs.",
+            "Act as the design sub-agent. Create architecture across frontend and backend.",
+        ] {
+            let cls = classify_prompt(ro_prompt);
+            assert!(cls.read_only, "prompt: {}", ro_prompt);
+            assert_eq!(cls.intent, "read_only");
+            assert!(cls.signals.contains(&"nested_readonly_subagent".to_string()));
+        }
+
+        // Write nested sub-agents are forced to single (no swarm / boulder / ultrawork)
+        let impl_cls = classify_prompt(
+            "Act as the implementation sub-agent. ulw update frontend and backend in src/a.rs and src/b.rs",
+        );
+        assert!(!impl_cls.read_only);
+        assert_eq!(impl_cls.intent, "single");
+        assert!(!impl_cls.should_swarm);
+        assert!(!impl_cls.should_boulder);
+        assert!(!impl_cls.ultrawork);
+        assert_eq!(impl_cls.estimated_slices, 1);
+
+        // Expanded Korean shorthands and action terms
+        for action_prompt in [
+            "ㅇ",
+            "ㅇㅇ",
+            "ㅇㅇㅇ",
+            "ㄱ",
+            "ㄱㄱ",
+            "ㄱㄱㄱ",
+            "착수해",
+            "리빌드",
+            "안정화",
+            "최적화",
+            "보강",
+        ] {
+            let cls = classify_prompt(action_prompt);
+            assert!(!cls.read_only, "expected action for: {}", action_prompt);
+        }
+
+        // Expanded Korean ultrawork terms
+        for ulw_prompt in ["싹다 처리해줘", "선별이식 해줘", "다처리해", "모두다 반영해"] {
+            let cls = classify_prompt(ulw_prompt);
+            assert!(cls.ultrawork, "expected ultrawork for: {}", ulw_prompt);
+            assert_eq!(cls.intent, "ultrawork");
+        }
+
+        // Evaluation question with 판단좀 stays read_only
+        let eval_q = classify_prompt("이거포크해서반입하면좋을까 판단좀");
+        assert!(eval_q.read_only);
+        assert_eq!(eval_q.intent, "read_only");
     }
 }

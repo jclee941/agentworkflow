@@ -5,7 +5,13 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::codex::{is_valid_codex_event, run_codex_hook_from_stdio};
-use crate::config::load_project_config;
+use crate::config::{
+    load_project_config, load_project_config_with_global_path, resolve_global_config_path,
+    save_global_config_override, ConfigOverride,
+};
+use crate::context::{
+    detect_git_head_info, detect_repo_verify_hints, format_workspace_context_hint,
+};
 use crate::dup::{
     audit_repo_work_duplicates, check_duplicates_against_snapshot, fetch_repo_work_snapshot_via_gh,
     DuplicateCandidate, DuplicateKind, DuplicatePair, DuplicateQuery, GithubWorkCacheStore,
@@ -82,7 +88,7 @@ fn match_flag(tok: &str, args: &[String], i: &mut usize, names: &[&str]) -> Resu
 pub fn is_valid_hook_event(event: &str) -> bool {
     matches!(
         event.trim().to_ascii_lowercase().as_str(),
-        "sessionstart" | "preinvocation" | "postinvocation" | "posttooluse" | "stop"
+        "sessionstart" | "preinvocation" | "postinvocation" | "pretooluse" | "posttooluse" | "stop"
     )
 }
 
@@ -122,6 +128,9 @@ fn print_usage() {
            routing  refresh [--from-capabilities FILE|-] [--opencode-bin PATH] [--json]\n  \
            routing  set [--mode hybrid|gemini|deepseek] [--deepseek true|false] [--deepseek-driver NAME] [--deepseek-instance ID] [--deepseek-deep MODEL] [--deepseek-fast MODEL] [--gemini-verifier MODEL] [--clear-pins] [--config PATH]\n  \
            routing  clear-cache\n  \
+           config   status [--cwd DIR] [--config PATH] [--json]\n  \
+           config   set [--require-peer-review true|false] [--require-pr-merged true|false] [--require-issue-link true|false] [--require-swarm-verifier true|false] [--require-milestone auto|true|false] [--require-no-duplicates auto|true|false] [--pre-tool-guards true|false] [--inject-workspace-context true|false] [--auto-promote-on-edit true|false] [--check-comment-slop true|false] [--disable-quality-guard true|false] [--max-continuations N] [--context-rot-steps N] [--context-rot-bytes N] [--clear] [--config PATH]\n  \
+           context  [--cwd DIR] [-c ID] [--json]\n  \
            pr       status -c ID [--json]\n  \
            pr       set -c ID [--url URL] [--state OPEN|MERGED|CLOSED] [--auto-merge true|false] [--milestone VALUE]\n  \
            pr       review -c ID --provider NAME --status none|pending|approved|changes_requested [--model MODEL]\n  \
@@ -259,10 +268,16 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
         let pending = state.checklist.iter().filter(|item| !item.done).count();
         println!("State dir: {}", store.state_dir().display());
         println!("Conversation: {} ({:?})", state.conversation_id, status);
+        let phase = if !state.phase.trim().is_empty() {
+            state.phase.as_str()
+        } else {
+            state.compute_phase()
+        };
         println!(
             "Active: {} | Paused: {} | Mode: {} | Continuation: {}/{}",
             state.active, state.paused, state.mode, state.continuation_count, state.max_continuations
         );
+        println!("Phase: {}", phase);
         if !state.goal.is_empty() {
             println!("Goal: {}", state.goal);
         }
@@ -273,6 +288,16 @@ fn cmd_status(args: &[String], state_dir: Option<&Path>) -> i32 {
             state.checklist.len(),
             state.last_verification_ok
         );
+        if !state.plan_steps.is_empty() {
+            let steps_done = state.plan_steps.iter().filter(|item| item.done).count();
+            println!("Plan steps: {}/{}", steps_done, state.plan_steps.len());
+        }
+        if state.dynamic_promoted {
+            println!("Dynamic promoted: true");
+        }
+        if !state.compound_notes.is_empty() {
+            println!("Compound notes: {}", state.compound_notes.len());
+        }
         if !state.plan_file.trim().is_empty() {
             println!("Plan: {}", state.plan_file);
         }
@@ -1267,7 +1292,7 @@ fn cmd_hook(args: &[String], state_dir: Option<&Path>) -> i32 {
             if is_codex {
                 "SessionStart|UserPromptSubmit|PostToolUse|Stop"
             } else {
-                "SessionStart|PreInvocation|PostInvocation|PostToolUse|Stop"
+                "SessionStart|PreInvocation|PostInvocation|PreToolUse|PostToolUse|Stop"
             }
         );
         return 2;
@@ -1284,7 +1309,7 @@ fn cmd_hook(args: &[String], state_dir: Option<&Path>) -> i32 {
     } else {
         if !is_valid_hook_event(ev) {
             eprintln!(
-                "Error: invalid hook event '{}' (expected SessionStart|PreInvocation|PostInvocation|PostToolUse|Stop)",
+                "Error: invalid hook event '{}' (expected SessionStart|PreInvocation|PostInvocation|PreToolUse|PostToolUse|Stop)",
                 ev
             );
             return 2;
@@ -5206,6 +5231,552 @@ fn cmd_routing_clear_cache(args: &[String], state_dir: Option<&Path>) -> i32 {
     }
 }
 
+fn parse_bool_arg(raw: &str, flag: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("Invalid {}: {} (expected true|false)", flag, raw)),
+    }
+}
+
+fn parse_tri_bool_arg(raw: &str, flag: &str) -> Result<Option<bool>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(format!(
+            "Invalid {}: {} (expected auto|true|false)",
+            flag, raw
+        )),
+    }
+}
+
+fn format_tri_bool(val: Option<bool>) -> &'static str {
+    match val {
+        None => "auto",
+        Some(true) => "true",
+        Some(false) => "false",
+    }
+}
+
+fn cmd_config(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("config requires subcommand: status | set");
+        return 2;
+    }
+    match args[0].as_str() {
+        "status" => cmd_config_status(&args[1..]),
+        "set" => cmd_config_set(&args[1..]),
+        other => {
+            eprintln!("Unknown config subcommand: {} (expected status|set)", other);
+            2
+        }
+    }
+}
+
+fn cmd_config_status(args: &[String]) -> i32 {
+    let mut cwd: Option<String> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--cwd"]) {
+                Ok(Some(v)) => {
+                    cwd = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--config"]) {
+                    Ok(Some(v)) => {
+                        config_path = Some(PathBuf::from(v));
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for config status: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let global_path = config_path.unwrap_or_else(resolve_global_config_path);
+    let global_exists = global_path.is_file();
+    let cwd_str = current_dir_fallback(cwd);
+    let cfg = load_project_config_with_global_path(&[], Some(&cwd_str), Some(&global_path));
+    let req_ms = format_tri_bool(cfg.require_milestone);
+    let req_dup = format_tri_bool(cfg.require_no_duplicates);
+    let eff_rot_steps = cfg.effective_context_rot_steps();
+    let eff_rot_bytes = cfg.effective_context_rot_bytes();
+
+    if as_json {
+        let out = json!({
+            "global_config_path": global_path.to_string_lossy(),
+            "global_config_exists": global_exists,
+            "cwd": cwd_str,
+            "effective": {
+                "pre_tool_guards": cfg.pre_tool_guards,
+                "inject_workspace_context": cfg.inject_workspace_context,
+                "auto_promote_on_edit": cfg.auto_promote_on_edit,
+                "require_peer_review": cfg.require_peer_review,
+                "require_pr_merged": cfg.require_pr_merged,
+                "require_issue_link": cfg.require_issue_link,
+                "require_swarm_verifier": cfg.require_swarm_verifier,
+                "require_milestone": req_ms,
+                "require_no_duplicates": req_dup,
+                "max_continuations": cfg.max_continuations,
+                "context_rot_step_threshold": cfg.context_rot_step_threshold,
+                "effective_context_rot_steps": eff_rot_steps,
+                "context_rot_bytes_threshold": cfg.context_rot_bytes_threshold,
+                "effective_context_rot_bytes": eff_rot_bytes,
+                "check_comment_slop": cfg.check_comment_slop,
+                "disable_quality_guard": cfg.disable_quality_guard,
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!(
+        "Global config: {} (exists={})",
+        global_path.display(),
+        global_exists
+    );
+    println!("Cwd: {}", cwd_str);
+    println!(
+        "Guards: pre_tool_guards={} inject_workspace_context={} auto_promote_on_edit={}",
+        cfg.pre_tool_guards, cfg.inject_workspace_context, cfg.auto_promote_on_edit
+    );
+    println!(
+        "Gates: require_peer_review={} require_pr_merged={} require_issue_link={} require_swarm_verifier={}",
+        cfg.require_peer_review,
+        cfg.require_pr_merged,
+        cfg.require_issue_link,
+        cfg.require_swarm_verifier
+    );
+    println!(
+        "GitHub: require_milestone={} require_no_duplicates={}",
+        req_ms, req_dup
+    );
+    println!(
+        "Limits: max_continuations={} context_rot_step_threshold={} context_rot_bytes_threshold={}",
+        cfg.max_continuations.unwrap_or(DEFAULT_MAX_CONTINUATIONS),
+        eff_rot_steps
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "disabled".to_string()),
+        eff_rot_bytes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "disabled".to_string()),
+    );
+    println!(
+        "Quality: check_comment_slop={} disable_quality_guard={}",
+        cfg.check_comment_slop, cfg.disable_quality_guard
+    );
+    0
+}
+
+fn cmd_config_set(args: &[String]) -> i32 {
+    let mut require_peer_review: Option<bool> = None;
+    let mut require_pr_merged: Option<bool> = None;
+    let mut require_issue_link: Option<bool> = None;
+    let mut require_swarm_verifier: Option<bool> = None;
+    let mut require_milestone: Option<Option<bool>> = None;
+    let mut require_no_duplicates: Option<Option<bool>> = None;
+    let mut pre_tool_guards: Option<bool> = None;
+    let mut inject_workspace_context: Option<bool> = None;
+    let mut auto_promote_on_edit: Option<bool> = None;
+    let mut check_comment_slop: Option<bool> = None;
+    let mut disable_quality_guard: Option<bool> = None;
+    let mut max_continuations: Option<usize> = None;
+    let mut context_rot_steps: Option<usize> = None;
+    let mut context_rot_bytes: Option<u64> = None;
+    let mut clear = false;
+    let mut config_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--clear" {
+            clear = true;
+            i += 1;
+            continue;
+        }
+        let mut handled = false;
+        macro_rules! opt_bool {
+            ($flag:literal, $slot:expr) => {
+                if !handled {
+                    match match_flag(tok, args, &mut i, &[$flag]) {
+                        Ok(Some(v)) => match parse_bool_arg(&v, $flag) {
+                            Ok(b) => {
+                                $slot = Some(b);
+                                handled = true;
+                            }
+                            Err(err) => {
+                                eprintln!("{}", err);
+                                return 2;
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                }
+            };
+        }
+        macro_rules! opt_tri_bool {
+            ($flag:literal, $slot:expr) => {
+                if !handled {
+                    match match_flag(tok, args, &mut i, &[$flag]) {
+                        Ok(Some(v)) => match parse_tri_bool_arg(&v, $flag) {
+                            Ok(tb) => {
+                                $slot = Some(tb);
+                                handled = true;
+                            }
+                            Err(err) => {
+                                eprintln!("{}", err);
+                                return 2;
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                    }
+                }
+            };
+        }
+
+        opt_bool!("--require-peer-review", require_peer_review);
+        opt_bool!("--require-pr-merged", require_pr_merged);
+        opt_bool!("--require-issue-link", require_issue_link);
+        opt_bool!("--require-swarm-verifier", require_swarm_verifier);
+        opt_tri_bool!("--require-milestone", require_milestone);
+        opt_tri_bool!("--require-no-duplicates", require_no_duplicates);
+        opt_bool!("--pre-tool-guards", pre_tool_guards);
+        opt_bool!("--inject-workspace-context", inject_workspace_context);
+        opt_bool!("--auto-promote-on-edit", auto_promote_on_edit);
+        opt_bool!("--check-comment-slop", check_comment_slop);
+        opt_bool!("--disable-quality-guard", disable_quality_guard);
+
+        if !handled {
+            match match_flag(tok, args, &mut i, &["--max-continuations"]) {
+                Ok(Some(v)) => match v.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => {
+                        max_continuations = Some(n);
+                        handled = true;
+                    }
+                    _ => {
+                        eprintln!(
+                            "Invalid --max-continuations: {} (expected integer >= 1)",
+                            v
+                        );
+                        return 2;
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        if !handled {
+            match match_flag(tok, args, &mut i, &["--context-rot-steps"]) {
+                Ok(Some(v)) => match v.trim().parse::<usize>() {
+                    Ok(n) => {
+                        context_rot_steps = Some(n);
+                        handled = true;
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "Invalid --context-rot-steps: {} (expected integer >= 0; 0 disables)",
+                            v
+                        );
+                        return 2;
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        if !handled {
+            match match_flag(tok, args, &mut i, &["--context-rot-bytes"]) {
+                Ok(Some(v)) => match v.trim().parse::<u64>() {
+                    Ok(n) => {
+                        context_rot_bytes = Some(n);
+                        handled = true;
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "Invalid --context-rot-bytes: {} (expected integer >= 0; 0 disables)",
+                            v
+                        );
+                        return 2;
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+        if !handled {
+            match match_flag(tok, args, &mut i, &["--config"]) {
+                Ok(Some(v)) => {
+                    config_path = Some(PathBuf::from(v));
+                    handled = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            }
+        }
+
+        if !handled {
+            eprintln!("Unknown argument for config set: {}", tok);
+            return 2;
+        }
+        i += 1;
+    }
+
+    let has_update = clear
+        || require_peer_review.is_some()
+        || require_pr_merged.is_some()
+        || require_issue_link.is_some()
+        || require_swarm_verifier.is_some()
+        || require_milestone.is_some()
+        || require_no_duplicates.is_some()
+        || pre_tool_guards.is_some()
+        || inject_workspace_context.is_some()
+        || auto_promote_on_edit.is_some()
+        || check_comment_slop.is_some()
+        || disable_quality_guard.is_some()
+        || max_continuations.is_some()
+        || context_rot_steps.is_some()
+        || context_rot_bytes.is_some();
+    if !has_update {
+        eprintln!("config set requires at least one option or --clear");
+        return 2;
+    }
+
+    match save_global_config_override(config_path.as_deref(), |ov| {
+        if clear {
+            *ov = ConfigOverride::default();
+        }
+        if let Some(v) = require_peer_review {
+            ov.require_peer_review = Some(v);
+        }
+        if let Some(v) = require_pr_merged {
+            ov.require_pr_merged = Some(v);
+        }
+        if let Some(v) = require_issue_link {
+            ov.require_issue_link = Some(v);
+        }
+        if let Some(v) = require_swarm_verifier {
+            ov.require_swarm_verifier = Some(v);
+        }
+        if let Some(v) = require_milestone {
+            ov.require_milestone = v;
+        }
+        if let Some(v) = require_no_duplicates {
+            ov.require_no_duplicates = v;
+        }
+        if let Some(v) = pre_tool_guards {
+            ov.pre_tool_guards = Some(v);
+        }
+        if let Some(v) = inject_workspace_context {
+            ov.inject_workspace_context = Some(v);
+        }
+        if let Some(v) = auto_promote_on_edit {
+            ov.auto_promote_on_edit = Some(v);
+        }
+        if let Some(v) = check_comment_slop {
+            ov.check_comment_slop = Some(v);
+        }
+        if let Some(v) = disable_quality_guard {
+            ov.disable_quality_guard = Some(v);
+        }
+        if let Some(v) = max_continuations {
+            ov.max_continuations = Some(v);
+        }
+        if let Some(v) = context_rot_steps {
+            ov.context_rot_step_threshold = Some(v);
+        }
+        if let Some(v) = context_rot_bytes {
+            ov.context_rot_bytes_threshold = Some(v);
+        }
+    }) {
+        Ok((path, ov)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_path": path.to_string_lossy(),
+                    "config": ov,
+                }))
+                .unwrap()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("Error saving global config: {}", err);
+            1
+        }
+    }
+}
+
+fn cmd_context(args: &[String], state_dir: Option<&Path>) -> i32 {
+    let mut cwd: Option<String> = None;
+    let mut cid: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--json" {
+            as_json = true;
+        } else {
+            let matched = match match_flag(tok, args, &mut i, &["--cwd"]) {
+                Ok(Some(v)) => {
+                    cwd = Some(v);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    return 2;
+                }
+            };
+            let matched = if matched {
+                true
+            } else {
+                match match_flag(tok, args, &mut i, &["--conversation-id", "-c"]) {
+                    Ok(Some(v)) => {
+                        if let Err(err) = set_single_cid(&mut cid, v) {
+                            eprintln!("Error: {}", err);
+                            return 2;
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        eprintln!("Error: {}", err);
+                        return 2;
+                    }
+                }
+            };
+            if !matched {
+                eprintln!("Unknown argument for context: {}", tok);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let explicit_cwd = cwd.clone();
+    let cwd_fallback = current_dir_fallback(cwd);
+    let (state_ws, phase, last_failed_cmd) = if let Some(ref id) = cid {
+        let store = BoulderStore::new(state_dir);
+        let (state, _status) = store.load(id);
+        let ph = if !state.phase.trim().is_empty() {
+            state.phase.clone()
+        } else {
+            state.compute_phase().to_string()
+        };
+        let failed = if state.last_verification_ok == Some(false) {
+            state
+                .verifications
+                .iter()
+                .rev()
+                .find(|v| !v.ok && !v.command.trim().is_empty())
+                .map(|v| v.command.clone())
+        } else {
+            None
+        };
+        (state.workspace_paths, ph, failed)
+    } else {
+        (Vec::new(), "explore".to_string(), None)
+    };
+
+    let (ws_slice, eff_cwd): (&[String], &str) = if let Some(ref c) = explicit_cwd {
+        (&[], c.as_str())
+    } else if !state_ws.is_empty() {
+        (state_ws.as_slice(), cwd_fallback.as_str())
+    } else {
+        (&[], cwd_fallback.as_str())
+    };
+
+    let git = detect_git_head_info(ws_slice, Some(eff_cwd));
+    let verify_hints = detect_repo_verify_hints(ws_slice, Some(eff_cwd));
+    let hint = format_workspace_context_hint(
+        ws_slice,
+        Some(eff_cwd),
+        &phase,
+        last_failed_cmd.as_deref(),
+    );
+
+    if as_json {
+        let out = json!({
+            "cwd": eff_cwd,
+            "conversation_id": cid,
+            "git": git,
+            "verify_hints": verify_hints,
+            "phase": phase,
+            "last_failed_cmd": last_failed_cmd,
+            "hint": hint,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return 0;
+    }
+
+    println!("Cwd: {}", eff_cwd);
+    if let Some(ref g) = git {
+        println!(
+            "Git: branch={} worktree={} detached={}",
+            g.branch, g.is_worktree, g.detached
+        );
+    } else {
+        println!("Git: none");
+    }
+    println!(
+        "Verify hints: primary={:?} languages={:?}",
+        verify_hints.primary, verify_hints.languages
+    );
+    println!("Phase: {}", phase);
+    if let Some(ref cmd) = last_failed_cmd {
+        println!("Last failed cmd: {}", cmd);
+    }
+    if let Some(ref h) = hint {
+        println!("{}", h);
+    }
+    0
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         print_usage();
@@ -5257,6 +5828,8 @@ pub fn run(args: &[String]) -> i32 {
         "milestone" => cmd_milestone(sub_args, sd),
         "swarm" => cmd_swarm(sub_args, sd),
         "routing" => cmd_routing(sub_args, sd),
+        "config" => cmd_config(sub_args),
+        "context" => cmd_context(sub_args, sd),
         "pr" => cmd_pr(sub_args, sd),
         "stats" => cmd_stats(sub_args, sd),
         "hook" => cmd_hook(sub_args, sd),
@@ -6691,6 +7264,244 @@ exit 1
             run_args(&sd, &["issue", "ack-dup", "-c", "corrupt", "--number", "9"]),
             1
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn valid_hook_event_includes_pre_tool_use() {
+        assert!(is_valid_hook_event("PreToolUse"));
+        assert!(is_valid_hook_event("pretooluse"));
+        assert!(is_valid_hook_event(" PRETOOLUSE "));
+        assert!(!is_valid_hook_event("UnknownEvent"));
+    }
+
+    #[test]
+    fn config_status_set_and_clear_with_temp_config() {
+        let tmp = make_tmp_dir("config-cli");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        let cfg_path = tmp.join("global-config.json");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let cfg_s = cfg_path.to_string_lossy().into_owned();
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+
+        // Missing subcommand / invalid flags -> exit 2.
+        assert_eq!(run_args(&sd, &["config"]), 2);
+        assert_eq!(run_args(&sd, &["config", "set", "--config", &cfg_s]), 2);
+        assert_eq!(
+            run_args(
+                &sd,
+                &["config", "set", "--pre-tool-guards", "maybe", "--config", &cfg_s]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["config", "set", "--require-milestone", "invalid", "--config", &cfg_s]
+            ),
+            2
+        );
+        assert_eq!(
+            run_args(
+                &sd,
+                &["config", "set", "--max-continuations", "0", "--config", &cfg_s]
+            ),
+            2
+        );
+
+        // Status before file exists succeeds.
+        assert_eq!(
+            run_args(
+                &sd,
+                &["config", "status", "--cwd", &repo_s, "--config", &cfg_s, "--json"]
+            ),
+            0
+        );
+
+        // Set multiple flags including 0 to disable context rot thresholds.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "config",
+                    "set",
+                    "--config",
+                    &cfg_s,
+                    "--require-peer-review",
+                    "true",
+                    "--require-pr-merged",
+                    "true",
+                    "--require-issue-link",
+                    "true",
+                    "--require-swarm-verifier",
+                    "true",
+                    "--require-milestone",
+                    "false",
+                    "--require-no-duplicates",
+                    "true",
+                    "--pre-tool-guards",
+                    "false",
+                    "--inject-workspace-context",
+                    "false",
+                    "--auto-promote-on-edit",
+                    "false",
+                    "--check-comment-slop",
+                    "true",
+                    "--disable-quality-guard",
+                    "true",
+                    "--max-continuations",
+                    "5",
+                    "--context-rot-steps",
+                    "0",
+                    "--context-rot-bytes",
+                    "0",
+                ]
+            ),
+            0
+        );
+
+        let loaded = load_project_config_with_global_path(&[], Some(&repo_s), Some(&cfg_path));
+        assert!(loaded.require_peer_review);
+        assert!(loaded.require_pr_merged);
+        assert!(loaded.require_issue_link);
+        assert!(loaded.require_swarm_verifier);
+        assert_eq!(loaded.require_milestone, Some(false));
+        assert_eq!(loaded.require_no_duplicates, Some(true));
+        assert!(!loaded.pre_tool_guards);
+        assert!(!loaded.inject_workspace_context);
+        assert!(!loaded.auto_promote_on_edit);
+        assert!(loaded.check_comment_slop);
+        assert!(loaded.disable_quality_guard);
+        assert_eq!(loaded.max_continuations, Some(5));
+        assert_eq!(loaded.context_rot_step_threshold, Some(0));
+        assert_eq!(loaded.effective_context_rot_steps(), None);
+        assert_eq!(loaded.context_rot_bytes_threshold, Some(0));
+        assert_eq!(loaded.effective_context_rot_bytes(), None);
+
+        // Reset tri-bools back to auto and test status --json.
+        assert_eq!(
+            run_args(
+                &sd,
+                &[
+                    "config",
+                    "set",
+                    "--config",
+                    &cfg_s,
+                    "--require-milestone",
+                    "auto",
+                    "--require-no-duplicates",
+                    "auto",
+                ]
+            ),
+            0
+        );
+        let after_auto = load_project_config_with_global_path(&[], Some(&repo_s), Some(&cfg_path));
+        assert_eq!(after_auto.require_milestone, None);
+        assert_eq!(after_auto.require_no_duplicates, None);
+
+        assert_eq!(
+            run_args(
+                &sd,
+                &["config", "status", "--cwd", &repo_s, "--config", &cfg_s]
+            ),
+            0
+        );
+
+        // --clear resets override back to defaults.
+        assert_eq!(
+            run_args(&sd, &["config", "set", "--config", &cfg_s, "--clear"]),
+            0
+        );
+        let cleared = load_project_config_with_global_path(&[], Some(&repo_s), Some(&cfg_path));
+        assert!(!cleared.require_peer_review);
+        assert!(cleared.pre_tool_guards);
+        assert!(cleared.inject_workspace_context);
+        assert!(cleared.auto_promote_on_edit);
+        assert_eq!(cleared.max_continuations, None);
+        assert_eq!(cleared.context_rot_step_threshold, None);
+        assert_eq!(cleared.context_rot_bytes_threshold, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn context_cli_json_and_state_phase() {
+        let tmp = make_tmp_dir("context-cli");
+        let sd = tmp.join("state");
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git").join("HEAD"),
+            "ref: refs/heads/feat/phase9-cli\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let repo_s = repo_dir.to_string_lossy().into_owned();
+        let store = BoulderStore::new(Some(&sd));
+        store
+            .init_boulder_with_plan(
+                "ctx-1",
+                "Add phase 9 CLI",
+                &[],
+                "boulder",
+                3,
+                std::slice::from_ref(&repo_s),
+                None,
+            )
+            .unwrap();
+        store.record_edit("ctx-1", &["src/cli.rs".to_string()], Some(std::slice::from_ref(&repo_s)));
+        store.record_verification("ctx-1", "cargo test", false, "boom");
+
+        assert_eq!(
+            run_args(&sd, &["context", "--cwd", &repo_s, "-c", "ctx-1", "--json"]),
+            0
+        );
+        assert_eq!(run_args(&sd, &["context", "--cwd", &repo_s]), 0);
+        assert_eq!(run_args(&sd, &["context", "--bogus"]), 2);
+
+        let hint = format_workspace_context_hint(
+            &[],
+            Some(&repo_s),
+            "verify",
+            Some("cargo test"),
+        )
+        .unwrap();
+        assert!(hint.contains("branch=feat/phase9-cli"));
+        assert!(hint.contains("verify=cargo test"));
+        assert!(hint.contains("phase=verify"));
+        assert!(hint.contains("last_fail=cargo test"));
+
+        // Verify cmd_status runs cleanly with phase/plan_steps/dynamic_promoted/compound_notes.
+        let (mut st, _) = store.load("ctx-1");
+        st.phase = "verify".to_string();
+        st.dynamic_promoted = true;
+        st.record_compound_note("Keep config overrides sparse");
+        store.save(&mut st).unwrap();
+        store.record_plan_steps(
+            "ctx-1",
+            vec![
+                crate::state::ChecklistItem {
+                    id: "1".to_string(),
+                    title: "Step 1".to_string(),
+                    done: true,
+                },
+                crate::state::ChecklistItem {
+                    id: "2".to_string(),
+                    title: "Step 2".to_string(),
+                    done: false,
+                },
+            ],
+        );
+        assert_eq!(run_args(&sd, &["status", "-c", "ctx-1"]), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -32,10 +32,10 @@ This skill **explicitly instructs you to call the native `swarm` tool** automati
 6. **Board tools arrive one turn late**: add all initial members on Turn 1, tell the user briefly that the swarm is running, and end the turn.
 
 ## 2. Hands-Off Coordination Loop (Turn 2+)
-- **Stay out of inline technical work**: read board updates (`read_board{since:N}`), judge results, issue next steps by `@name` (citing `#seq`), and park with `swarm_wait{since:N}` (never poll in a loop).
+- **Stay out of inline technical work**: read board updates (`read_board{since:N}`), judge results, issue next steps by `@name` (citing `#seq`), and park with `swarm_wait{since:N}` (automatically tracks board messages and verdicts; never poll in a loop).
 - **Stall handling**: on `@coordinator [stall]`, inspect the cited `#seq`s, assign next steps by `@name`, or switch any stuck worker's model. Do not reply to `@monitor`.
 - **Automatic quota recovery**: if a member hits quota/rate limits, call `swarm{action:"models"}` and switch the waiting member via `swarm{action:"model", name:"...", model:"..."}` (`neon`↔`carbon`, `helium`↔`hydrogen`; never `kill` and re-`add`).
-- **Landing & cleanup**: land every `workspace:"share"` author's commits (and any opted-in delegated worktree branches) before `kill`ing it.
+- **Landing & cleanup**: land every `workspace:"share"` author's commits (and any opted-in delegated worktree branches) before `kill`ing it (`PreToolUse` denies killing unlanded workers).
 
 ## 3. Autonomous Completion & Verification (Zero-Ask)
 - Drive authorized implementation/fix tasks end-to-end without mid-way prompts: workers implement -> read-only `@verifier` (or Antigravity Gemini read-only reviewer subagent) verifies -> authors fix valid P0/P1/P2 findings -> land changes -> clear Boulder checklist/dirty files via passing tests -> PR + auto-merge (`MERGED`) on repos with remotes. (Never use DeepSeek, `codex`, or `claude-*` for reviews.)

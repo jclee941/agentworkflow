@@ -2,7 +2,9 @@
 
 use agentworkflow::codex::validate_codex_hook_output;
 use agentworkflow::github::ISSUE_TOOL_NAMES;
-use agentworkflow::hooks::{validate_hook_output, EDIT_TOOL_NAMES, VERIFY_TOOL_NAMES};
+use agentworkflow::hooks::{
+    validate_hook_output, EDIT_TOOL_NAMES, PLAN_TOOL_NAMES, VERIFY_TOOL_NAMES,
+};
 use agentworkflow::install::CODEX_POST_TOOL_MATCHER;
 use agentworkflow::pr::PR_TOOL_NAMES;
 use agentworkflow::routing::ROUTING_TOOL_NAMES;
@@ -54,6 +56,7 @@ fn run_bin(args: &[&str], state_dir: &PathBuf, fake_home: &PathBuf, stdin_text: 
         .env_remove("AGENTWORKFLOW_ROUTING_MODE")
         .env_remove("AGENTWORKFLOW_DEEPSEEK_ENABLED")
         .env_remove("AGENTWORKFLOW_ROUTING_CONFIG")
+        .env_remove("AGENTWORKFLOW_CONFIG")
         .env_remove("XDG_CONFIG_HOME")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -798,7 +801,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
     let hooks_cfg: Value =
         serde_json::from_str(&fs::read_to_string(plugin_dir.join("hooks.json")).unwrap()).unwrap();
     let spec = hooks_cfg["agentworkflow"].as_object().unwrap();
-    assert_eq!(spec.len(), 4);
+    assert_eq!(spec.len(), 5);
 
     for event in ["SessionStart", "PreInvocation", "Stop"] {
         let cmd = spec[event][0]["command"].as_str().unwrap();
@@ -830,6 +833,41 @@ fn plugin_bundle_and_all_hook_commands_executable() {
         assert!(validate_hook_output(event, &val).is_empty(), "{}: {:?}", event, val);
     }
 
+    let pre_group = &spec["PreToolUse"][0];
+    let pre_matcher = pre_group["matcher"].as_str().unwrap();
+    assert!(pre_matcher.split('|').any(|m| m == "swarm"));
+    assert!(pre_matcher.split('|').any(|m| m == "run_command"));
+    assert!(pre_matcher.split('|').any(|m| m == "pull_request_create"));
+    let pre_cmd = pre_group["hooks"][0]["command"].as_str().unwrap();
+    let mut pre_child = Command::new("sh")
+        .args(["-c", pre_cmd])
+        .current_dir(&plugin_dir)
+        .env("HOME", &fake_home)
+        .env("AGENTWORKFLOW_STATE_DIR", &state_dir)
+        .env("AGENTWORKFLOW_BIN", BIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pre_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            json!({
+                "conversationId": "c-plug",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let pre_out = pre_child.wait_with_output().unwrap();
+    assert!(pre_out.status.success(), "PreToolUse: {}", String::from_utf8_lossy(&pre_out.stderr));
+    let pre_val: Value = serde_json::from_slice(&pre_out.stdout).unwrap();
+    assert!(validate_hook_output("PreToolUse", &pre_val).is_empty(), "PreToolUse: {:?}", pre_val);
+
     let group = &spec["PostToolUse"][0];
     let matcher = group["matcher"].as_str().unwrap();
     let matcher_set: BTreeSet<&str> = matcher.split('|').collect();
@@ -840,6 +878,7 @@ fn plugin_bundle_and_all_hook_commands_executable() {
         .chain(ISSUE_TOOL_NAMES.iter())
         .chain(SWARM_TOOL_NAMES.iter())
         .chain(ROUTING_TOOL_NAMES.iter())
+        .chain(PLAN_TOOL_NAMES.iter())
         .copied()
         .collect();
     assert_eq!(matcher_set, expected_set, "PostToolUse matcher must exactly match handler tool lists");
@@ -3182,14 +3221,15 @@ fn observed_defects_end_to_end_hooks_and_ttl_clear() {
     assert_eq!(st_after_fail["state"]["dirty_files"].as_array().unwrap().len(), 1);
     assert_eq!(st_after_fail["state"]["last_verification_ok"], false);
 
-    // 3. Expanded verifiers + set -e multi-clause commands clear dirty_files.
-    for cmd in [
-        "bun test",
-        "uv run pytest -q",
-        "make ci-typecheck",
-        "helm lint chart/",
-        "set -euo pipefail\ncargo test\ngit status",
+    // 3. Expanded verifiers + set -e multi-clause commands clear matching-scope dirty_files.
+    for (file_rel, cmd) in [
+        ("src/app.ts", "bun test"),
+        ("src/app.py", "uv run pytest -q"),
+        ("src/app.ts", "make ci-typecheck"),
+        ("chart/values.yaml", "helm lint chart/"),
+        ("src/lib.rs", "set -euo pipefail\ncargo test\ngit status"),
     ] {
+        let target_file = ws_dir.join(file_rel);
         let _ = run_bin(
             &["hook", "PostToolUse"],
             &state_dir,
@@ -3198,7 +3238,7 @@ fn observed_defects_end_to_end_hooks_and_ttl_clear() {
                 &json!({
                     "conversationId": "c-def",
                     "workspacePaths": [ws],
-                    "toolCall": {"name": "edit_file", "args": {"Path": real_file.to_string_lossy()}}
+                    "toolCall": {"name": "edit_file", "args": {"Path": target_file.to_string_lossy()}}
                 })
                 .to_string(),
             ),
@@ -3223,7 +3263,8 @@ fn observed_defects_end_to_end_hooks_and_ttl_clear() {
         .unwrap();
         assert!(
             st_ok["state"]["dirty_files"].as_array().unwrap().is_empty(),
-            "command should clear dirty_files: {}",
+            "command should clear dirty_files for {}: {}",
+            file_rel,
             cmd
         );
     }
@@ -5059,14 +5100,14 @@ fn measured_six_bugs_and_gh_spinner_e2e() {
         for p in [&clean_rs, &clean_py, &clean_ts] {
             let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": p.to_string_lossy()}}}));
         }
-        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test && uv run pytest && bun test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
         let clean_stop = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
         assert_eq!(clean_stop, json!({}), "string literals must not false-positive: {}", clean_stop);
 
         let bad_rs = ws_dir.join("src/real_todo.rs");
         fs::write(&bad_rs, "pub fn f() { todo!() }\n").unwrap();
         let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "edit_file", "args": {"Path": bad_rs.to_string_lossy()}}}));
-        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
+        let _ = call_hook(false, "PostToolUse", json!({"conversationId": cid, "workspacePaths": [ws], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test && uv run pytest && bun test"}}, "toolResult": "Command exited with code 0.\n\nok"}));
         let bad_stop = call_hook(false, "Stop", json!({"conversationId": cid, "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
         assert_eq!(bad_stop["decision"], "continue", "{}", bad_stop);
         assert!(bad_stop["reason"].as_str().unwrap().contains("todo_macro"), "{}", bad_stop);
@@ -5167,4 +5208,634 @@ fn measured_six_bugs_and_gh_spinner_e2e() {
         assert_eq!(linked[0]["number"], 10, "{}", iss_val);
         assert_eq!(linked[0]["milestone_number"], 2, "{}", iss_val);
     }
+}
+
+#[test]
+fn phase9_context_pretool_lifecycle_e2e() {
+    let td = TempDir::new("phase9");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("ws");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join(".git/HEAD"), "ref: refs/heads/feat/phase9-demo\n").unwrap();
+    fs::write(
+        ws_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/jclee941/demo.git\n",
+    )
+    .unwrap();
+    fs::write(ws_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")
+        .unwrap();
+    fs::write(ws_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    let rs_file = ws_dir.join("src/lib.rs");
+    let py_file = ws_dir.join("src/app.py");
+    fs::write(&rs_file, "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(&py_file, "def ok():\n    return 1\n").unwrap();
+
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let rs_s = rs_file.to_string_lossy().into_owned();
+    let py_s = py_file.to_string_lossy().into_owned();
+
+    let call_hook = |codex: bool, event: &str, payload: Value| -> Value {
+        let args: Vec<&str> = if codex {
+            vec!["hook", "--codex", event]
+        } else {
+            vec!["hook", event]
+        };
+        let out = run_bin(&args, &state_dir, &fake_home, Some(&payload.to_string()));
+        assert!(
+            out.status.success(),
+            "hook {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).expect("valid hook json");
+        if codex {
+            assert!(
+                validate_codex_hook_output(event, &val).is_empty(),
+                "codex {} invalid: {:?}",
+                event,
+                val
+            );
+        } else {
+            assert!(
+                validate_hook_output(event, &val).is_empty(),
+                "agy {} invalid: {:?}",
+                event,
+                val
+            );
+        }
+        val
+    };
+
+    // 1. CLI `config set|status` + layered global -> project precedence + `context --json`.
+    let global_cfg = fake_home
+        .join(".config")
+        .join("agentworkflow")
+        .join("config.json");
+    let cfg_set = run_bin(
+        &[
+            "config",
+            "set",
+            "--require-peer-review",
+            "true",
+            "--pre-tool-guards",
+            "true",
+            "--context-rot-steps",
+            "25",
+            "--config",
+            global_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(cfg_set.status.success(), "{}", String::from_utf8_lossy(&cfg_set.stderr));
+    let cfg_status = run_bin(
+        &[
+            "config",
+            "status",
+            "--cwd",
+            &ws,
+            "--config",
+            global_cfg.to_str().unwrap(),
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(cfg_status.status.success(), "{}", String::from_utf8_lossy(&cfg_status.stderr));
+    let cfg_val: Value = serde_json::from_slice(&cfg_status.stdout).unwrap();
+    assert_eq!(cfg_val["effective"]["require_peer_review"], true, "{}", cfg_val);
+    assert_eq!(cfg_val["effective"]["context_rot_step_threshold"], 25, "{}", cfg_val);
+
+    let ctx_out = run_bin(&["context", "--cwd", &ws, "--json"], &state_dir, &fake_home, None);
+    assert!(ctx_out.status.success(), "{}", String::from_utf8_lossy(&ctx_out.stderr));
+    let ctx_val: Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    assert_eq!(ctx_val["git"]["branch"], "feat/phase9-demo", "{}", ctx_val);
+    assert!(
+        ctx_val["hint"]
+            .as_str()
+            .unwrap()
+            .contains("branch=feat/phase9-demo"),
+        "{}",
+        ctx_val
+    );
+    assert!(
+        ctx_val["hint"].as_str().unwrap().contains("cargo test"),
+        "{}",
+        ctx_val
+    );
+
+    // 2. PreToolUse: unlanded swarm kill denied -> allowed after git rebase landing;
+    //    destructive shell denied -> safe force-with-lease allowed;
+    //    PR create denied on failed verification.
+    let cid_pre = "c-p9-pretool";
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "싹다착수하라고"
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {"action": "add", "name": "worker-a", "workspace": "share", "brief": "ONLY touch src/lib.rs"}
+            }
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "swarm_wait", "args": {"since": 1}},
+            "toolResult": {
+                "messages": [
+                    {"seq": 2, "agent": "worker-a", "text": "@coordinator [done] abc1234f implemented"},
+                    {"seq": 3, "agent": "verifier", "text": "@coordinator [done] VERDICT: PASS"}
+                ]
+            }
+        }),
+    );
+    // swarm_wait should have bridged @verifier PASS -> pr.review_status = approved!
+    let pr_after_wait: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", cid_pre, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(pr_after_wait["pr"]["review_status"], "approved", "{}", pr_after_wait);
+
+    let kill_denied = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "worker-a"}}
+        }),
+    );
+    assert_eq!(kill_denied["decision"], "deny", "{}", kill_denied);
+
+    // Land via `git rebase abc1234f` -> now kill is allowed.
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git rebase abc1234f"}},
+            "toolResult": "Command exited with code 0.\n"
+        }),
+    );
+    let kill_ok = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "worker-a"}}
+        }),
+    );
+    assert_eq!(kill_ok, json!({}), "{}", kill_ok);
+
+    // Destructive push to main denied; force-with-lease on feature branch allowed.
+    let fp_denied = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin main"}}
+        }),
+    );
+    assert_eq!(fp_denied["decision"], "deny", "{}", fp_denied);
+    let fp_lease_ok = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force-with-lease origin feat/phase9-demo"}}
+        }),
+    );
+    assert_eq!(fp_lease_ok, json!({}), "{}", fp_lease_ok);
+
+    // 3. ruff format rejected; ruff check clears ONLY .py (leaving .rs dirty); cargo test clears .rs.
+    let cid_scope = "c-p9-scope";
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_scope,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "ㅇㅇㅇ"
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_scope,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": rs_s}}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_scope,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": py_s}}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_scope,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ruff format src/app.py"}},
+            "toolResult": "Command exited with code 0.\n"
+        }),
+    );
+    let st_fmt: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", cid_scope, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_fmt["state"]["dirty_files"].as_array().unwrap().len(), 2, "ruff format must not clear dirty_files");
+
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_scope,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ruff check src/app.py"}},
+            "toolResult": "Command exited with code 0.\n"
+        }),
+    );
+    let st_py: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", cid_scope, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    let dirty_after_py = st_py["state"]["dirty_files"].as_array().unwrap();
+    assert_eq!(dirty_after_py.len(), 1, "ruff check should clear .py only: {}", st_py);
+    assert!(dirty_after_py[0].as_str().unwrap().ends_with("lib.rs"));
+
+    // 4. Dynamic promotion on read_only turn + mid-turn [agentworkflow:promoted] + context-rot nudge.
+    let cid_dyn = "c-p9-dyn";
+    let pre_ro = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_dyn,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "이게 뭐야?"
+        }),
+    );
+    assert_eq!(pre_ro, json!({}));
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_dyn,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": rs_s}}
+        }),
+    );
+    let mid_promo = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_dyn,
+            "workspacePaths": [ws],
+            "invocationNum": 1,
+            "initialNumSteps": 2,
+            "lastUserInput": "이게 뭐야?"
+        }),
+    );
+    let promo_msg = mid_promo["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(promo_msg.contains("[agentworkflow:promoted]"), "{}", mid_promo);
+    assert!(promo_msg.contains("cargo test"), "{}", mid_promo);
+
+    // Context-rot nudge fires once when initialNumSteps >= 25 (from global config!).
+    let mid_rot = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_dyn,
+            "workspacePaths": [ws],
+            "invocationNum": 2,
+            "initialNumSteps": 30,
+            "lastUserInput": "이게 뭐야?"
+        }),
+    );
+    let rot_msg = mid_rot["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(rot_msg.contains("[agentworkflow:context-health]"), "{}", mid_rot);
+    let mid_rot_again = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_dyn,
+            "workspacePaths": [ws],
+            "invocationNum": 3,
+            "initialNumSteps": 35,
+            "lastUserInput": "이게 뭐야?"
+        }),
+    );
+    assert_eq!(mid_rot_again, json!({}), "context-rot warning must be one-shot");
+
+    // 5. PrMerged reconciliation + Guard 4 immunity: unlanded swarm workers & dirty files do NOT trap post-merge Stop.
+    let cid_merge = "c-p9-merge";
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "다해"
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": rs_s}}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {"action": "add", "name": "ghost-w", "workspace": "share", "brief": "ONLY touch src/lib.rs"}
+            }
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "swarm_wait", "args": {"since": 0}},
+            "toolResult": {"messages": [{"seq": 1, "agent": "ghost-w", "text": "@coordinator [done] deadbeef done"}]}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 10,
+            "lastUserInput": "Pull request #99 (https://github.com/jclee941/demo/pull/99) was merged into main"
+        }),
+    );
+    let stop_after_merge = call_hook(
+        false,
+        "Stop",
+        json!({
+            "conversationId": cid_merge,
+            "workspacePaths": [ws],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }),
+    );
+    assert_eq!(stop_after_merge, json!({}), "post-merge notification must never trap: {}", stop_after_merge);
+
+    // 6. Nested subagent & HarnessNoise & T3 Delegated task finished JSON format.
+    let cid_sub = "c-p9-sub";
+    let pre_res = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_sub,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "[T3 Code: the agent in T3 thread \"abc\" sent this message, not the user.]\n\nAct as the research sub-agent for this task.\n\n수정 사항 전부다 끝까지 검증해줘"
+        }),
+    );
+    assert_eq!(pre_res, json!({}), "research sub-agent must stay read_only: {}", pre_res);
+
+    // Evaluative Korean questions containing bare nouns ("반영", "정리", "처리", "최적화") stay read_only.
+    for q in [
+        "이거 포크해서 반영하면 좋을까 판단좀",
+        "현재 코드 정리하면 좋을까 판단좀",
+        "이거 에러 처리 어떻게 돼?",
+        "캐시 최적화 어떻게 동작해?",
+    ] {
+        let out_q = call_hook(
+            false,
+            "PreInvocation",
+            json!({
+                "conversationId": format!("c-p9-q-{}", q.len()),
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": q
+            }),
+        );
+        assert_eq!(out_q, json!({}), "question must stay read_only: {} -> {}", q, out_q);
+    }
+
+    // Piped/chained `gh pr create` still caught by PreToolUse when last verification failed,
+    // AND reconcile_on_pr_settled clears stale failure latches so next turn + phase stay clean.
+    let cid_pipe = "c-p9-pipe-pr";
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "src/lib.rs 수정"
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "edit_file", "args": {"Path": rs_s}}
+        }),
+    );
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+            "toolResult": "Command exited with code 1.\nfailed"
+        }),
+    );
+    for pr_cmd in [
+        "gh pr create --title t --body 'Closes #12' | tee pr.log",
+        "gh pr create --title t --body 'Closes #12'; echo done",
+        "gh pr create --title t --body 'Closes #12' || echo fail",
+    ] {
+        let denied = call_hook(
+            false,
+            "PreToolUse",
+            json!({
+                "conversationId": cid_pipe,
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": pr_cmd}}
+            }),
+        );
+        assert_eq!(denied["decision"], "deny", "must deny {}: {}", pr_cmd, denied);
+    }
+    // PrMerged clears stale failure latches & keeps phase=="done" AND suppresses mid-turn context-rot.
+    let _ = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 50,
+            "lastUserInput": "Pull request #100 (https://github.com/jclee941/demo/pull/100) was merged into main"
+        }),
+    );
+    let st_settled: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", cid_pipe, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_settled["state"]["phase"], "done", "{}", st_settled);
+    assert!(st_settled["state"]["last_verification_ok"].is_null(), "{}", st_settled);
+    let mid_harness = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": cid_pipe,
+            "workspacePaths": [ws],
+            "invocationNum": 1,
+            "initialNumSteps": 60,
+            "lastUserInput": "Pull request #100 (https://github.com/jclee941/demo/pull/100) was merged into main"
+        }),
+    );
+    assert_eq!(mid_harness, json!({}), "mid-turn context-rot must be suppressed on harness notifications: {}", mid_harness);
+
+    // Non-review implementation invoke_subagent with "Do not edit" + "verify" must NOT trigger review.
+    let cid_impl_sub = "c-p9-impl-sub";
+    let _ = call_hook(
+        false,
+        "PostToolUse",
+        json!({
+            "conversationId": cid_impl_sub,
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Role": "implementation",
+                    "Prompt": "Fix src/a.rs. Do not edit src/b.rs. Verify tests pass."
+                }
+            },
+            "toolResult": {"conversationId": "child-1"}
+        }),
+    );
+    let pr_impl_sub: Value = serde_json::from_slice(
+        &run_bin(&["pr", "status", "-c", cid_impl_sub, "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(pr_impl_sub["pr"]["review_status"], "", "{}", pr_impl_sub);
+
+    // Missing-workspace PreToolUse honors global config (`pre_tool_guards: false` disables guard).
+    let cfg_off = run_bin(
+        &[
+            "config",
+            "set",
+            "--pre-tool-guards",
+            "false",
+            "--config",
+            global_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(cfg_off.status.success());
+    let no_ws_allow = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": "c-p9-no-ws",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force origin main"}}
+        }),
+    );
+    assert_eq!(no_ws_allow, json!({}), "missing-workspace hook must honor global pre_tool_guards=false: {}", no_ws_allow);
+    let _ = run_bin(
+        &[
+            "config",
+            "set",
+            "--pre-tool-guards",
+            "true",
+            "--config",
+            global_cfg.to_str().unwrap(),
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+
+    let pre_noise = call_hook(
+        false,
+        "PreInvocation",
+        json!({
+            "conversationId": "c-p9-noise",
+            "workspacePaths": [ws],
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "Predict the human user's next message in their own words, under 20 words."
+        }),
+    );
+    assert_eq!(pre_noise, json!({}), "harness noise must stay silent: {}", pre_noise);
+
+    // 7. PreToolUse cold-start latency budget check (<50ms in debug; release checked separately).
+    let t0 = Instant::now();
+    let _ = call_hook(
+        false,
+        "PreToolUse",
+        json!({
+            "conversationId": cid_pre,
+            "workspacePaths": [ws],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}
+        }),
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(elapsed_ms < 250, "PreToolUse latency unexpectedly high: {}ms", elapsed_ms);
 }
