@@ -3097,3 +3097,541 @@ fn native_swarm_default_and_legacy_review_keys_e2e() {
     assert_eq!(ref_val["resolved"]["review"]["provider"], "gemini");
     assert_eq!(ref_val["catalog"]["providers"][0]["available"], false);
 }
+
+#[test]
+fn observed_defects_end_to_end_hooks_and_ttl_clear() {
+    let td = TempDir::new("defects-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("ws");
+    let art_dir = td.0.join("artifacts");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::create_dir_all(&art_dir).unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+    let art = art_dir.to_string_lossy().into_owned();
+
+    // 1. Ephemeral scratch/brain and out-of-workspace edits are ignored on PostToolUse and Stop.
+    let scratch_file = art_dir.join("scratch").join("pr-body.md");
+    let ext_file = td.0.join("outside.txt");
+    for ignored in [&scratch_file, &ext_file] {
+        let out = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "artifactDirectoryPath": art,
+                    "toolCall": {"name": "write_file", "args": {"Path": ignored.to_string_lossy()}}
+                })
+                .to_string(),
+            ),
+        );
+        assert!(out.status.success());
+    }
+    let st_after_ign: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(
+        st_after_ign["state"]["dirty_files"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ephemeral/external edits must not dirty state: {}",
+        st_after_ign
+    );
+
+    // 2. Real workspace edit dirties state; non-zero toolResult exit code MUST NOT clear it.
+    let real_file = ws_dir.join("src").join("app.ts");
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-def",
+                "workspacePaths": [ws],
+                "artifactDirectoryPath": art,
+                "toolCall": {"name": "edit_file", "args": {"Path": real_file.to_string_lossy()}}
+            })
+            .to_string(),
+        ),
+    );
+    let _ = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-def",
+                "workspacePaths": [ws],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                "toolResult": "Command exited with code 5.\n\nCommand output:\nNO TESTS RAN\n"
+            })
+            .to_string(),
+        ),
+    );
+    let st_after_fail: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_after_fail["state"]["dirty_files"].as_array().unwrap().len(), 1);
+    assert_eq!(st_after_fail["state"]["last_verification_ok"], false);
+
+    // 3. Expanded verifiers + set -e multi-clause commands clear dirty_files.
+    for cmd in [
+        "bun test",
+        "uv run pytest -q",
+        "make ci-typecheck",
+        "helm lint chart/",
+        "set -euo pipefail\ncargo test\ngit status",
+    ] {
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "edit_file", "args": {"Path": real_file.to_string_lossy()}}
+                })
+                .to_string(),
+            ),
+        );
+        let _ = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(
+                &json!({
+                    "conversationId": "c-def",
+                    "workspacePaths": [ws],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    "toolResult": "Command exited with code 0.\n"
+                })
+                .to_string(),
+            ),
+        );
+        let st_ok: Value = serde_json::from_slice(
+            &run_bin(&["status", "-c", "c-def", "--json"], &state_dir, &fake_home, None).stdout,
+        )
+        .unwrap();
+        assert!(
+            st_ok["state"]["dirty_files"].as_array().unwrap().is_empty(),
+            "command should clear dirty_files: {}",
+            cmd
+        );
+    }
+
+    // 4. T3 PR merged notification transitions PR state to MERGED, keeps goal clean, allows Stop with fullyIdle=false.
+    let _ = run_bin(
+        &[
+            "init",
+            "-c",
+            "c-merge",
+            "-g",
+            "Original Task",
+            "--mode",
+            "auto_swarm",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    let _ = run_bin(
+        &[
+            "pr",
+            "set",
+            "-c",
+            "c-merge",
+            "--url",
+            "https://github.com/owner/repo/pull/42",
+            "--state",
+            "OPEN",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    let pre_merge = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-merge",
+                "workspacePaths": [ws],
+                "artifactDirectoryPath": art,
+                "invocationNum": 0,
+                "initialNumSteps": 10,
+                "lastUserInput": "Pull request #42 (https://github.com/owner/repo/pull/42) was merged into main by owner as abc1234, so T3 Code stopped watching it."
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&pre_merge.stdout).unwrap(), json!({}));
+    let st_merge: Value = serde_json::from_slice(
+        &run_bin(&["status", "-c", "c-merge", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(st_merge["state"]["goal"], "Original Task");
+    assert_eq!(st_merge["state"]["pr"]["state"], "MERGED");
+    let stop_merge = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-merge",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_merge.stdout).unwrap(), json!({}));
+
+    // 5. Swarm landing via set -e multi-clause, git push, and commit range A..B; pure-digit ref rejected.
+    for payload in [
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": "w-alpha",
+                    "workspace": "share",
+                    "brief": "ONLY touch: src/alpha.rs\nRead AGENTS.md before editing."
+                }
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": "w-beta",
+                    "workspace": "share",
+                    "brief": "ONLY touch: src/beta.rs\nRead AGENTS.md before editing."
+                }
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {"name": "read_board", "args": {"since": 0}},
+            "toolResult": {
+                "messages": [
+                    {"seq": 1, "agent": "w-alpha", "text": "@coordinator [done] abcdef1 run 51726539014"},
+                    {"seq": 2, "agent": "w-beta", "text": "@coordinator [done] 1234abcd finished"}
+                ]
+            }
+        }),
+        json!({
+            "conversationId": "c-sw",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "set -euo pipefail\ngit cherry-pick deadbee..abcdef1\ngit push origin swarm-w-beta:main"}
+            },
+            "toolResult": "Command exited with code 0.\n"
+        }),
+    ] {
+        let out = run_bin(
+            &["hook", "PostToolUse"],
+            &state_dir,
+            &fake_home,
+            Some(&payload.to_string()),
+        );
+        assert!(out.status.success());
+    }
+    let sw_st: Value = serde_json::from_slice(
+        &run_bin(&["swarm", "status", "-c", "c-sw", "--json"], &state_dir, &fake_home, None).stdout,
+    )
+    .unwrap();
+    assert!(sw_st["swarm"]["overlap_warnings"].as_array().unwrap().is_empty());
+    let workers = sw_st["swarm"]["workers"].as_array().unwrap();
+    let alpha = workers.iter().find(|w| w["name"] == "w-alpha").unwrap();
+    let beta = workers.iter().find(|w| w["name"] == "w-beta").unwrap();
+    assert_eq!(alpha["commit_refs"], json!(["abcdef1"]));
+    assert_eq!(alpha["landed"], true);
+    assert_eq!(beta["landed"], true);
+
+    // 6. `clear --older-than` prunes old non-paused state while preserving recent and paused states.
+    fs::create_dir_all(&state_dir).unwrap();
+    let old_ts = 1_000_000.0;
+    for (id, updated_at, paused) in [("old-ok", old_ts, false), ("old-paused", old_ts, true)] {
+        let path = state_dir.join(format!("{}.json", id));
+        fs::write(
+            &path,
+            json!({
+                "schema_version": 1,
+                "conversation_id": id,
+                "workspace_paths": [],
+                "goal": "g",
+                "mode": "idle",
+                "active": false,
+                "checklist": [],
+                "dirty_files": [],
+                "paused": paused,
+                "updated_at": updated_at
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let clr = run_bin(
+        &["clear", "--older-than", "30"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(clr.status.success(), "{}", String::from_utf8_lossy(&clr.stderr));
+    assert!(!state_dir.join("old-ok.json").exists());
+    assert!(state_dir.join("old-paused.json").exists());
+    assert!(state_dir.join("c-def.json").exists());
+}
+
+#[test]
+fn github_milestone_end_to_end_cli_hooks_and_gate() {
+    let td = TempDir::new("milestone-e2e");
+    let state_dir = td.0.join("state");
+    let fake_home = td.0.join("home");
+    let ws_dir = td.0.join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(
+        ws_dir.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join(".agentworkflow.json"),
+        json!({
+            "require_milestone": true,
+            "inject_github_milestones": true,
+            "milestone_exclude_issues": [99]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ws = ws_dir.to_string_lossy().into_owned();
+
+    // Mock `gh` script (zero network).
+    let fake_gh = td.0.join("fake-gh");
+    fs::write(
+        &fake_gh,
+        r#"#!/bin/sh
+case "$*" in
+  *"/milestones?"*)
+    printf '[{"number":1,"title":"M1: Quality","state":"open","due_on":"2020-01-01T00:00:00Z","open_issues":2,"closed_issues":1,"description":"track 1"},{"number":2,"title":"M2: Done","state":"open","due_on":"2099-01-01T00:00:00Z","open_issues":0,"closed_issues":3,"description":"track 2"}]'
+    ;;
+  *"/issues?"*)
+    printf '[{"number":12,"title":"Unassigned bug"},{"number":99,"title":"Excluded ledger"},{"number":15,"title":"Unassigned PR","pull_request":{"url":"https://api.github.com/repos/owner/repo/pulls/15"}}]'
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let gh_bin = fake_gh.to_string_lossy().into_owned();
+
+    // 1. `milestone sync`, `list`, `audit`.
+    let sync_out = run_bin(
+        &["milestone", "sync", "--cwd", &ws, "--gh-bin", &gh_bin, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(sync_out.status.success(), "{}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_val: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_val["repo"], "owner/repo");
+    assert_eq!(sync_val["milestones"].as_array().unwrap().len(), 2);
+
+    let list_out = run_bin(
+        &["milestone", "list", "--cwd", &ws, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(list_out.status.success());
+    let list_val: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_val["milestones"].as_array().unwrap().len(), 2);
+
+    let audit_out = run_bin(
+        &["milestone", "audit", "--cwd", &ws, "--gh-bin", &gh_bin, "--json"],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert!(audit_out.status.success(), "{}", String::from_utf8_lossy(&audit_out.stderr));
+    let audit_val: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let unassigned_issues = audit_val["unassigned_issues"].as_array().unwrap();
+    let unassigned_prs = audit_val["unassigned_prs"].as_array().unwrap();
+    assert_eq!(unassigned_issues.len(), 1, "issue #99 must be excluded: {}", audit_val);
+    assert_eq!(unassigned_issues[0]["number"], 12);
+    assert_eq!(unassigned_prs.len(), 1, "expected PR #15: {}", audit_val);
+    assert_eq!(unassigned_prs[0]["number"], 15);
+    assert_eq!(audit_val["overdue"].as_array().unwrap().len(), 1);
+    assert_eq!(audit_val["completable"].as_array().unwrap().len(), 1);
+
+    // 2. `PreInvocation` injects `[milestone]` hint with overdue and close upkeep flags.
+    let pre = run_bin(
+        &["hook", "PreInvocation"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Fix bug in src/lib.rs"
+            })
+            .to_string(),
+        ),
+    );
+    let pre_val: Value = serde_json::from_slice(&pre.stdout).unwrap();
+    let msg = pre_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("[milestone]"), "msg: {}", msg);
+    assert!(msg.contains("overdue:#1"), "msg: {}", msg);
+    assert!(msg.contains("close:#2"), "msg: {}", msg);
+
+    // 3. Excluded issue #99 passes Stop gate; unassigned issue #42 blocks Stop gate.
+    assert!(run_bin(
+        &["issue", "link", "-c", "c-ms", "--url", "https://github.com/owner/repo/issues/99"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_excl = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_excl.stdout).unwrap(), json!({}));
+
+    assert!(run_bin(
+        &["issue", "link", "-c", "c-ms", "--url", "https://github.com/owner/repo/issues/42"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let stop_block = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    let block_val: Value = serde_json::from_slice(&stop_block.stdout).unwrap();
+    assert_eq!(block_val["decision"], "continue");
+    assert!(block_val["reason"].as_str().unwrap().contains("milestone"));
+
+    // 4. `PostToolUse` `gh api -X PATCH repos/owner/repo/issues/42 -F milestone=1` assigns milestone and unblocks Stop.
+    let assign_out = run_bin(
+        &["hook", "PostToolUse"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/owner/repo/issues/42 -F milestone=1"}
+                },
+                "toolResult": "Command exited with code 0.\n"
+            })
+            .to_string(),
+        ),
+    );
+    assert!(assign_out.status.success());
+    let stop_pass = run_bin(
+        &["hook", "Stop"],
+        &state_dir,
+        &fake_home,
+        Some(
+            &json!({
+                "conversationId": "c-ms",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stop_pass.stdout).unwrap(), json!({}));
+
+    // 5. `milestone assign` / `status` / `clear` CLI lifecycle.
+    assert!(run_bin(
+        &["milestone", "assign", "-c", "c-ms", "--number", "2", "--pr"],
+        &state_dir,
+        &fake_home,
+        None,
+    )
+    .status
+    .success());
+    let ms_st: Value = serde_json::from_slice(
+        &run_bin(
+            &["milestone", "status", "-c", "c-ms", "--cwd", &ws, "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(ms_st["pr_milestone_number"], 2);
+    assert!(run_bin(&["milestone", "clear", "-c", "c-ms"], &state_dir, &fake_home, None)
+        .status
+        .success());
+    let ms_clr: Value = serde_json::from_slice(
+        &run_bin(
+            &["milestone", "status", "-c", "c-ms", "--cwd", &ws, "--json"],
+            &state_dir,
+            &fake_home,
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(ms_clr["pr_milestone_number"].is_null());
+}
