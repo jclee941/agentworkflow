@@ -12,15 +12,16 @@ use crate::classifier::{
     Classification, HarnessNotification,
 };
 use crate::config::{load_project_config, ProjectConfig};
+use crate::dup::maybe_update_work_cache_from_tool_call_with_repo;
 use crate::github::{
     apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
     discover_github_templates, maybe_update_milestone_cache_from_tool_call_with_repo,
     IssueToolEvent,
 };
 use crate::hooks::{
-    build_milestone_directive_hint, collect_extra_stop_reasons, detect_tool_result_error,
-    effective_workspace_list, extract_edited_paths, extract_shell_command_str,
-    format_dirty_files_reason, format_session_summary, is_edit_tool,
+    build_duplicate_directive_hint, build_milestone_directive_hint, collect_extra_stop_reasons,
+    detect_tool_result_error, effective_workspace_list, extract_edited_paths,
+    extract_shell_command_str, format_dirty_files_reason, format_session_summary, is_edit_tool,
     is_ephemeral_or_external_edit_path, is_verification_tool_call, maybe_mirror_milestone_to_pr,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
@@ -516,6 +517,40 @@ fn maybe_update_codex_milestone_cache(
     )
 }
 
+fn maybe_update_codex_work_cache(
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    tool_response: Option<&Value>,
+    has_error: bool,
+    state_dir: Option<&Path>,
+    default_repo: Option<&str>,
+) -> bool {
+    if has_error {
+        return false;
+    }
+    if is_codex_shell_tool(tool_name) {
+        let Some(normalized) = extract_shell_command_args(tool_input) else {
+            return false;
+        };
+        return maybe_update_work_cache_from_tool_call_with_repo(
+            "shell",
+            Some(&normalized),
+            tool_response,
+            false,
+            state_dir,
+            default_repo,
+        );
+    }
+    maybe_update_work_cache_from_tool_call_with_repo(
+        tool_name,
+        tool_input,
+        tool_response,
+        false,
+        state_dir,
+        default_repo,
+    )
+}
+
 fn detect_codex_swarm_event(
     tool_name: &str,
     tool_input: Option<&Value>,
@@ -608,7 +643,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     let turn_key = make_codex_turn_key(payload, &effective_prompt);
     let store = BoulderStore::new(state_dir);
 
-    let (classification, paused, effective_ws, cfg, state_repo, routing_input) = {
+    let (classification, state_snapshot, effective_ws, cfg, state_repo, routing_input) = {
         let Some(_lock) = store.lock_for(sid) else {
             return json!({});
         };
@@ -775,7 +810,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         };
         (
             classification,
-            state.paused,
+            state,
             eff_ws,
             cfg,
             state_repo,
@@ -786,7 +821,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
     record_turn_debounce(None, sid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || paused {
+    if classification.read_only || state_snapshot.paused {
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::PreInvocation]);
         return json!({});
     }
@@ -802,6 +837,15 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         cwd,
         state_dir,
     );
+    let duplicate_hint = build_duplicate_directive_hint(
+        &cfg,
+        &routing_input,
+        state_repo.as_deref(),
+        &state_snapshot,
+        &effective_ws,
+        cwd,
+        state_dir,
+    );
     let directive = if classification.intent == "single" {
         let mut parts = Vec::new();
         if let Some(hint) = template_hint {
@@ -809,6 +853,9 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         }
         if let Some(ms) = milestone_hint {
             parts.push(ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            parts.push(dup);
         }
         if parts.is_empty() {
             None
@@ -830,6 +877,10 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         if let Some(ms) = milestone_hint {
             text.push(' ');
             text.push_str(&ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            text.push(' ');
+            text.push_str(&dup);
         }
         Some(text)
     };
@@ -929,6 +980,14 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         state_dir,
     );
     let _ = maybe_update_codex_milestone_cache(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let _ = maybe_update_codex_work_cache(
         tool_name,
         tool_input,
         tool_response,
@@ -2037,5 +2096,139 @@ mod tests {
         );
         assert_eq!(stop_blk["decision"], "block");
         assert!(stop_blk["reason"].as_str().unwrap().contains("milestone required"));
+    }
+
+    #[test]
+    fn codex_duplicate_directive_work_cache_and_stop_gate_ack_flow() {
+        let td = TestDir::new("codex-dup");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let sid = "s-codex-dup";
+
+        // 1. Cold cache + issue creation intent emits `[github-dup]` cold hint.
+        let cold = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": "s-codex-cold",
+                "cwd": ws,
+                "prompt": "새 이슈 생성해줘: 중복 감지"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &cold).is_empty());
+        let cold_ctx = cold["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            cold_ctx.contains("[github-dup] work cache missing for owner/repo"),
+            "cold_ctx: {}",
+            cold_ctx
+        );
+
+        // 2. Passive PostToolUse work-cache update via Codex array `shell_command`.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "shell_command",
+                "tool_input": {"command": ["bash", "-lc", "gh issue list --json number,title,state"]},
+                "tool_response": {
+                    "exit_code": 0,
+                    "output": "[{\"number\": 14, \"title\": \"Codex duplicate work detection integration\", \"state\": \"OPEN\"}]"
+                }
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "shell_command",
+                "tool_input": {"command": ["bash", "-lc", "gh pr list --json number,title,state,body,files"]},
+                "tool_response": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 88, \"title\": \"feat(codex): handle #14\", \"state\": \"OPEN\", \"body\": \"Closes #14\", \"files\": [{\"path\": \"src/codex.rs\"}, {\"path\": \"src/hooks.rs\"}]}]"
+            }),
+            Some(&state_dir),
+        );
+        let work_cache = crate::dup::GithubWorkCacheStore::new(Some(&state_dir))
+            .load()
+            .unwrap();
+        let snap = work_cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 1);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].number, 88);
+
+        // 3. Codex UserPromptSubmit injects `[github-dup]` hint when prompt overlaps cached work.
+        let up = dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "prompt": "#14 Codex duplicate work detection integration 구현해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("UserPromptSubmit", &up).is_empty());
+        let ctx = up["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("[github-dup]"), "ctx: {}", ctx);
+        assert!(ctx.contains("PR#88(work-collision)"), "ctx: {}", ctx);
+        assert!(ctx.contains("#14(dup-issue)"), "ctx: {}", ctx);
+
+        // 4. Codex Stop blocks when linked issue #14 collides with open PR #88.
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut st, _) = store.load(sid);
+        st.issues.linked.push(crate::github::LinkedIssue {
+            number: 14,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/14".to_string(),
+            title: "Codex duplicate work detection integration".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st).unwrap();
+
+        let blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("Stop", &blk).is_empty());
+        assert_eq!(blk["decision"], "block");
+        let reason = blk["reason"].as_str().unwrap();
+        assert!(reason.contains("open PR #88"), "reason: {}", reason);
+
+        // 5. Acknowledging PR #88 unblocks Codex Stop cleanly.
+        let (mut st_ack, _) = store.load(sid);
+        st_ack.issues.acked_duplicate_numbers.push(88);
+        st_ack.continuation_count = 0;
+        store.save(&mut st_ack).unwrap();
+
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "cwd": ws, "stop_hook_active": false}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
     }
 }

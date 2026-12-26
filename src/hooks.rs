@@ -12,6 +12,12 @@ use crate::classifier::{
     Classification, HarnessNotification,
 };
 use crate::config::{load_project_config, ProjectConfig};
+use crate::dup::{
+    check_duplicates_against_snapshot, evaluate_duplicate_gate, extract_hash_issue_refs,
+    format_duplicate_cold_hint, format_duplicate_directive_hint,
+    maybe_update_work_cache_from_tool_call_with_repo, prompt_mentions_issue_or_pr_creation,
+    DuplicateGateContext, DuplicateQuery, GithubWorkCacheStore,
+};
 use crate::github::{
     apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
     discover_github_templates, evaluate_issue_gate, evaluate_milestone_gate_full,
@@ -2064,6 +2070,88 @@ pub(crate) fn build_milestone_directive_hint(
     }
 }
 
+pub(crate) fn build_duplicate_directive_hint(
+    cfg: &ProjectConfig,
+    prompt: &str,
+    state_repo: Option<&str>,
+    state: &BoulderState,
+    effective_ws: &[String],
+    cwd: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Option<String> {
+    if !cfg.check_github_duplicates {
+        return None;
+    }
+    let repo = state_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| detect_repo_from_git_config(effective_ws, cwd))?;
+    let cache = GithubWorkCacheStore::new(state_dir).load();
+    if let Some(snap) = cache.as_ref().and_then(|c| c.find_repo(&repo)) {
+        let is_stale = snap.is_stale(now_secs(), cfg.effective_work_cache_ttl_secs());
+        let mut issue_refs: Vec<u64> = state
+            .issues
+            .linked
+            .iter()
+            .map(|i| i.number)
+            .filter(|&n| n >= 1)
+            .collect();
+        issue_refs.extend(
+            state
+                .issues
+                .pr_closes_refs
+                .iter()
+                .copied()
+                .filter(|&n| n >= 1),
+        );
+        issue_refs.extend(extract_hash_issue_refs(prompt));
+        issue_refs.sort_unstable();
+        issue_refs.dedup();
+
+        let dirty_files: Vec<String> = state
+            .dirty_files
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| {
+                !s.is_empty()
+                    && !cfg.is_path_ignored(s)
+                    && !is_ephemeral_or_external_edit_path(s, None, effective_ws, cwd)
+            })
+            .map(|s| s.to_string())
+            .collect();
+
+        let exclude_pr_numbers: Vec<u64> = state
+            .pr
+            .number
+            .or_else(|| parse_pr_number(&state.pr.url))
+            .filter(|&n| n >= 1)
+            .into_iter()
+            .collect();
+
+        let candidates = check_duplicates_against_snapshot(
+            snap,
+            &DuplicateQuery {
+                title: prompt,
+                body: "",
+                issue_refs: &issue_refs,
+                files: &dirty_files,
+                exclude_issue_numbers: &[],
+                exclude_pr_numbers: &exclude_pr_numbers,
+                acked_numbers: &state.issues.acked_duplicate_numbers,
+                workspace_paths: effective_ws,
+                min_score: 0.38,
+            },
+        );
+        format_duplicate_directive_hint(&repo, &candidates, is_stale)
+    } else if prompt_mentions_issue_or_pr_creation(prompt) || cfg.require_no_duplicates == Some(true)
+    {
+        Some(format_duplicate_cold_hint(&repo))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn maybe_mirror_milestone_to_pr(pr: &mut PrTracking, ev: &IssueToolEvent) {
     let IssueToolEvent::MilestoneAssigned {
         target_number,
@@ -2322,8 +2410,10 @@ pub(crate) fn collect_extra_stop_reasons(
     if let Some(issue_reason) = evaluate_issue_gate(&state.issues, cfg.require_issue_link) {
         reasons.push(issue_reason);
     }
-    if cfg.require_milestone != Some(false) {
-        let ms_repo = if !state.pr.repo.trim().is_empty() {
+    let resolved_repo = if cfg.require_milestone != Some(false)
+        || cfg.require_no_duplicates != Some(false)
+    {
+        if !state.pr.repo.trim().is_empty() {
             Some(state.pr.repo.trim().to_string())
         } else {
             state
@@ -2333,13 +2423,14 @@ pub(crate) fn collect_extra_stop_reasons(
                 .find(|i| !i.repo.trim().is_empty())
                 .map(|i| i.repo.trim().to_string())
                 .or_else(|| detect_repo_from_git_config(workspace_paths, cwd))
-        };
-        let ms_cache = ms_repo
-            .as_deref()
-            .and_then(|_| MilestoneCacheStore::new(state_dir).load());
-        let ms_entry = ms_repo
-            .as_deref()
-            .and_then(|r| ms_cache.as_ref().and_then(|c| c.find_repo(r)));
+        }
+    } else {
+        None
+    };
+    if cfg.require_milestone != Some(false) {
+        let ms_repo = resolved_repo.as_deref();
+        let ms_cache = ms_repo.and_then(|_| MilestoneCacheStore::new(state_dir).load());
+        let ms_entry = ms_repo.and_then(|r| ms_cache.as_ref().and_then(|c| c.find_repo(r)));
         let has_open = ms_entry.map(|e| e.has_open_milestones()).unwrap_or(false);
         let eff_req = cfg.effective_require_milestone(has_open);
         if let Some(ms_reason) = evaluate_milestone_gate_full(&MilestoneGateContext {
@@ -2352,10 +2443,46 @@ pub(crate) fn collect_extra_stop_reasons(
             require_milestone: eff_req,
             exclude_issues: &cfg.milestone_exclude_issues,
             exclude_labels: &cfg.milestone_exclude_labels,
-            repo_hint: ms_repo.as_deref(),
+            repo_hint: ms_repo,
             cached_milestones: ms_entry.map(|e| e.milestones.as_slice()).unwrap_or(&[]),
         }) {
             reasons.push(ms_reason);
+        }
+    }
+    if cfg.require_no_duplicates != Some(false) {
+        if let Some(repo) = resolved_repo.as_deref() {
+            if let Some(cache) = GithubWorkCacheStore::new(state_dir).load() {
+                if let Some(snap) = cache.find_repo(repo) {
+                    let eff_ws = effective_workspace_list(workspace_paths, cwd);
+                    let dirty_files: Vec<&str> = state
+                        .dirty_files
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !cfg.is_path_ignored(s)
+                                && !is_ephemeral_or_external_edit_path(
+                                    s,
+                                    artifact_dir,
+                                    workspace_paths,
+                                    cwd,
+                                )
+                        })
+                        .collect();
+                    if let Some(dup_reason) = evaluate_duplicate_gate(&DuplicateGateContext {
+                        issues: &state.issues,
+                        pr_state: &state.pr.state,
+                        pr_number: state.pr.number.or_else(|| parse_pr_number(&state.pr.url)),
+                        dirty_files: &dirty_files,
+                        workspace_paths: &eff_ws,
+                        snapshot: snap,
+                        require_no_duplicates: cfg.require_no_duplicates,
+                        repo_hint: Some(repo),
+                    }) {
+                        reasons.push(dup_reason);
+                    }
+                }
+            }
         }
     }
     reasons.extend(evaluate_swarm_gate(
@@ -2536,7 +2663,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     let turn_key = make_turn_key(payload, &effective_input);
 
     let store = BoulderStore::new(state_dir);
-    let (classification, paused, effective_ws, cfg, state_repo, routing_input) = {
+    let (classification, state_snapshot, effective_ws, cfg, state_repo, routing_input) = {
         let Some(_lock) = store.lock_for(cid) else {
             return json!({});
         };
@@ -2713,7 +2840,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         };
         (
             classification,
-            state.paused,
+            state,
             eff_ws,
             cfg,
             state_repo,
@@ -2724,7 +2851,7 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
     record_turn_debounce(artifact_dir, cid, &turn_key, state_dir);
 
     let metrics = MetricsStore::new(state_dir);
-    if classification.read_only || paused {
+    if classification.read_only || state_snapshot.paused {
         metrics.record(MetricEvent::PreInvocation);
         return json!({});
     }
@@ -2740,6 +2867,15 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         payload_cwd,
         state_dir,
     );
+    let duplicate_hint = build_duplicate_directive_hint(
+        &cfg,
+        &routing_input,
+        state_repo.as_deref(),
+        &state_snapshot,
+        &effective_ws,
+        payload_cwd,
+        state_dir,
+    );
     let directive = if classification.intent == "single" {
         let mut parts = Vec::new();
         if let Some(hint) = template_hint {
@@ -2747,6 +2883,9 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         }
         if let Some(ms) = milestone_hint {
             parts.push(ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            parts.push(dup);
         }
         if parts.is_empty() {
             None
@@ -2768,6 +2907,10 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
         if let Some(ms) = milestone_hint {
             text.push(' ');
             text.push_str(&ms);
+        }
+        if let Some(dup) = duplicate_hint {
+            text.push(' ');
+            text.push_str(&dup);
         }
         Some(text)
     };
@@ -2898,6 +3041,14 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         state_dir,
     );
     let _ = maybe_update_milestone_cache_from_tool_call_with_repo(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        state_dir,
+        default_repo.as_deref(),
+    );
+    let _ = maybe_update_work_cache_from_tool_call_with_repo(
         tool_name,
         raw_args,
         tool_response,
@@ -5028,5 +5179,381 @@ mod tests {
         assert!(!final_clause_guarantees_verification(conditional));
         let segs = final_clause_verification_segments(conditional).unwrap();
         assert_eq!(segs, vec!["echo done".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_directive_korean_english_collision_and_stale_hint() {
+        let td = TestDir::new("dup-dir");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        // Silence milestone hints so assertions focus on `[github-dup]`.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        let cache_store = GithubWorkCacheStore::new(Some(&state_dir));
+        cache_store
+            .upsert_repo(
+                "owner/repo",
+                vec![crate::dup::CachedGithubIssue {
+                    number: 12,
+                    title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+                    state: "open".to_string(),
+                    labels: vec!["enhancement".to_string()],
+                    assignees: Vec::new(),
+                    milestone_number: None,
+                    updated_at: String::new(),
+                }],
+                vec![crate::dup::CachedGithubPr {
+                    number: 44,
+                    title: "feat(hooks): duplicate issue and work detection".to_string(),
+                    state: "open".to_string(),
+                    draft: false,
+                    head_ref: "feat/dup-hooks".to_string(),
+                    closes_issues: vec![12],
+                    assignees: vec!["alice".to_string()],
+                    labels: Vec::new(),
+                    files: vec!["src/hooks.rs".to_string(), "src/codex.rs".to_string()],
+                    updated_at: String::new(),
+                }],
+            )
+            .unwrap();
+
+        // 1. Single-slice Korean overlapping prompt referencing #12 triggers `[github-dup]` with work-collision PR#44.
+        let pre_ko = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-ko",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "#12 중복이슈 및 중복작업 감지 훅 통합 구현해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &pre_ko).is_empty());
+        let msg_ko = pre_ko["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_ko.contains("[github-dup]"), "msg_ko: {}", msg_ko);
+        assert!(msg_ko.contains("PR#44(work-collision)"), "msg_ko: {}", msg_ko);
+        assert!(msg_ko.contains("#12(dup-issue)"), "msg_ko: {}", msg_ko);
+        assert!(!msg_ko.contains("(stale)"), "fresh cache should not be stale: {}", msg_ko);
+
+        // 2. Multi-slice English overlapping prompt also appends `[github-dup]` alongside swarm directive.
+        let pre_en = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-en",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Implement duplicate issue and work detection in parallel:\n1. src/hooks.rs\n2. src/codex.rs"
+            }),
+            Some(&state_dir),
+        );
+        let msg_en = pre_en["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_en.contains("[github-dup]"), "msg_en: {}", msg_en);
+        assert!(msg_en.contains("PR#44"), "msg_en: {}", msg_en);
+
+        // 3. Stale work cache adds `(stale)` and `--refresh` guidance.
+        let cache_path = state_dir.join(crate::dup::GITHUB_WORK_CACHE_FILE);
+        let mut cache_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache_val["repos"][0]["updated_at"] = json!(1.0);
+        fs::write(&cache_path, serde_json::to_string(&cache_val).unwrap()).unwrap();
+
+        let pre_stale = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-stale",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "#12 중복 이슈 감지 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let msg_stale = pre_stale["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_stale.contains("(stale)"), "msg_stale: {}", msg_stale);
+        assert!(
+            msg_stale.contains("check-dup --refresh"),
+            "msg_stale: {}",
+            msg_stale
+        );
+    }
+
+    #[test]
+    fn duplicate_cold_cache_hint_only_on_issue_pr_intent_or_strict_config() {
+        let td = TestDir::new("dup-cold");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Cold cache + unrelated single-file edit stays completely silent (no noise).
+        let pre_quiet = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-quiet",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(pre_quiet, json!({}));
+
+        // 2. Cold cache + explicit issue/PR creation intent emits cold hint.
+        let pre_intent = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-intent",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "버그 리포트 새 이슈 생성해줘"
+            }),
+            Some(&state_dir),
+        );
+        assert!(validate_hook_output("PreInvocation", &pre_intent).is_empty());
+        let intent_msg = pre_intent["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            intent_msg.contains("[github-dup] work cache missing for owner/repo"),
+            "intent_msg: {}",
+            intent_msg
+        );
+
+        // 3. Cold cache + `require_no_duplicates: true` emits cold hint even on unrelated edits.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false, "require_no_duplicates": true}"#,
+        )
+        .unwrap();
+        let pre_strict = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold-strict",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let strict_msg = pre_strict["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            strict_msg.contains("[github-dup] work cache missing for owner/repo"),
+            "strict_msg: {}",
+            strict_msg
+        );
+    }
+
+    #[test]
+    fn duplicate_post_tool_use_work_cache_and_stop_gate_ack_and_opt_out() {
+        let td = TestDir::new("dup-stop");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false}"#,
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Passive PostToolUse work-cache update from `Command output:` header-prefixed JSON.
+        handle_post_tool_use(
+            &json!({
+                "conversationId": "c-cache",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue list --json number,title,state,labels"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 5, \"title\": \"Fix duplicate PR stop gate validation\", \"state\": \"OPEN\", \"labels\": []}]"
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": "c-cache",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr list --json number,title,state,body,files"}
+                },
+                "toolResult": "Command exited with code 0.\n\nCommand output:\n[{\"number\": 77, \"title\": \"fix(hooks): address #5\", \"state\": \"OPEN\", \"body\": \"Closes #5\", \"files\": [{\"path\": \"src/hooks.rs\"}, {\"path\": \"src/codex.rs\"}]}]"
+            }),
+            Some(&state_dir),
+        );
+        let cache = GithubWorkCacheStore::new(Some(&state_dir)).load().unwrap();
+        let snap = cache.find_repo("owner/repo").unwrap();
+        assert_eq!(snap.issues.len(), 1);
+        assert_eq!(snap.prs.len(), 1);
+        assert_eq!(snap.prs[0].number, 77);
+        assert_eq!(snap.prs[0].closes_issues, vec![5]);
+        assert_eq!(snap.prs[0].files, vec!["src/hooks.rs", "src/codex.rs"]);
+
+        // 2. Stop auto-block on duplicate open PR closing the same linked issue (#5).
+        let cid_pr = "c-stop-pr";
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut st_pr, _) = store.load(cid_pr);
+        st_pr.workspace_paths = vec![ws.clone()];
+        st_pr.issues.linked.push(crate::github::LinkedIssue {
+            number: 5,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/5".to_string(),
+            title: "Fix duplicate PR stop gate validation".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st_pr).unwrap();
+
+        let blk_pr = handle_stop(
+            &json!({
+                "conversationId": cid_pr,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_pr["decision"], "continue");
+        let pr_reason = blk_pr["reason"].as_str().unwrap();
+        assert!(pr_reason.contains("open PR #77"), "pr_reason: {}", pr_reason);
+
+        // Ack PR #77 unblocks Stop cleanly.
+        let (mut st_pr_ack, _) = store.load(cid_pr);
+        st_pr_ack.issues.acked_duplicate_numbers.push(77);
+        st_pr_ack.continuation_count = 0;
+        store.save(&mut st_pr_ack).unwrap();
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid_pr,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+
+        // 3. Stop auto-block on >= 2 overlapping dirty files with open PR #77.
+        let cid_files = "c-stop-files";
+        store.record_edit(
+            cid_files,
+            &[
+                format!("{}/src/hooks.rs", ws),
+                format!("{}/src/codex.rs", ws),
+            ],
+            Some(&[ws.clone()]),
+        );
+        let blk_files = handle_stop(
+            &json!({
+                "conversationId": cid_files,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_files["decision"], "continue");
+        let files_reason = blk_files["reason"].as_str().unwrap();
+        assert!(
+            files_reason.contains("open PR #77 overlaps 2 dirty files"),
+            "files_reason: {}",
+            files_reason
+        );
+
+        // 4. Stop auto-block on newly filed duplicate issue (#20 duplicating older open issue #5).
+        let cid_issue = "c-stop-issue";
+        let (mut st_issue, _) = store.load(cid_issue);
+        st_issue.workspace_paths = vec![ws.clone()];
+        st_issue.issues.linked.push(crate::github::LinkedIssue {
+            number: 20,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/20".to_string(),
+            title: "Fix duplicate PR stop gate validation".to_string(),
+            status: "OPEN".to_string(),
+            board_added: false,
+            milestone: String::new(),
+            milestone_number: None,
+            labels: Vec::new(),
+            updated_at: 0.0,
+        });
+        store.save(&mut st_issue).unwrap();
+
+        let blk_issue = handle_stop(
+            &json!({
+                "conversationId": cid_issue,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blk_issue["decision"], "continue");
+        let issue_reason = blk_issue["reason"].as_str().unwrap();
+        assert!(
+            issue_reason.contains("linked issue #20") && issue_reason.contains("#5"),
+            "issue_reason: {}",
+            issue_reason
+        );
+
+        // 5. Explicit `require_no_duplicates: false` opts out cleanly.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"inject_github_milestones": false, "require_milestone": false, "require_no_duplicates": false}"#,
+        )
+        .unwrap();
+        let (mut st_issue_reset, _) = store.load(cid_issue);
+        st_issue_reset.continuation_count = 0;
+        store.save(&mut st_issue_reset).unwrap();
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid_issue,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
     }
 }
