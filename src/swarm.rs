@@ -1382,12 +1382,156 @@ fn parse_set_errexit_toggle(segment: &str) -> Option<bool> {
     result
 }
 
-/// Extract leading shell control-flow keyword (unquoted) from a clause.
-fn clause_leading_keyword(clause: &str) -> Option<&str> {
-    let first = clause.trim_start().split_whitespace().next()?;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ControlFlowKind {
+    Opener,
+    Closer,
+    Mid,
+}
+
+/// Split a single clause into top-level sub-command elements across unquoted `&&`, `||`, `|`
+/// (respecting single/double quotes, backslash escapes, `#` comments, and balanced `(...)`/`{...}`).
+fn split_top_level_subcommands(clause: &str) -> Vec<String> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut elements = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut at_comment_start = true;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                buf.push(' ');
+                at_comment_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            buf.push(ch);
+            if let Some(next) = chars.get(i + 1) {
+                buf.push(*next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            at_comment_start = false;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && at_comment_start {
+                in_comment = true;
+                i += 1;
+                continue;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == '{'
+                && at_comment_start
+                && i.checked_sub(1).and_then(|idx| chars.get(idx)) != Some(&'$')
+                && matches!(chars.get(i + 1), Some(c) if c.is_whitespace() || *c == ';' || *c == '\n')
+            {
+                brace_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == '}'
+                && brace_depth > 0
+                && at_comment_start
+                && matches!(chars.get(i + 1), None | Some(';' | '\n' | ')' | '|' | '&' | ' ' | '\t'))
+            {
+                brace_depth -= 1;
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 && brace_depth == 0 {
+                if ch == '&' && chars.get(i + 1) == Some(&'&') {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        elements.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    at_comment_start = true;
+                    i += 2;
+                    continue;
+                }
+                if ch == '|' && !(i > 0 && chars[i - 1] == '>') {
+                    let is_or_or = chars.get(i + 1) == Some(&'|');
+                    let is_pipe_amp = !is_or_or && chars.get(i + 1) == Some(&'&');
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        elements.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    at_comment_start = true;
+                    i += if is_or_or || is_pipe_amp { 2 } else { 1 };
+                    continue;
+                }
+            }
+        }
+        buf.push(ch);
+        at_comment_start =
+            !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|' || ch == '(');
+        i += 1;
+    }
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        elements.push(trimmed.to_string());
+    }
+    elements
+}
+
+/// Extract leading shell control-flow keyword (unquoted) from a sub-command element.
+fn element_control_flow_kind(elem: &str) -> Option<ControlFlowKind> {
+    let mut words = elem.trim_start().split_whitespace();
+    let first = loop {
+        let w = words.next()?;
+        if w == "!" {
+            continue;
+        }
+        break w;
+    };
     match first {
-        "if" | "elif" | "else" | "then" | "fi" | "for" | "while" | "until" | "do" | "done"
-        | "case" | "esac" => Some(first),
+        "if" | "for" | "while" | "until" | "case" => Some(ControlFlowKind::Opener),
+        "fi" | "done" | "esac" => Some(ControlFlowKind::Closer),
+        "then" | "elif" | "else" | "do" => Some(ControlFlowKind::Mid),
         _ => None,
     }
 }
@@ -1412,29 +1556,28 @@ pub(crate) fn errexit_safe_and_segments(cmd: &str) -> Option<Vec<String>> {
 
     for (idx, clause) in clauses.iter().enumerate() {
         let is_last = idx == last_idx;
-        let kw = clause_leading_keyword(clause);
-        match kw {
-            Some("if" | "for" | "while" | "until" | "case") => {
-                cf_depth = cf_depth.saturating_add(1);
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
+        let mut saw_cf = false;
+        for elem in split_top_level_subcommands(clause) {
+            match element_control_flow_kind(&elem) {
+                Some(ControlFlowKind::Opener) => {
+                    cf_depth = cf_depth.saturating_add(1);
+                    saw_cf = true;
                 }
-                continue;
-            }
-            Some("fi" | "done" | "esac") => {
-                cf_depth = cf_depth.saturating_sub(1);
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
+                Some(ControlFlowKind::Closer) => {
+                    cf_depth = cf_depth.saturating_sub(1);
+                    saw_cf = true;
                 }
-                continue;
-            }
-            Some("then" | "elif" | "else" | "do") => {
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
+                Some(ControlFlowKind::Mid) => {
+                    saw_cf = true;
                 }
-                continue;
+                None => {}
             }
-            _ => {}
+        }
+        if saw_cf {
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
+            }
+            continue;
         }
 
         if cf_depth > 0 {
@@ -3818,6 +3961,10 @@ Run git diff src/pr.rs
             "set -e\ngit cherry-pick aaaa111 &",
             "if false; then\n  set -e\nfi\ngit cherry-pick aaaa111\necho done",
             "set -e\nif false; then\n  git cherry-pick aaaa111\nfi\necho done",
+            "set -e\ncd repo && if [ -f x ]; then\n  git cherry-pick abc1234\nfi\necho done",
+            "set -e\ncd repo || if [ -f x ]; then\n  git cherry-pick abc1234\nfi\necho done",
+            "set -e\necho ok | while read line; do\n  git cherry-pick abc1234\ndone\necho done",
+            "set -e\nif true; then cd repo && if [ -f x ]; then git cherry-pick abc1234; fi\n  git cherry-pick def5678\nfi\necho done",
         ] {
             assert_eq!(
                 detect_swarm_tool_call(
@@ -3831,6 +3978,16 @@ Run git diff src/pr.rs
                 rejected
             );
         }
+
+        let chained_if = "set -e\ncd repo && if [ -f x ]; then\n  git cherry-pick abc1234\nfi\necho done";
+        let segs = errexit_safe_and_segments(chained_if).expect("final echo done clause should remain");
+        assert_eq!(segs, vec!["echo done".to_string()]);
+        assert!(!segs.iter().any(|s| s.contains("cherry-pick")));
+
+        // Quoted or commented keywords must NOT falsely enter control-flow depth.
+        let quoted_kw = "set -e\necho \"if && fi\" # && while\ngit cherry-pick abc1234\necho done";
+        let quoted_segs = errexit_safe_and_segments(quoted_kw).unwrap();
+        assert!(quoted_segs.iter().any(|s| s == "git cherry-pick abc1234"));
     }
 
     #[test]

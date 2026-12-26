@@ -7,10 +7,18 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_CONFIG_FILE: &str = ".agentworkflow.json";
+pub const DEFAULT_MILESTONE_CACHE_TTL_SECS: u64 = 21_600;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_milestone_exclude_labels() -> Vec<String> {
+    vec![
+        "improvement-loop-ledger".to_string(),
+        "improvement-loop-state".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -32,6 +40,9 @@ pub struct ProjectConfig {
     #[serde(default = "default_true")]
     pub inject_github_milestones: bool,
     pub milestone_exclude_issues: Vec<u64>,
+    #[serde(default = "default_milestone_exclude_labels")]
+    pub milestone_exclude_labels: Vec<String>,
+    pub milestone_cache_ttl_secs: Option<u64>,
     pub routing: crate::routing::RoutingOverride,
 }
 
@@ -52,6 +63,8 @@ impl Default for ProjectConfig {
             require_milestone: false,
             inject_github_milestones: true,
             milestone_exclude_issues: Vec::new(),
+            milestone_exclude_labels: default_milestone_exclude_labels(),
+            milestone_cache_ttl_secs: None,
             routing: crate::routing::RoutingOverride::default(),
         }
     }
@@ -88,6 +101,17 @@ fn parse_config_str(raw: &str) -> ProjectConfig {
     cfg.milestone_exclude_issues.retain(|&n| n > 0);
     cfg.milestone_exclude_issues.sort_unstable();
     cfg.milestone_exclude_issues.dedup();
+    cfg.milestone_exclude_labels = cfg
+        .milestone_exclude_labels
+        .into_iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cfg.milestone_exclude_labels.sort();
+    cfg.milestone_exclude_labels.dedup();
+    if cfg.milestone_cache_ttl_secs == Some(0) {
+        cfg.milestone_cache_ttl_secs = None;
+    }
     cfg.routing.normalize();
     cfg
 }
@@ -390,6 +414,14 @@ fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String])
 }
 
 impl ProjectConfig {
+    /// Returns the effective milestone cache TTL in seconds (`DEFAULT_MILESTONE_CACHE_TTL_SECS`
+    /// when unset or zero).
+    pub fn effective_milestone_cache_ttl_secs(&self) -> u64 {
+        self.milestone_cache_ttl_secs
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MILESTONE_CACHE_TTL_SECS)
+    }
+
     /// Returns `true` if `path` matches any configured entry in `ignore_dirty_paths`
     /// (normalized directory prefix like `"docs/"`, extension/suffix like `".md"`,
     /// exact basename like `"CHANGELOG.md"`, relative subpath, or simple `*` glob).
@@ -833,5 +865,56 @@ mod tests {
         // Invalid element type fails open cleanly.
         let invalid = parse_config_str(r#"{"milestone_exclude_issues": ["bad"]}"#);
         assert_eq!(invalid, ProjectConfig::default());
+    }
+
+    #[test]
+    fn milestone_exclude_labels_and_cache_ttl_default_override_and_normalize() {
+        let def = ProjectConfig::default();
+        assert_eq!(
+            def.milestone_exclude_labels,
+            vec![
+                "improvement-loop-ledger".to_string(),
+                "improvement-loop-state".to_string(),
+            ]
+        );
+        assert_eq!(def.milestone_cache_ttl_secs, None);
+        assert_eq!(
+            def.effective_milestone_cache_ttl_secs(),
+            DEFAULT_MILESTONE_CACHE_TTL_SECS
+        );
+        assert_eq!(DEFAULT_MILESTONE_CACHE_TTL_SECS, 21_600);
+
+        // Omitted fields keep defaults.
+        let omitted = parse_config_str(r#"{"require_milestone": true}"#);
+        assert_eq!(
+            omitted.milestone_exclude_labels,
+            def.milestone_exclude_labels
+        );
+        assert_eq!(omitted.milestone_cache_ttl_secs, None);
+        assert_eq!(omitted.effective_milestone_cache_ttl_secs(), 21_600);
+
+        // Explicit empty array overrides default exclude labels.
+        let empty_labels = parse_config_str(r#"{"milestone_exclude_labels": []}"#);
+        assert!(empty_labels.milestone_exclude_labels.is_empty());
+
+        // Custom labels are trimmed, lowercased, filtered, sorted, and deduped;
+        // cache TTL 0 normalizes to None (falling back to 21600).
+        let normalized = parse_config_str(
+            r#"{
+                "milestone_exclude_labels": ["  Custom-Label ", "", "alpha", "ALPHA", "   "],
+                "milestone_cache_ttl_secs": 0
+            }"#,
+        );
+        assert_eq!(
+            normalized.milestone_exclude_labels,
+            vec!["alpha".to_string(), "custom-label".to_string()]
+        );
+        assert_eq!(normalized.milestone_cache_ttl_secs, None);
+        assert_eq!(normalized.effective_milestone_cache_ttl_secs(), 21_600);
+
+        // Positive custom TTL is preserved.
+        let custom_ttl = parse_config_str(r#"{"milestone_cache_ttl_secs": 3600}"#);
+        assert_eq!(custom_ttl.milestone_cache_ttl_secs, Some(3600));
+        assert_eq!(custom_ttl.effective_milestone_cache_ttl_secs(), 3600);
     }
 }

@@ -57,14 +57,14 @@ agentworkflow/
 │   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크·하네스 알림(HarnessNotification) 분류기
 │   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
 │   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
-│   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json)·.git/config 저장소 감지·Closes #<n>·.github/ 템플릿 탐색
+│   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json, 21600s TTL)·.git/config 감지·{owner}/{repo} 해석·패시브 view/link_pull_request 백필·Closes #<n>·.github/ 템플릿
 │   ├── swarm.rs                       # Swarm/Worktree 원장, git push/범위/refspec 착지, 엄격 소유권 경로 추출, 반복 차단 에스컬레이션
 │   ├── routing.rs                     # Gemini+OpenCode DeepSeek 동적 모델 탐색·버전 랭킹·계층 설정·디렉티브 포맷터
 │   ├── hooks.rs                       # 엄격 protojson 핸들러, 종료코드·임시경로 필터, set -o pipefail/set -e 검증 파서
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기(닫힘·마일스톤·응답 URL 추출)·명시 verdict 리뷰 게이트 추적
-│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (마일스톤·routing 포함)
+│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (require_milestone auto/bool·exclude_labels·cache_ttl·routing 포함)
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
 │   └── cli.rs                         # status/init/pause/resume/done/clear(--older-than)/plan/issue/milestone/swarm/routing/pr/stats/hook/install CLI
 ├── plugin/
@@ -101,4 +101,4 @@ agentworkflow/
   - **결함 #5 (하네스 알림 보호 & 읽기 전용 Guard 4)**: `detect_harness_notification`(`PrMerged`/`PrClosed`/`PrUpdate`/`SessionResume`/`DelegatedTaskUpdate`/`InterThreadMessage`)이 세션 목표를 덮어쓰지 않고 상태만 안전하게 갱신하며, `turn_read_only` + 깨끗한 상태에서는 `fullyIdle=false`여도 즉시 종료를 허용합니다.
   - **결함 #6 (PR URL & 리뷰 verdict)**: `gh pr create`의 응답 텍스트/JSON에서 PR URL을 추출하고(`VAR=$(gh pr create ...)` 포함), `task_status`는 명시적 `VERDICT: PASS|FAIL`(`crate::swarm::find_last_verdict`)이 확인될 때만 승인합니다.
   - **결함 #7 (오래된 상태 TTL 정리)**: `BoulderStore::clear_older_than` 및 `agentwf clear --older-than DAYS`로 `paused`·`_*.json`·비소유 JSON을 보호하며 오래된 비일시정지 상태만 정리합니다.
-  - **GitHub 마일스톤 통합**: `LinkedIssue`/`IssueTracking`/`PrTracking` 마일스톤 필드, `IssueToolEvent::MilestoneAssigned`, `PrToolEvent::{PrClosed, PrMilestoneSet}`, `_milestones_cache.json`(`MilestoneCacheStore`·`PostToolUse` 패시브 캐싱·훅 무서브프로세스 `.git/config` 저장소 감지), 턴 시작 디렉티브 힌트(`inject_github_milestones`), `Stop` 게이트(`require_milestone`, `milestone_exclude_issues`), `issue link --milestone`, `pr set --milestone`, `agentwf milestone status|list|sync|assign|audit|clear` CLI 및 `plugin/rules/AGENTS.md` 1줄 규칙을 추가합니다.
+  - **GitHub 마일스톤 통합**: `LinkedIssue`/`IssueTracking`/`PrTracking` 마일스톤 필드, `IssueToolEvent::MilestoneAssigned`, `PrToolEvent::{PrClosed, PrMilestoneSet}`, `_milestones_cache.json`(`MilestoneCacheStore`·기본 `21600`s `milestone_cache_ttl_secs`·`PostToolUse` 패시브 캐싱 및 `gh issue view`/`gh pr view`/`link_pull_request` 백필·훅 무서브프로세스 `.git/config` 저장소 감지·`{owner}/{repo}` 플레이스홀더 해석), 콜드/만료 캐시 포함 턴 시작 디렉티브 힌트(`inject_github_milestones`), 자동 강제 `Stop` 게이트(`require_milestone` 기본 `auto`: 열린 마일스톤 존재 시 자동 활성, `true`/`false` 지원; PR ↔ `Closes #<n>` 마일스톤 일치·닫힌 마일스톤 차단·`milestone_exclude_labels` 기본 `["improvement-loop-ledger", "improvement-loop-state"]`·`milestone_exclude_issues`), `issue link --milestone`, `pr set --milestone`, `agentwf milestone status|list|sync|create|update|close|assign [--apply]|audit [--strict] [--exclude-label LABEL]|clear` CLI 및 `plugin/rules/AGENTS.md` Section 4(`GitHub Milestones (Strict Keep-Current)`) 규칙을 포함합니다.

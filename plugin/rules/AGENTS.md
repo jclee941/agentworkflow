@@ -17,5 +17,11 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
-- When a repo defines open milestones, assign new/claimed actionable issues & PRs to the active operational milestone (match PR milestone to `Closes #<n>`, skip permanent ledger/state issues) and keep them current (`agentwf milestone sync|audit`).
 - Clear plan checkboxes, unlanded workers, verifier failures, and quality findings; respect Stop hooks (`agentwf pause` only if externally blocked).
+
+## 4. GitHub Milestones (Strict Keep-Current)
+- Sync/check live open milestones (`agentwf milestone sync` or `gh api 'repos/{owner}/{repo}/milestones?state=open&per_page=100'`) when cache is missing or stale before filing or claiming issues/PRs.
+- Assign every actionable issue and PR to the active operational milestone (`gh api -X PATCH repos/{owner}/{repo}/issues/<n> -F milestone=<m>` or `agentwf milestone assign --apply`); PR milestone MUST match its `Closes #<n>` issue milestone.
+- Skip permanent ledger/state issues (`improvement-loop-ledger`, `improvement-loop-state`, or `milestone_exclude_issues`).
+- Keep milestones current: close completed (`open_issues == 0`: `agentwf milestone close --number <m>`); roll/migrate overdue (`due_on < today`: `agentwf milestone update --number <m> --due YYYY-MM-DD`); create next milestone when none fits (`agentwf milestone create`); run `agentwf milestone audit --strict` during triage/sweeps.
+- Auto-enforced on Stop whenever open milestones exist (`require_milestone` defaults to `auto`; set `false` only to opt out).
