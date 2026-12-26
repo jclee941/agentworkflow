@@ -36,7 +36,7 @@ pub struct ProjectConfig {
     pub check_comment_slop: bool,
     pub disable_quality_guard: bool,
     pub require_swarm_verifier: bool,
-    pub require_milestone: bool,
+    pub require_milestone: Option<bool>,
     #[serde(default = "default_true")]
     pub inject_github_milestones: bool,
     pub milestone_exclude_issues: Vec<u64>,
@@ -60,7 +60,7 @@ impl Default for ProjectConfig {
             check_comment_slop: false,
             disable_quality_guard: false,
             require_swarm_verifier: false,
-            require_milestone: false,
+            require_milestone: None,
             inject_github_milestones: true,
             milestone_exclude_issues: Vec::new(),
             milestone_exclude_labels: default_milestone_exclude_labels(),
@@ -414,6 +414,12 @@ fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String])
 }
 
 impl ProjectConfig {
+    /// Returns whether milestone enforcement is active (`Some(v)` overrides; `None` auto-enforces
+    /// whenever the repository has open milestones in `_milestones_cache.json`).
+    pub fn effective_require_milestone(&self, has_cached_open_milestones: bool) -> bool {
+        self.require_milestone.unwrap_or(has_cached_open_milestones)
+    }
+
     /// Returns the effective milestone cache TTL in seconds (`DEFAULT_MILESTONE_CACHE_TTL_SECS`
     /// when unset or zero).
     pub fn effective_milestone_cache_ttl_secs(&self) -> u64 {
@@ -840,15 +846,30 @@ mod tests {
     #[test]
     fn milestone_project_config_fields_default_override_and_normalize() {
         let def = ProjectConfig::default();
-        assert!(!def.require_milestone);
+        assert_eq!(def.require_milestone, None);
+        assert!(!def.effective_require_milestone(false));
+        assert!(def.effective_require_milestone(true));
         assert!(def.inject_github_milestones);
         assert!(def.milestone_exclude_issues.is_empty());
 
-        // Backward compatibility when omitted.
+        // Backward compatibility when omitted (`None` = auto).
         let omitted = parse_config_str(r#"{"require_issue_link": true}"#);
-        assert!(!omitted.require_milestone);
+        assert_eq!(omitted.require_milestone, None);
+        assert!(!omitted.effective_require_milestone(false));
+        assert!(omitted.effective_require_milestone(true));
         assert!(omitted.inject_github_milestones);
         assert!(omitted.milestone_exclude_issues.is_empty());
+
+        // Explicit `null` also keeps `None` (auto).
+        let explicit_null = parse_config_str(r#"{"require_milestone": null}"#);
+        assert_eq!(explicit_null.require_milestone, None);
+        assert!(explicit_null.effective_require_milestone(true));
+
+        // Explicit `false` disables auto-enforcement even with cached open milestones.
+        let disabled_ms = parse_config_str(r#"{"require_milestone": false}"#);
+        assert_eq!(disabled_ms.require_milestone, Some(false));
+        assert!(!disabled_ms.effective_require_milestone(false));
+        assert!(!disabled_ms.effective_require_milestone(true));
 
         // Explicit overrides + dedup/sort/positive-filter normalization.
         let configured = parse_config_str(
@@ -858,7 +879,9 @@ mod tests {
                 "milestone_exclude_issues": [12, 0, 5, 12, 3, 0]
             }"#,
         );
-        assert!(configured.require_milestone);
+        assert_eq!(configured.require_milestone, Some(true));
+        assert!(configured.effective_require_milestone(false));
+        assert!(configured.effective_require_milestone(true));
         assert!(!configured.inject_github_milestones);
         assert_eq!(configured.milestone_exclude_issues, vec![3, 5, 12]);
 

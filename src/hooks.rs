@@ -13,21 +13,23 @@ use crate::classifier::{
 };
 use crate::config::{load_project_config, ProjectConfig};
 use crate::github::{
-    apply_issue_event, detect_issue_tool_events, detect_repo_from_git_config,
-    discover_github_templates, evaluate_issue_gate, evaluate_milestone_gate_fields,
-    format_milestone_directive_hint, maybe_update_milestone_cache_from_tool_call, today_utc_ymd,
-    IssueToolEvent, MilestoneCacheStore,
+    apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
+    discover_github_templates, evaluate_issue_gate, evaluate_milestone_gate_full,
+    format_milestone_cold_hint, format_milestone_directive_hint_with_freshness,
+    maybe_update_milestone_cache_from_tool_call_with_repo, today_utc_ymd, IssueToolEvent,
+    MilestoneCacheStore, MilestoneGateContext,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::plan::load_plan_summary;
 use crate::pr::{
     apply_pr_event, detect_pr_or_review_tool_events, evaluate_pr_gate, parse_pr_number,
-    PrGateConfig, PrToolEvent,
+    PrGateConfig, PrToolEvent, PrTracking,
 };
 use crate::quality::{scan_files_for_issues, QualityOptions};
 use crate::state::{
-    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
-    truncate_chars, BoulderState, BoulderStore, LoadStatus, DEFAULT_MAX_CONTINUATIONS,
+    fingerprint_turn_input, is_turn_debounced, normalize_turn_input, now_secs,
+    record_turn_debounce, truncate_chars, BoulderState, BoulderStore, LoadStatus,
+    DEFAULT_MAX_CONTINUATIONS,
 };
 use crate::swarm::{
     apply_swarm_event_with_workspaces, clear_stop_blocker_progress, detect_swarm_tool_call,
@@ -599,13 +601,98 @@ fn clause_mentions_errexit_off(clause: &str) -> bool {
     false
 }
 
-fn clause_leading_keyword(clause: &str) -> Option<&str> {
-    let first = clause.trim_start().split_whitespace().next()?;
-    match first {
-        "if" | "elif" | "else" | "then" | "fi" | "for" | "while" | "until" | "do" | "done"
-        | "case" | "esac" => Some(first),
-        _ => None,
+/// Split a single clause into top-level sub-commands across unquoted `&&`, `||`, `|`,
+/// and standalone `&` (preserving quotes, escapes, and `#` comments at word start).
+fn split_clause_subcommands(clause: &str) -> Vec<String> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut at_word_start = true;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && at_word_start {
+                break;
+            }
+            if ch == '|' {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+                buf.clear();
+                i += if chars.get(i + 1) == Some(&'|') { 2 } else { 1 };
+                at_word_start = true;
+                continue;
+            }
+            if ch == '&' {
+                if chars.get(i + 1) == Some(&'&') {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    i += 2;
+                    at_word_start = true;
+                    continue;
+                }
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_redir = matches!(prev, Some('>') | Some('<')) || next == Some('>');
+                if !is_redir {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                    i += 1;
+                    at_word_start = true;
+                    continue;
+                }
+            }
+        }
+        buf.push(ch);
+        at_word_start = !in_single && !in_double && ch.is_whitespace();
+        i += 1;
     }
+
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
 }
 
 /// Parse a standalone `set` builtin command for valid POSIX/Bash `errexit` toggles.
@@ -932,37 +1019,33 @@ pub fn final_clause_verification_segments(cmd: &str) -> Option<Vec<String>> {
     let mut collected: Vec<String> = Vec::new();
 
     for clause in prior_clauses {
-        match clause_leading_keyword(clause) {
-            Some("if" | "for" | "while" | "until" | "case") => {
-                cf_depth = cf_depth.saturating_add(1);
-                if clause_mentions_pipefail_off(clause) {
-                    pipefail = false;
+        let mut saw_cf_keyword = false;
+        for sub in split_clause_subcommands(clause) {
+            for word in sub.split_whitespace() {
+                match word {
+                    "if" | "for" | "while" | "until" | "case" => {
+                        cf_depth = cf_depth.saturating_add(1);
+                        saw_cf_keyword = true;
+                    }
+                    "fi" | "done" | "esac" => {
+                        cf_depth = cf_depth.saturating_sub(1);
+                        saw_cf_keyword = true;
+                    }
+                    "then" | "elif" | "else" | "do" => {
+                        saw_cf_keyword = true;
+                    }
+                    _ => break,
                 }
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
-                }
-                continue;
             }
-            Some("fi" | "done" | "esac") => {
-                cf_depth = cf_depth.saturating_sub(1);
-                if clause_mentions_pipefail_off(clause) {
-                    pipefail = false;
-                }
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
-                }
-                continue;
+        }
+        if saw_cf_keyword {
+            if clause_mentions_pipefail_off(clause) {
+                pipefail = false;
             }
-            Some("then" | "elif" | "else" | "do") => {
-                if clause_mentions_pipefail_off(clause) {
-                    pipefail = false;
-                }
-                if clause_mentions_errexit_off(clause) {
-                    errexit = false;
-                }
-                continue;
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
             }
-            _ => {}
+            continue;
         }
 
         if cf_depth > 0 || has_compound_or_subst_syntax(clause) {
@@ -1508,9 +1591,57 @@ fn segment_is_verification(segment: &str) -> bool {
             .first()
             .map(|s| matches!(s.as_str(), "test" | "check" | "lint"))
             .unwrap_or(false),
-        "node" => rest
-            .iter()
-            .any(|s| matches!(s.as_str(), "--test" | "--check" | "-c")),
+        "node" => {
+            let raw_rest = &tokens[idx + 1..];
+            let mut i = 0usize;
+            while i < raw_rest.len() {
+                let t = raw_rest[i].as_str();
+                if t == "--"
+                    || t == "-e"
+                    || t == "--eval"
+                    || t == "-p"
+                    || t == "--print"
+                    || t.starts_with("--eval=")
+                    || t.starts_with("--print=")
+                {
+                    break;
+                }
+                if t == "--test" || t == "--check" || t == "-c" {
+                    return true;
+                }
+                if matches!(
+                    t,
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "-C"
+                        | "--conditions"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--input-type"
+                        | "--title"
+                        | "--max-old-space-size"
+                        | "--inspect"
+                        | "--inspect-brk"
+                        | "--watch-path"
+                        | "--test-name-pattern"
+                        | "--test-reporter"
+                        | "--test-reporter-destination"
+                        | "--test-shard"
+                        | "--test-concurrency"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') && t.len() > 1 {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            false
+        }
         "helm" => rest
             .first()
             .map(|s| matches!(s.as_str(), "lint" | "template"))
@@ -1903,14 +2034,74 @@ pub(crate) fn build_milestone_directive_hint(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| detect_repo_from_git_config(effective_ws, cwd))?;
-    let cache = MilestoneCacheStore::new(state_dir).load()?;
-    let entry = cache.find_repo(&repo)?;
-    format_milestone_directive_hint(
-        &repo,
-        &entry.milestones,
-        &today_utc_ymd(),
-        cfg.require_milestone,
-    )
+    let cache = MilestoneCacheStore::new(state_dir).load();
+    let entry = cache.as_ref().and_then(|c| c.find_repo(&repo));
+    let ttl = cfg.effective_milestone_cache_ttl_secs();
+    let now = now_secs();
+    match entry {
+        Some(e) if e.has_open_milestones() => {
+            let is_stale = e.is_stale(now, ttl);
+            let eff_req = cfg.effective_require_milestone(true);
+            format_milestone_directive_hint_with_freshness(
+                &repo,
+                &e.milestones,
+                &today_utc_ymd(),
+                eff_req,
+                is_stale,
+            )
+        }
+        Some(e) if !e.is_stale(now, ttl) => {
+            if cfg.require_milestone == Some(true) {
+                Some(format_milestone_cold_hint(&repo, true))
+            } else {
+                None
+            }
+        }
+        _ => Some(format_milestone_cold_hint(
+            &repo,
+            cfg.require_milestone == Some(true),
+        )),
+    }
+}
+
+pub(crate) fn maybe_mirror_milestone_to_pr(pr: &mut PrTracking, ev: &IssueToolEvent) {
+    let IssueToolEvent::MilestoneAssigned {
+        target_number,
+        repo,
+        url,
+        milestone_number,
+        milestone_title,
+    } = ev
+    else {
+        return;
+    };
+    if url
+        .as_deref()
+        .and_then(crate::github::parse_issue_url)
+        .is_some()
+    {
+        return;
+    }
+    let url_pr_num = url
+        .as_deref()
+        .and_then(crate::github::parse_pr_url)
+        .map(|(_, n)| n);
+    let pr_num = pr.number.or_else(|| parse_pr_number(&pr.url));
+    let matches_pr = matches!((*target_number, pr_num), (Some(n), Some(pn)) if n == pn)
+        || (url_pr_num.is_some()
+            && (pr_num.is_none() || pr_num == url_pr_num)
+            && pr.state == "OPEN");
+    if matches_pr {
+        apply_pr_event(
+            pr,
+            &PrToolEvent::PrMilestoneSet {
+                number: target_number.or(url_pr_num),
+                repo: repo.clone(),
+                milestone_number: *milestone_number,
+                milestone_title: milestone_title.clone(),
+            },
+        );
+    }
 }
 
 fn is_shell_tool_name(tool_name: &str) -> bool {
@@ -2000,6 +2191,7 @@ pub(crate) fn resolve_plan_path_within_workspaces(
 
 pub(crate) fn format_session_summary(
     state: &BoulderState,
+    artifact_dir: Option<&str>,
     workspace_paths: &[String],
     cwd: Option<&str>,
 ) -> String {
@@ -2051,7 +2243,8 @@ pub(crate) fn format_session_summary(
         .iter()
         .filter(|p| {
             let t = p.trim();
-            !t.is_empty() && !is_ephemeral_or_external_edit_path(t, None, workspace_paths, cwd)
+            !t.is_empty()
+                && !is_ephemeral_or_external_edit_path(t, artifact_dir, workspace_paths, cwd)
         })
         .count();
     if dirty > 0 {
@@ -2066,8 +2259,10 @@ pub(crate) fn format_session_summary(
 pub(crate) fn collect_extra_stop_reasons(
     state: &BoulderState,
     cfg: &ProjectConfig,
+    artifact_dir: Option<&str>,
     workspace_paths: &[String],
     cwd: Option<&str>,
+    state_dir: Option<&Path>,
     allow_async_wait: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -2099,7 +2294,7 @@ pub(crate) fn collect_extra_stop_reasons(
             .filter(|p| {
                 let t = p.trim();
                 !t.is_empty()
-                    && !is_ephemeral_or_external_edit_path(t, None, workspace_paths, cwd)
+                    && !is_ephemeral_or_external_edit_path(t, artifact_dir, workspace_paths, cwd)
             })
             .map(|p| {
                 resolve_workspace_path(p, workspace_paths, cwd)
@@ -2127,16 +2322,41 @@ pub(crate) fn collect_extra_stop_reasons(
     if let Some(issue_reason) = evaluate_issue_gate(&state.issues, cfg.require_issue_link) {
         reasons.push(issue_reason);
     }
-    if let Some(ms_reason) = evaluate_milestone_gate_fields(
-        &state.issues,
-        &state.pr.state,
-        state.pr.number,
-        state.pr.milestone_number,
-        &state.pr.milestone,
-        cfg.require_milestone,
-        &cfg.milestone_exclude_issues,
-    ) {
-        reasons.push(ms_reason);
+    if cfg.require_milestone != Some(false) {
+        let ms_repo = if !state.pr.repo.trim().is_empty() {
+            Some(state.pr.repo.trim().to_string())
+        } else {
+            state
+                .issues
+                .linked
+                .iter()
+                .find(|i| !i.repo.trim().is_empty())
+                .map(|i| i.repo.trim().to_string())
+                .or_else(|| detect_repo_from_git_config(workspace_paths, cwd))
+        };
+        let ms_cache = ms_repo
+            .as_deref()
+            .and_then(|_| MilestoneCacheStore::new(state_dir).load());
+        let ms_entry = ms_repo
+            .as_deref()
+            .and_then(|r| ms_cache.as_ref().and_then(|c| c.find_repo(r)));
+        let has_open = ms_entry.map(|e| e.has_open_milestones()).unwrap_or(false);
+        let eff_req = cfg.effective_require_milestone(has_open);
+        if let Some(ms_reason) = evaluate_milestone_gate_full(&MilestoneGateContext {
+            issues: &state.issues,
+            pr_state: &state.pr.state,
+            pr_number: state.pr.number.or_else(|| parse_pr_number(&state.pr.url)),
+            pr_repo: &state.pr.repo,
+            pr_milestone_number: state.pr.milestone_number,
+            pr_milestone: &state.pr.milestone,
+            require_milestone: eff_req,
+            exclude_issues: &cfg.milestone_exclude_issues,
+            exclude_labels: &cfg.milestone_exclude_labels,
+            repo_hint: ms_repo.as_deref(),
+            cached_milestones: ms_entry.map(|e| e.milestones.as_slice()).unwrap_or(&[]),
+        }) {
+            reasons.push(ms_reason);
+        }
     }
     reasons.extend(evaluate_swarm_gate(
         &state.swarm,
@@ -2257,6 +2477,7 @@ pub fn handle_session_start(payload: &Value, state_dir: Option<&Path>) -> Value 
     let out = SessionStartOutput {
         inject_steps: Some(vec![system_message_step(format_session_summary(
             &state,
+            artifact_dir,
             effective_ws,
             payload_cwd,
         ))]),
@@ -2668,6 +2889,7 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
     }
 
     let raw_args = tool_call.get("args");
+    let default_repo = detect_repo_from_git_config(&effective_ws, payload_cwd);
     let _ = crate::routing::maybe_update_catalog_from_tool_call(
         tool_name,
         raw_args,
@@ -2675,15 +2897,22 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
         has_error,
         state_dir,
     );
-    let _ = maybe_update_milestone_cache_from_tool_call(
+    let _ = maybe_update_milestone_cache_from_tool_call_with_repo(
         tool_name,
         raw_args,
         tool_response,
         has_error,
         state_dir,
+        default_repo.as_deref(),
     );
     let pr_events = detect_pr_or_review_tool_events(tool_name, args, tool_response, has_error);
-    let issue_events = detect_issue_tool_events(tool_name, raw_args, tool_response, has_error);
+    let issue_events = detect_issue_tool_events_with_repo(
+        tool_name,
+        raw_args,
+        tool_response,
+        has_error,
+        default_repo.as_deref(),
+    );
     let swarm_event = detect_swarm_tool_call(tool_name, raw_args, tool_response, has_error);
     if !pr_events.is_empty() || !issue_events.is_empty() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(cid) {
@@ -2693,34 +2922,7 @@ pub fn handle_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> Value 
                     apply_pr_event(&mut state.pr, ev);
                 }
                 for ev in issue_events {
-                    if let IssueToolEvent::MilestoneAssigned {
-                        target_number,
-                        ref repo,
-                        milestone_number,
-                        ref milestone_title,
-                        ..
-                    } = ev
-                    {
-                        let pr_num = state
-                            .pr
-                            .number
-                            .or_else(|| parse_pr_number(&state.pr.url));
-                        let matches_pr = match target_number {
-                            Some(n) => pr_num == Some(n),
-                            None => state.pr.state == "OPEN",
-                        };
-                        if matches_pr {
-                            apply_pr_event(
-                                &mut state.pr,
-                                &PrToolEvent::PrMilestoneSet {
-                                    number: target_number,
-                                    repo: repo.clone(),
-                                    milestone_number,
-                                    milestone_title: milestone_title.clone(),
-                                },
-                            );
-                        }
-                    }
+                    maybe_mirror_milestone_to_pr(&mut state.pr, &ev);
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
@@ -2827,8 +3029,10 @@ pub fn handle_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let extra_reasons = collect_extra_stop_reasons(
         &state,
         &cfg,
+        artifact_dir,
         effective_ws,
         payload_cwd,
+        state_dir,
         background_running,
     );
     let pr_reasons = if cfg.require_peer_review || cfg.require_pr_merged {
@@ -4547,5 +4751,282 @@ mod tests {
             Some(&state_dir),
         );
         assert_eq!(stop_ok, json!({}));
+    }
+
+    #[test]
+    fn milestone_auto_enforce_opt_out_cold_stale_and_parity() {
+        let td = TestDir::new("ms-auto");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n",
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+
+        // 1. Cold cache (no .agentworkflow.json, no _milestones_cache.json) emits cold hint.
+        let pre_cold = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-cold",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let cold_msg = pre_cold["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(cold_msg.contains("cache missing"), "cold_msg: {}", cold_msg);
+        assert!(
+            !cold_msg.contains("required |"),
+            "auto mode cold hint should not claim required before cache exists: {}",
+            cold_msg
+        );
+
+        // 2. Seed open milestones into cache -> auto-enforce activates WITHOUT `.agentworkflow.json`!
+        let ms_store = MilestoneCacheStore::new(Some(&state_dir));
+        assert!(ms_store.upsert_repo_nonblocking(
+            "owner/repo",
+            vec![
+                crate::github::MilestoneInfo {
+                    number: 1,
+                    title: "M1".to_string(),
+                    state: "open".to_string(),
+                    due_on: String::new(),
+                    open_issues: 1,
+                    closed_issues: 0,
+                    description: String::new(),
+                },
+                crate::github::MilestoneInfo {
+                    number: 2,
+                    title: "M2".to_string(),
+                    state: "open".to_string(),
+                    due_on: String::new(),
+                    open_issues: 1,
+                    closed_issues: 0,
+                    description: String::new(),
+                },
+            ],
+        ));
+
+        let cid = "c-auto";
+        // Open PR #30 with `Closes #10` and milestone #1 while issue #10 has milestone #2 -> parity block!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh issue create --title bug --body body --milestone 2"}
+                },
+                "toolResult": "https://github.com/owner/repo/issues/10"
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh pr create --title fix --body \"Closes #10\" --milestone 1"}
+                },
+                "toolResult": "https://github.com/owner/repo/pull/30"
+            }),
+            Some(&state_dir),
+        );
+
+        let stop_mismatch = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_mismatch["decision"], "continue");
+        let reason = stop_mismatch["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("mismatch") || reason.contains("PR #30"),
+            "expected PR <-> Closes mismatch: {}",
+            reason
+        );
+
+        // 3. Explicit `require_milestone: false` disables auto-enforce cleanly.
+        fs::write(
+            repo_dir.join(".agentworkflow.json"),
+            r#"{"require_milestone": false}"#,
+        )
+        .unwrap();
+        let stop_opt_out = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_opt_out, json!({}));
+
+        // 4. Stale cache directive hint when updated_at is older than TTL.
+        fs::remove_file(repo_dir.join(".agentworkflow.json")).unwrap();
+        let cache_path = state_dir.join(crate::github::MILESTONES_CACHE_FILE);
+        let mut cache_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache_val["repos"][0]["updated_at"] = json!(1.0);
+        fs::write(&cache_path, serde_json::to_string(&cache_val).unwrap()).unwrap();
+        let pre_stale = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-stale",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "src/hooks.rs 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let stale_msg = pre_stale["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(stale_msg.contains("stale:"), "stale_msg: {}", stale_msg);
+        assert!(stale_msg.contains("required"), "stale_msg: {}", stale_msg);
+    }
+
+    #[test]
+    fn unnumbered_issue_does_not_bypass_open_pr_and_link_pr_placeholder_flow() {
+        let td = TestDir::new("ms-mirror");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        let ws = repo_dir.to_string_lossy().into_owned();
+        assert!(MilestoneCacheStore::new(Some(&state_dir)).upsert_repo_nonblocking(
+            "owner/repo",
+            vec![crate::github::MilestoneInfo {
+                number: 4,
+                title: "M4".to_string(),
+                state: "open".to_string(),
+                due_on: String::new(),
+                open_issues: 1,
+                closed_issues: 0,
+                description: String::new(),
+            }],
+        ));
+
+        let cid = "c-mirror";
+        // Create unnumbered OPEN PR (no URL in response).
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "pull_request_create",
+                    "args": {"title": "feat: new"}
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        // Create unnumbered issue with milestone=4 -> MUST NOT mirror onto unrelated open PR!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "create_issue",
+                    "args": {"title": "unrelated issue", "milestone": 4}
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        let st_mid = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_mid.pr.milestone_number, None);
+
+        // Stop still blocks because open PR has no milestone.
+        let blocked = handle_stop(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(blocked["decision"], "continue");
+
+        // Backfill PR #55 via `tool_call(link_pull_request)`, then assign via `gh api repos/{owner}/{repo}/issues/55`!
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "mcp_t3-code_tool_call",
+                    "args": {
+                        "name": "link_pull_request",
+                        "arguments": "{\"pullRequestUrl\": \"https://github.com/owner/repo/pull/55\"}"
+                    }
+                },
+                "toolResult": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        handle_post_tool_use(
+            &json!({
+                "conversationId": cid,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "gh api -X PATCH repos/{owner}/{repo}/issues/55 -F milestone=4"}
+                },
+                "toolResult": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        let st_after = BoulderStore::new(Some(&state_dir)).load(cid).0;
+        assert_eq!(st_after.pr.number, Some(55));
+        assert_eq!(st_after.pr.milestone_number, Some(4));
+
+        // Stop now passes!
+        assert_eq!(
+            handle_stop(
+                &json!({
+                    "conversationId": cid,
+                    "workspacePaths": [ws],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true
+                }),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn node_flag_parsing_and_errexit_chained_control_flow() {
+        // Node verifier flag parsing: reject script flags after positional / `-e` / `--`, accept leading flags.
+        assert!(!segment_is_verification("node scripts/app.js -c cfg.json"));
+        assert!(!segment_is_verification("node -e \"console.log(1)\" -- -c"));
+        assert!(!segment_is_verification("node -C development app.js"));
+        assert!(!segment_is_verification("node -- -c"));
+        assert!(segment_is_verification("node --test tests/a.test.js"));
+        assert!(segment_is_verification("node -r dotenv/config --check app.js"));
+        assert!(segment_is_verification("node --env-file .env -c app.js"));
+
+        // `cd repo && if [ -f run.sh ]; then pytest; fi; echo done` must NOT treat conditional `pytest` as verified.
+        let conditional = "set -e\ncd repo && if [ -f run.sh ]; then\n  pytest\nfi\necho done";
+        assert!(!final_clause_guarantees_verification(conditional));
+        let segs = final_clause_verification_segments(conditional).unwrap();
+        assert_eq!(segs, vec!["echo done".to_string()]);
     }
 }

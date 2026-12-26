@@ -13,19 +13,19 @@ use crate::classifier::{
 };
 use crate::config::{load_project_config, ProjectConfig};
 use crate::github::{
-    apply_issue_event, detect_issue_tool_events, discover_github_templates,
-    maybe_update_milestone_cache_from_tool_call, IssueToolEvent,
+    apply_issue_event, detect_issue_tool_events_with_repo, detect_repo_from_git_config,
+    discover_github_templates, maybe_update_milestone_cache_from_tool_call_with_repo,
+    IssueToolEvent,
 };
 use crate::hooks::{
     build_milestone_directive_hint, collect_extra_stop_reasons, detect_tool_result_error,
     effective_workspace_list, extract_edited_paths, extract_shell_command_str,
     format_dirty_files_reason, format_session_summary, is_edit_tool,
-    is_ephemeral_or_external_edit_path, is_verification_tool_call,
+    is_ephemeral_or_external_edit_path, is_verification_tool_call, maybe_mirror_milestone_to_pr,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::pr::{
-    apply_pr_event, detect_pr_or_review_tool_events, evaluate_pr_gate, parse_pr_number,
-    PrGateConfig, PrToolEvent,
+    apply_pr_event, detect_pr_or_review_tool_events, evaluate_pr_gate, PrGateConfig, PrToolEvent,
 };
 use crate::state::{
     fingerprint_turn_input, is_turn_debounced, normalize_turn_input, record_turn_debounce,
@@ -448,6 +448,7 @@ fn detect_codex_issue_events(
     tool_input: Option<&Value>,
     tool_response: Option<&Value>,
     has_error: bool,
+    default_repo: Option<&str>,
 ) -> Vec<IssueToolEvent> {
     if has_error {
         return Vec::new();
@@ -456,14 +457,28 @@ fn detect_codex_issue_events(
         let Some(normalized) = extract_shell_command_args(tool_input) else {
             return Vec::new();
         };
-        return detect_issue_tool_events("shell", Some(&normalized), tool_response, false);
+        return detect_issue_tool_events_with_repo(
+            "shell",
+            Some(&normalized),
+            tool_response,
+            false,
+            default_repo,
+        );
     }
     match tool_input {
         Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
-            Ok(parsed) => detect_issue_tool_events(tool_name, Some(&parsed), tool_response, false),
+            Ok(parsed) => detect_issue_tool_events_with_repo(
+                tool_name,
+                Some(&parsed),
+                tool_response,
+                false,
+                default_repo,
+            ),
             Err(_) => Vec::new(),
         },
-        other => detect_issue_tool_events(tool_name, other, tool_response, false),
+        other => {
+            detect_issue_tool_events_with_repo(tool_name, other, tool_response, false, default_repo)
+        }
     }
 }
 
@@ -473,6 +488,7 @@ fn maybe_update_codex_milestone_cache(
     tool_response: Option<&Value>,
     has_error: bool,
     state_dir: Option<&Path>,
+    default_repo: Option<&str>,
 ) -> bool {
     if has_error {
         return false;
@@ -481,20 +497,22 @@ fn maybe_update_codex_milestone_cache(
         let Some(normalized) = extract_shell_command_args(tool_input) else {
             return false;
         };
-        return maybe_update_milestone_cache_from_tool_call(
+        return maybe_update_milestone_cache_from_tool_call_with_repo(
             "shell",
             Some(&normalized),
             tool_response,
             false,
             state_dir,
+            default_repo,
         );
     }
-    maybe_update_milestone_cache_from_tool_call(
+    maybe_update_milestone_cache_from_tool_call_with_repo(
         tool_name,
         tool_input,
         tool_response,
         false,
         state_dir,
+        default_repo,
     )
 }
 
@@ -564,7 +582,7 @@ pub fn handle_codex_session_start(payload: &Value, state_dir: Option<&Path>) -> 
     }
     context_output(
         "SessionStart",
-        format_session_summary(&state, &state.workspace_paths, cwd),
+        format_session_summary(&state, None, &state.workspace_paths, cwd),
     )
 }
 
@@ -902,6 +920,7 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         }
     }
 
+    let default_repo = detect_repo_from_git_config(&effective_ws, cwd);
     let _ = crate::routing::maybe_update_catalog_from_tool_call(
         tool_name,
         tool_input,
@@ -915,9 +934,16 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
         tool_response,
         has_error,
         state_dir,
+        default_repo.as_deref(),
     );
     let pr_events = detect_codex_pr_events(tool_name, tool_input, tool_response, has_error);
-    let issue_events = detect_codex_issue_events(tool_name, tool_input, tool_response, has_error);
+    let issue_events = detect_codex_issue_events(
+        tool_name,
+        tool_input,
+        tool_response,
+        has_error,
+        default_repo.as_deref(),
+    );
     let swarm_event = detect_codex_swarm_event(tool_name, tool_input, tool_response, has_error);
     if !pr_events.is_empty() || !issue_events.is_empty() || swarm_event.is_some() {
         if let Some(_lock) = store.lock_for(sid) {
@@ -927,34 +953,7 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
                     apply_pr_event(&mut state.pr, ev);
                 }
                 for ev in issue_events {
-                    if let IssueToolEvent::MilestoneAssigned {
-                        target_number,
-                        ref repo,
-                        milestone_number,
-                        ref milestone_title,
-                        ..
-                    } = ev
-                    {
-                        let pr_num = state
-                            .pr
-                            .number
-                            .or_else(|| parse_pr_number(&state.pr.url));
-                        let matches_pr = match target_number {
-                            Some(n) => pr_num == Some(n),
-                            None => state.pr.state == "OPEN",
-                        };
-                        if matches_pr {
-                            apply_pr_event(
-                                &mut state.pr,
-                                &PrToolEvent::PrMilestoneSet {
-                                    number: target_number,
-                                    repo: repo.clone(),
-                                    milestone_number,
-                                    milestone_title: milestone_title.clone(),
-                                },
-                            );
-                        }
-                    }
+                    maybe_mirror_milestone_to_pr(&mut state.pr, &ev);
                     apply_issue_event(&mut state.issues, ev);
                 }
                 if let Some(ev) = swarm_event {
@@ -1047,8 +1046,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let extra_reasons = collect_extra_stop_reasons(
         &state,
         &cfg,
+        None,
         &state.workspace_paths,
         cwd,
+        state_dir,
         false,
     );
     let pr_reasons = if cfg.require_peer_review || cfg.require_pr_merged {
@@ -1966,5 +1967,75 @@ mod tests {
             dispatch_codex_hook("Stop", &json!({"session_id": sid_ms, "cwd": ws}), Some(&state_dir)),
             json!({})
         );
+    }
+
+    #[test]
+    fn codex_auto_enforce_unnumbered_non_mirror_and_header_prefixed_cache() {
+        let td = TestDir::new("codex-ms-auto");
+        let state_dir = td.0.join("state");
+        let repo_dir = td.0.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:owner/repo.git\n",
+        )
+        .unwrap();
+        // Intentionally NO `.agentworkflow.json` to verify auto-enforce!
+        let ws = repo_dir.to_string_lossy().into_owned();
+        let sid = "s-auto";
+
+        // 1. Header-prefixed `Output:\n[...]` passive cache update with `{owner}/{repo}` placeholder.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh api repos/{owner}/{repo}/milestones?state=open"},
+                "tool_response": "Command exited with code 0.\nOutput:\n[{\"number\": 9, \"title\": \"M9\", \"state\": \"open\", \"open_issues\": 1, \"closed_issues\": 0}]"
+            }),
+            Some(&state_dir),
+        );
+        let cache = crate::github::MilestoneCacheStore::new(Some(&state_dir))
+            .load()
+            .unwrap();
+        assert!(cache.find_repo("owner/repo").unwrap().has_open_milestones());
+
+        // 2. Open PR without milestone + unnumbered issue with milestone -> unnumbered issue MUST NOT mirror onto PR!
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "pull_request_create",
+                "tool_input": {"title": "feat: codex"},
+                "tool_response": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "cwd": ws,
+                "tool_name": "create_issue",
+                "tool_input": {"title": "unnumbered issue", "milestone": 9},
+                "tool_response": {"ok": true}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(
+            BoulderStore::new(Some(&state_dir)).load(sid).0.pr.milestone_number,
+            None
+        );
+
+        // 3. Auto-enforce blocks Codex Stop without `.agentworkflow.json`!
+        let stop_blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "cwd": ws}),
+            Some(&state_dir),
+        );
+        assert_eq!(stop_blk["decision"], "block");
+        assert!(stop_blk["reason"].as_str().unwrap().contains("milestone required"));
     }
 }
