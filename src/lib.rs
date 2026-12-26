@@ -5,6 +5,7 @@ pub mod classifier;
 pub mod cli;
 pub mod codex;
 pub mod config;
+pub mod dup;
 pub mod github;
 pub mod hooks;
 pub mod install;

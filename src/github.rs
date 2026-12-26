@@ -171,6 +171,8 @@ pub struct IssueTracking {
     pub milestone_number: Option<u64>,
     #[serde(default)]
     pub last_updated_at: f64,
+    #[serde(default)]
+    pub acked_duplicate_numbers: Vec<u64>,
 }
 
 /// Normalized issue/board/PR-reference/milestone event extracted from a completed tool call.
