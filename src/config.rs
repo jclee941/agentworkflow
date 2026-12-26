@@ -2,13 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::state::{acquire_lock, atomic_write_json};
+
 pub const PROJECT_CONFIG_FILE: &str = ".agentworkflow.json";
+pub const GLOBAL_CONFIG_FILE: &str = "config.json";
 pub const DEFAULT_MILESTONE_CACHE_TTL_SECS: u64 = 21_600;
 pub const DEFAULT_WORK_CACHE_TTL_SECS: u64 = 3_600;
+pub const DEFAULT_CONTEXT_ROT_STEPS: usize = 40;
+pub const DEFAULT_CONTEXT_ROT_BYTES: u64 = 512 * 1024;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 fn default_true() -> bool {
@@ -48,6 +54,14 @@ pub struct ProjectConfig {
     pub check_github_duplicates: bool,
     pub require_no_duplicates: Option<bool>,
     pub work_cache_ttl_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub pre_tool_guards: bool,
+    #[serde(default = "default_true")]
+    pub inject_workspace_context: bool,
+    #[serde(default = "default_true")]
+    pub auto_promote_on_edit: bool,
+    pub context_rot_step_threshold: Option<usize>,
+    pub context_rot_bytes_threshold: Option<u64>,
     pub routing: crate::routing::RoutingOverride,
 }
 
@@ -73,79 +87,420 @@ impl Default for ProjectConfig {
             check_github_duplicates: true,
             require_no_duplicates: None,
             work_cache_ttl_secs: None,
+            pre_tool_guards: true,
+            inject_workspace_context: true,
+            auto_promote_on_edit: true,
+            context_rot_step_threshold: None,
+            context_rot_bytes_threshold: None,
             routing: crate::routing::RoutingOverride::default(),
         }
     }
 }
 
-fn parse_config_str(raw: &str) -> ProjectConfig {
+/// Sparse configuration overrides shared by global `~/.config/agentworkflow/config.json`
+/// and per-project `.agentworkflow.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ConfigOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_continuations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_verify_commands: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_dirty_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_peer_review: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_pr_merged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_issue_link: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_github_templates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_comment_slop: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_quality_guard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_swarm_verifier: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_milestone: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_github_milestones: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_exclude_issues: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_exclude_labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_cache_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_github_duplicates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_no_duplicates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_cache_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_tool_guards: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_workspace_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_promote_on_edit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_rot_step_threshold: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_rot_bytes_threshold: Option<u64>,
+    #[serde(skip_serializing_if = "crate::routing::RoutingOverride::is_empty")]
+    pub routing: crate::routing::RoutingOverride,
+}
+
+fn merge_routing_override(
+    dst: &mut crate::routing::RoutingOverride,
+    src: &crate::routing::RoutingOverride,
+) {
+    if src.mode.is_some() {
+        dst.mode = src.mode.clone();
+    }
+    if src.deepseek_enabled.is_some() {
+        dst.deepseek_enabled = src.deepseek_enabled;
+    }
+    if src.deepseek_driver.is_some() {
+        dst.deepseek_driver = src.deepseek_driver.clone();
+    }
+    if src.deepseek_provider_instance.is_some() {
+        dst.deepseek_provider_instance = src.deepseek_provider_instance.clone();
+    }
+    if src.deepseek_preferred_prefixes.is_some() {
+        dst.deepseek_preferred_prefixes = src.deepseek_preferred_prefixes.clone();
+    }
+    if src.deepseek_models.deep.is_some() {
+        dst.deepseek_models.deep = src.deepseek_models.deep.clone();
+    }
+    if src.deepseek_models.fast.is_some() {
+        dst.deepseek_models.fast = src.deepseek_models.fast.clone();
+    }
+    if src.gemini_models.quick.is_some() {
+        dst.gemini_models.quick = src.gemini_models.quick.clone();
+    }
+    if src.gemini_models.research.is_some() {
+        dst.gemini_models.research = src.gemini_models.research.clone();
+    }
+    if src.gemini_models.ops.is_some() {
+        dst.gemini_models.ops = src.gemini_models.ops.clone();
+    }
+    if src.gemini_models.visual.is_some() {
+        dst.gemini_models.visual = src.gemini_models.visual.clone();
+    }
+    if src.gemini_models.deep.is_some() {
+        dst.gemini_models.deep = src.gemini_models.deep.clone();
+    }
+    if src.gemini_models.xhigh.is_some() {
+        dst.gemini_models.xhigh = src.gemini_models.xhigh.clone();
+    }
+    if src.gemini_models.verifier.is_some() {
+        dst.gemini_models.verifier = src.gemini_models.verifier.clone();
+    }
+    if src.category_providers.quick.is_some() {
+        dst.category_providers.quick = src.category_providers.quick.clone();
+    }
+    if src.category_providers.research.is_some() {
+        dst.category_providers.research = src.category_providers.research.clone();
+    }
+    if src.category_providers.ops.is_some() {
+        dst.category_providers.ops = src.category_providers.ops.clone();
+    }
+    if src.category_providers.visual.is_some() {
+        dst.category_providers.visual = src.category_providers.visual.clone();
+    }
+    if src.category_providers.deep.is_some() {
+        dst.category_providers.deep = src.category_providers.deep.clone();
+    }
+    if src.cache_ttl_secs.is_some() {
+        dst.cache_ttl_secs = src.cache_ttl_secs;
+    }
+    dst.normalize();
+}
+
+impl ConfigOverride {
+    pub fn normalize(&mut self) {
+        if self.max_continuations == Some(0) {
+            self.max_continuations = None;
+        }
+        if let Some(cmds) = self.extra_verify_commands.as_mut() {
+            *cmds = cmds
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(paths) = self.ignore_dirty_paths.as_mut() {
+            *paths = paths
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(issues) = self.milestone_exclude_issues.as_mut() {
+            issues.retain(|&n| n > 0);
+            issues.sort_unstable();
+            issues.dedup();
+        }
+        if let Some(labels) = self.milestone_exclude_labels.as_mut() {
+            *labels = labels
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            labels.sort();
+            labels.dedup();
+        }
+        if self.milestone_cache_ttl_secs == Some(0) {
+            self.milestone_cache_ttl_secs = None;
+        }
+        if self.work_cache_ttl_secs == Some(0) {
+            self.work_cache_ttl_secs = None;
+        }
+        self.routing.normalize();
+    }
+
+    pub fn apply_to(&self, cfg: &mut ProjectConfig) {
+        let mut norm = self.clone();
+        norm.normalize();
+
+        if let Some(v) = norm.disabled {
+            cfg.disabled = v;
+        }
+        if let Some(v) = norm.max_continuations {
+            cfg.max_continuations = Some(v);
+        }
+        if let Some(v) = norm.extra_verify_commands {
+            cfg.extra_verify_commands = v;
+        }
+        if let Some(v) = norm.ignore_dirty_paths {
+            cfg.ignore_dirty_paths = v;
+        }
+        if let Some(v) = norm.require_peer_review {
+            cfg.require_peer_review = v;
+        }
+        if let Some(v) = norm.require_pr_merged {
+            cfg.require_pr_merged = v;
+        }
+        if let Some(v) = norm.require_issue_link {
+            cfg.require_issue_link = v;
+        }
+        if let Some(v) = norm.inject_github_templates {
+            cfg.inject_github_templates = v;
+        }
+        if let Some(v) = norm.check_comment_slop {
+            cfg.check_comment_slop = v;
+        }
+        if let Some(v) = norm.disable_quality_guard {
+            cfg.disable_quality_guard = v;
+        }
+        if let Some(v) = norm.require_swarm_verifier {
+            cfg.require_swarm_verifier = v;
+        }
+        if let Some(v) = norm.require_milestone {
+            cfg.require_milestone = Some(v);
+        }
+        if let Some(v) = norm.inject_github_milestones {
+            cfg.inject_github_milestones = v;
+        }
+        if let Some(v) = norm.milestone_exclude_issues {
+            cfg.milestone_exclude_issues = v;
+        }
+        if let Some(v) = norm.milestone_exclude_labels {
+            cfg.milestone_exclude_labels = v;
+        }
+        if let Some(v) = norm.milestone_cache_ttl_secs {
+            cfg.milestone_cache_ttl_secs = Some(v);
+        }
+        if let Some(v) = norm.check_github_duplicates {
+            cfg.check_github_duplicates = v;
+        }
+        if let Some(v) = norm.require_no_duplicates {
+            cfg.require_no_duplicates = Some(v);
+        }
+        if let Some(v) = norm.work_cache_ttl_secs {
+            cfg.work_cache_ttl_secs = Some(v);
+        }
+        if let Some(v) = norm.pre_tool_guards {
+            cfg.pre_tool_guards = v;
+        }
+        if let Some(v) = norm.inject_workspace_context {
+            cfg.inject_workspace_context = v;
+        }
+        if let Some(v) = norm.auto_promote_on_edit {
+            cfg.auto_promote_on_edit = v;
+        }
+        if let Some(v) = norm.context_rot_step_threshold {
+            cfg.context_rot_step_threshold = Some(v);
+        }
+        if let Some(v) = norm.context_rot_bytes_threshold {
+            cfg.context_rot_bytes_threshold = Some(v);
+        }
+        if !norm.routing.is_empty() {
+            merge_routing_override(&mut cfg.routing, &norm.routing);
+        }
+    }
+}
+
+fn resolve_global_config_path_from(
+    env_config: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(trimmed) = env_config.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    if let Some(trimmed) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(trimmed).is_absolute() {
+            return PathBuf::from(trimmed)
+                .join("agentworkflow")
+                .join(GLOBAL_CONFIG_FILE);
+        }
+    }
+    let home_dir = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    PathBuf::from(home_dir)
+        .join(".config")
+        .join("agentworkflow")
+        .join(GLOBAL_CONFIG_FILE)
+}
+
+/// Resolve global config path:
+/// `AGENTWORKFLOW_CONFIG` > absolute `XDG_CONFIG_HOME/agentworkflow/config.json` > `HOME/.config/agentworkflow/config.json`.
+pub fn resolve_global_config_path() -> PathBuf {
+    let env_config = env::var("AGENTWORKFLOW_CONFIG").ok();
+    let xdg_config_home = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    resolve_global_config_path_from(
+        env_config.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+enum OverrideReadOutcome {
+    Missing,
+    Invalid,
+    Valid(ConfigOverride),
+}
+
+fn parse_override_str(raw: &str) -> Option<ConfigOverride> {
     if raw.trim().is_empty() {
-        return ProjectConfig::default();
+        return Some(ConfigOverride::default());
     }
-    let val = match serde_json::from_str::<Value>(raw) {
-        Ok(v) if v.is_object() => v,
-        _ => return ProjectConfig::default(),
-    };
-    let mut cfg = match serde_json::from_value::<ProjectConfig>(val) {
-        Ok(c) => c,
-        Err(_) => return ProjectConfig::default(),
-    };
-    // Never let max_continuations: 0 silently disable loop-breakers unsafely.
-    if cfg.max_continuations == Some(0) {
-        cfg.max_continuations = None;
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    if !val.is_object() {
+        return None;
     }
-    cfg.extra_verify_commands = cfg
-        .extra_verify_commands
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    cfg.ignore_dirty_paths = cfg
-        .ignore_dirty_paths
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    cfg.milestone_exclude_issues.retain(|&n| n > 0);
-    cfg.milestone_exclude_issues.sort_unstable();
-    cfg.milestone_exclude_issues.dedup();
-    cfg.milestone_exclude_labels = cfg
-        .milestone_exclude_labels
-        .into_iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    cfg.milestone_exclude_labels.sort();
-    cfg.milestone_exclude_labels.dedup();
-    if cfg.milestone_cache_ttl_secs == Some(0) {
-        cfg.milestone_cache_ttl_secs = None;
+    let mut ov = serde_json::from_value::<ConfigOverride>(val).ok()?;
+    ov.normalize();
+    Some(ov)
+}
+
+#[cfg(test)]
+fn parse_config_str(raw: &str) -> ProjectConfig {
+    let mut cfg = ProjectConfig::default();
+    if let Some(ov) = parse_override_str(raw) {
+        ov.apply_to(&mut cfg);
     }
-    if cfg.work_cache_ttl_secs == Some(0) {
-        cfg.work_cache_ttl_secs = None;
-    }
-    cfg.routing.normalize();
     cfg
 }
 
-fn read_config_file(path: &Path) -> Option<ProjectConfig> {
+fn read_override_file(path: &Path) -> OverrideReadOutcome {
     let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(ProjectConfig::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return OverrideReadOutcome::Missing,
+        Err(_) => return OverrideReadOutcome::Invalid,
     };
     let meta = match file.metadata() {
         Ok(m) => m,
-        Err(_) => return Some(ProjectConfig::default()),
+        Err(_) => return OverrideReadOutcome::Invalid,
     };
     // Guard against directories, FIFOs, or unexpectedly huge files hanging hooks.
     if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return Some(ProjectConfig::default());
+        return OverrideReadOutcome::Invalid;
     }
     let mut raw = String::new();
     if file.read_to_string(&mut raw).is_err() {
-        return Some(ProjectConfig::default());
+        return OverrideReadOutcome::Invalid;
     }
-    Some(parse_config_str(&raw))
+    match parse_override_str(&raw) {
+        Some(ov) => OverrideReadOutcome::Valid(ov),
+        None => OverrideReadOutcome::Invalid,
+    }
+}
+
+fn read_override_file_strict(path: &Path) -> io::Result<ConfigOverride> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ConfigOverride::default()),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("config path is not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "config exceeds {} bytes: {}",
+                MAX_CONFIG_BYTES,
+                path.display()
+            ),
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    if raw.trim().is_empty() {
+        return Ok(ConfigOverride::default());
+    }
+    let val = serde_json::from_str::<Value>(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt config {}: {}", path.display(), e),
+        )
+    })?;
+    if !val.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("config root must be a JSON object: {}", path.display()),
+        ));
+    }
+    let mut ov = serde_json::from_value::<ConfigOverride>(val).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid config fields in {}: {}", path.display(), e),
+        )
+    })?;
+    ov.normalize();
+    Ok(ov)
+}
+
+/// Persist updates to the global (or explicit) `config.json` atomically under lock.
+/// Refuses to overwrite corrupt, non-object, or oversized existing configs.
+pub fn save_global_config_override(
+    path_override: Option<&Path>,
+    update: impl FnOnce(&mut ConfigOverride),
+) -> io::Result<(PathBuf, ConfigOverride)> {
+    let path = path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_global_config_path);
+    let _lock = acquire_lock(&path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "config lock busy"))?;
+    let mut ov = read_override_file_strict(&path)?;
+    update(&mut ov);
+    ov.normalize();
+    atomic_write_json(&path, &ov)?;
+    Ok((path, ov))
 }
 
 fn resolve_start_dir(workspace_paths: &[String], cwd: Option<&str>) -> Option<PathBuf> {
@@ -162,17 +517,35 @@ fn resolve_start_dir(workspace_paths: &[String], cwd: Option<&str>) -> Option<Pa
     }
 }
 
-/// Walk up from the first non-empty workspace path (or `cwd`) looking for
-/// `.agentworkflow.json`, stopping at the `.git` root (after checking that
-/// directory) or filesystem root. Strictly fail-open to `ProjectConfig::default()`.
-pub fn load_project_config(workspace_paths: &[String], cwd: Option<&str>) -> ProjectConfig {
+/// Load merged project config: defaults -> global `config.json` -> nearest `.agentworkflow.json`.
+/// If the nearest `.agentworkflow.json` is corrupt/invalid, fails open to global+defaults
+/// without falling through to outer directories.
+pub fn load_project_config_with_global_path(
+    workspace_paths: &[String],
+    cwd: Option<&str>,
+    global_path: Option<&Path>,
+) -> ProjectConfig {
+    let mut cfg = ProjectConfig::default();
+    if let Some(gp) = global_path {
+        if let OverrideReadOutcome::Valid(global_ov) = read_override_file(gp) {
+            global_ov.apply_to(&mut cfg);
+        }
+    }
     let Some(mut dir) = resolve_start_dir(workspace_paths, cwd) else {
-        return ProjectConfig::default();
+        return cfg;
     };
     loop {
         let cfg_path = dir.join(PROJECT_CONFIG_FILE);
-        if let Some(cfg) = read_config_file(&cfg_path) {
-            return cfg;
+        match read_override_file(&cfg_path) {
+            OverrideReadOutcome::Valid(project_ov) => {
+                project_ov.apply_to(&mut cfg);
+                return cfg;
+            }
+            OverrideReadOutcome::Invalid => {
+                // Fail open to global+default without falling through to outer directories.
+                return cfg;
+            }
+            OverrideReadOutcome::Missing => {}
         }
         // Handle both `.git/` directories and `.git` worktree/submodule files.
         if fs::symlink_metadata(dir.join(".git")).is_ok() {
@@ -183,7 +556,15 @@ pub fn load_project_config(workspace_paths: &[String], cwd: Option<&str>) -> Pro
             None => break,
         }
     }
-    ProjectConfig::default()
+    cfg
+}
+
+/// Walk up from the first non-empty workspace path (or `cwd`) looking for
+/// `.agentworkflow.json`, layering over global `config.json` and stopping at the
+/// `.git` root (after checking that directory) or filesystem root.
+pub fn load_project_config(workspace_paths: &[String], cwd: Option<&str>) -> ProjectConfig {
+    let global_path = resolve_global_config_path();
+    load_project_config_with_global_path(workspace_paths, cwd, Some(&global_path))
 }
 
 /// Normalize path separators (`\` -> `/`), collapse duplicate `/`, and strip `./` segments.
@@ -481,6 +862,26 @@ impl ProjectConfig {
         self.work_cache_ttl_secs
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_WORK_CACHE_TTL_SECS)
+    }
+
+    /// Returns the effective context-rot step threshold (`None` when unset => `Some(40)`,
+    /// `Some(0)` => `None` disabled, `Some(n)` => `Some(n)`).
+    pub fn effective_context_rot_steps(&self) -> Option<usize> {
+        match self.context_rot_step_threshold {
+            None => Some(DEFAULT_CONTEXT_ROT_STEPS),
+            Some(0) => None,
+            Some(n) => Some(n),
+        }
+    }
+
+    /// Returns the effective context-rot byte threshold (`None` when unset => `Some(512 KiB)`,
+    /// `Some(0)` => `None` disabled, `Some(n)` => `Some(n)`).
+    pub fn effective_context_rot_bytes(&self) -> Option<u64> {
+        match self.context_rot_bytes_threshold {
+            None => Some(DEFAULT_CONTEXT_ROT_BYTES),
+            Some(0) => None,
+            Some(n) => Some(n),
+        }
     }
 
     /// Returns `true` if `path` matches any configured entry in `ignore_dirty_paths`
@@ -1117,5 +1518,115 @@ mod tests {
         }
         assert!(cfg.matches_extra_verify_command("pytest -v"));
         assert!(cfg.matches_extra_verify_command("just test --verbose"));
+    }
+
+    #[test]
+    fn context_rot_and_wave1_guard_fields_default_and_override() {
+        let def = ProjectConfig::default();
+        assert!(def.pre_tool_guards);
+        assert!(def.inject_workspace_context);
+        assert!(def.auto_promote_on_edit);
+        assert_eq!(def.context_rot_step_threshold, None);
+        assert_eq!(def.context_rot_bytes_threshold, None);
+        assert_eq!(def.effective_context_rot_steps(), Some(DEFAULT_CONTEXT_ROT_STEPS));
+        assert_eq!(def.effective_context_rot_bytes(), Some(DEFAULT_CONTEXT_ROT_BYTES));
+
+        let disabled = parse_config_str(
+            r#"{
+                "pre_tool_guards": false,
+                "inject_workspace_context": false,
+                "auto_promote_on_edit": false,
+                "context_rot_step_threshold": 0,
+                "context_rot_bytes_threshold": 0
+            }"#,
+        );
+        assert!(!disabled.pre_tool_guards);
+        assert!(!disabled.inject_workspace_context);
+        assert!(!disabled.auto_promote_on_edit);
+        assert_eq!(disabled.effective_context_rot_steps(), None);
+        assert_eq!(disabled.effective_context_rot_bytes(), None);
+
+        let custom = parse_config_str(
+            r#"{"context_rot_step_threshold": 25, "context_rot_bytes_threshold": 102400}"#,
+        );
+        assert_eq!(custom.effective_context_rot_steps(), Some(25));
+        assert_eq!(custom.effective_context_rot_bytes(), Some(102_400));
+    }
+
+    #[test]
+    fn global_and_project_config_layering_and_strict_save() {
+        assert_eq!(
+            resolve_global_config_path_from(
+                Some("/tmp/explicit.json"),
+                Some("/tmp/xdg"),
+                Some("/tmp/home")
+            ),
+            PathBuf::from("/tmp/explicit.json")
+        );
+        assert_eq!(
+            resolve_global_config_path_from(None, Some("/tmp/xdg"), Some("/tmp/home")),
+            PathBuf::from("/tmp/xdg/agentworkflow/config.json")
+        );
+        assert_eq!(
+            resolve_global_config_path_from(None, Some("relative/xdg"), Some("/tmp/home")),
+            PathBuf::from("/tmp/home/.config/agentworkflow/config.json")
+        );
+
+        let td = TestDir::new("global-layer");
+        let global_path = td.0.join("global").join("config.json");
+        let repo = td.0.join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        let (saved_path, saved_ov) = save_global_config_override(Some(&global_path), |ov| {
+            ov.max_continuations = Some(5);
+            ov.require_peer_review = Some(true);
+            ov.pre_tool_guards = Some(false);
+            ov.routing.mode = Some("hybrid".to_string());
+        })
+        .unwrap();
+        assert_eq!(saved_path, global_path);
+        assert_eq!(saved_ov.max_continuations, Some(5));
+
+        // Project overrides only a subset; global settings remain active.
+        fs::write(
+            repo.join(PROJECT_CONFIG_FILE),
+            r#"{"require_issue_link": true, "pre_tool_guards": true, "routing": {"deepseek_enabled": false}}"#,
+        )
+        .unwrap();
+        let merged = load_project_config_with_global_path(
+            &[sub.to_string_lossy().into_owned()],
+            None,
+            Some(&global_path),
+        );
+        assert_eq!(merged.max_continuations, Some(5));
+        assert!(merged.require_peer_review);
+        assert!(merged.require_issue_link);
+        assert!(merged.pre_tool_guards);
+        assert_eq!(merged.routing.mode.as_deref(), Some("hybrid"));
+        assert_eq!(merged.routing.deepseek_enabled, Some(false));
+
+        // Corrupt nearest .agentworkflow.json fails open to global+default without falling through to repo root!
+        fs::write(sub.join(PROJECT_CONFIG_FILE), "{corrupt").unwrap();
+        let corrupt_sub = load_project_config_with_global_path(
+            &[sub.to_string_lossy().into_owned()],
+            None,
+            Some(&global_path),
+        );
+        assert_eq!(corrupt_sub.max_continuations, Some(5));
+        assert!(corrupt_sub.require_peer_review);
+        assert!(!corrupt_sub.pre_tool_guards);
+        assert!(!corrupt_sub.require_issue_link);
+
+        // Strict save refuses to clobber corrupt global config.
+        let corrupt_global = td.0.join("corrupt-global.json");
+        fs::write(&corrupt_global, "{not valid json").unwrap();
+        let err = save_global_config_override(Some(&corrupt_global), |ov| {
+            ov.disabled = Some(true);
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&corrupt_global).unwrap(), "{not valid json");
     }
 }

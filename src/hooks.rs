@@ -3279,7 +3279,8 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                     effective_input.clone(),
                 )
             }
-            Some(HarnessNotification::InterThreadMessage { body }) => {
+            Some(HarnessNotification::InterThreadMessage { body })
+            | Some(HarnessNotification::ScheduledTask { body }) => {
                 let c = classify_effective_prompt(&body);
                 state.turn_intent = c.intent.clone();
                 state.turn_read_only = c.read_only;
@@ -3293,6 +3294,15 @@ pub fn handle_pre_invocation(payload: &Value, state_dir: Option<&Path>) -> Value
                     save = true;
                 }
                 (c, save, body)
+            }
+            Some(HarnessNotification::HarnessNoise { .. }) => {
+                state.turn_read_only = true;
+                state.turn_intent = "read_only".to_string();
+                (
+                    read_only_harness_classification("harness_noise"),
+                    status == LoadStatus::Ok,
+                    effective_input.clone(),
+                )
             }
             None => {
                 let c = classify_effective_prompt(&effective_input);
