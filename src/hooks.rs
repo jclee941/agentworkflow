@@ -2121,6 +2121,14 @@ pub(crate) fn build_duplicate_directive_hint(
             .map(|s| s.to_string())
             .collect();
 
+        let exclude_issue_numbers: Vec<u64> = state
+            .issues
+            .linked
+            .iter()
+            .map(|i| i.number)
+            .filter(|&n| n >= 1)
+            .collect();
+
         let exclude_pr_numbers: Vec<u64> = state
             .pr
             .number
@@ -2136,7 +2144,7 @@ pub(crate) fn build_duplicate_directive_hint(
                 body: "",
                 issue_refs: &issue_refs,
                 files: &dirty_files,
-                exclude_issue_numbers: &[],
+                exclude_issue_numbers: &exclude_issue_numbers,
                 exclude_pr_numbers: &exclude_pr_numbers,
                 acked_numbers: &state.issues.acked_duplicate_numbers,
                 workspace_paths: effective_ws,
@@ -5290,6 +5298,70 @@ mod tests {
             msg_stale.contains("check-dup --refresh"),
             "msg_stale: {}",
             msg_stale
+        );
+
+        // 4. Session's own linked assigned/in-progress issue must NOT self-warn active-claim or dup-issue,
+        //    while still warning on a competing open PR#44 targeting that issue.
+        cache_store
+            .upsert_repo(
+                "owner/repo",
+                vec![crate::dup::CachedGithubIssue {
+                    number: 12,
+                    title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+                    state: "open".to_string(),
+                    labels: vec!["in-progress".to_string()],
+                    assignees: vec!["bob".to_string()],
+                    milestone_number: None,
+                    updated_at: String::new(),
+                }],
+                vec![crate::dup::CachedGithubPr {
+                    number: 44,
+                    title: "feat(hooks): duplicate issue and work detection".to_string(),
+                    state: "open".to_string(),
+                    draft: false,
+                    head_ref: "feat/dup-hooks".to_string(),
+                    closes_issues: vec![12],
+                    assignees: vec!["alice".to_string()],
+                    labels: Vec::new(),
+                    files: vec!["src/hooks.rs".to_string(), "src/codex.rs".to_string()],
+                    updated_at: String::new(),
+                }],
+            )
+            .unwrap();
+        let store = BoulderStore::new(Some(&state_dir));
+        let (mut linked_state, _) = store.load("c-dup-self");
+        linked_state.issues.linked.push(crate::github::LinkedIssue {
+            number: 12,
+            repo: "owner/repo".to_string(),
+            url: "https://github.com/owner/repo/issues/12".to_string(),
+            title: "중복 이슈 및 중복 작업 감지 훅 통합".to_string(),
+            status: "open".to_string(),
+            board_added: false,
+            labels: Vec::new(),
+            milestone: String::new(),
+            milestone_number: None,
+            updated_at: 1.0,
+        });
+        store.save(&mut linked_state).unwrap();
+
+        let pre_self = handle_pre_invocation(
+            &json!({
+                "conversationId": "c-dup-self",
+                "workspacePaths": [ws],
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "#12 중복 이슈 및 중복 작업 감지 훅 통합 수정해줘"
+            }),
+            Some(&state_dir),
+        );
+        let msg_self = pre_self["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg_self.contains("PR#44(work-collision)"), "msg_self: {}", msg_self);
+        assert!(
+            !msg_self.contains("active-claim") && !msg_self.contains("#12(dup-issue)"),
+            "own linked issue must not self-match: {}",
+            msg_self
         );
     }
 

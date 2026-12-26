@@ -2371,6 +2371,7 @@ fn cmd_issue_check_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
         exclude_pr_numbers.push(n);
     }
 
+    let exclude_linked_issues = title.trim().is_empty();
     if let Some(ref id) = cid {
         let store = BoulderStore::new(state_dir);
         let (st, load_status) = store.load(id);
@@ -2381,6 +2382,9 @@ fn cmd_issue_check_dup(args: &[String], state_dir: Option<&Path>) -> i32 {
         for linked in &st.issues.linked {
             if linked.number >= 1 {
                 issue_refs.push(linked.number);
+                if exclude_linked_issues {
+                    exclude_issue_numbers.push(linked.number);
+                }
             }
         }
         for &n in &st.issues.pr_closes_refs {
@@ -6515,12 +6519,9 @@ exit 1
             run_args(&sd, &["issue", "check-dup", "-c", "c-dup", "--strict"]),
             1
         );
-        // Ack PR#50 and issue #42 -> exit 0.
+        // Ack only competing PR#50 (own linked issue #42 is excluded automatically) -> exit 0.
         assert_eq!(
-            run_args(
-                &sd,
-                &["issue", "ack-dup", "-c", "c-dup", "--number", "50", "--number", "42"]
-            ),
+            run_args(&sd, &["issue", "ack-dup", "-c", "c-dup", "--number", "50"]),
             0
         );
         assert_eq!(
