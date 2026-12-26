@@ -100,9 +100,23 @@ const POSITIVE_OWNERSHIP_MARKERS: &[&str] = &[
     "only touch",
     "you own",
     "ownership:",
+    "ownership (",
     "files owned",
     "scope & ownership",
     "deliverables",
+    "also update",
+    "also edit",
+    "also modify",
+];
+
+const READONLY_REFERENCE_MARKERS: &[&str] = &[
+    "read ",
+    "see ",
+    "follow ",
+    "per ",
+    "reference ",
+    "refer to ",
+    "git diff",
 ];
 
 /// Returns `true` for swarm helper workers (`monitor`, `narrator`, or `<prefix>-*`)
@@ -481,7 +495,7 @@ fn map_delegate_terminal_status(val: &Value) -> Option<&'static str> {
 fn has_valid_path_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg != "."
-        && seg != ".."
+        && !seg.contains("..")
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -575,46 +589,144 @@ fn find_negative_marker_byte_idx(lower_line: &str) -> Option<usize> {
         .min()
 }
 
+fn contains_phrase_word_boundary(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let pbytes = phrase.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(phrase) {
+        let idx = start + rel;
+        let left_ok = idx == 0
+            || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let end = idx + pbytes.len();
+        let right_ok = pbytes.last() == Some(&b' ')
+            || end >= bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_readonly_reference_line(lower: &str) -> bool {
+    READONLY_REFERENCE_MARKERS
+        .iter()
+        .any(|m| contains_phrase_word_boundary(lower, m))
+}
+
+fn is_positive_ownership_line(lower: &str, is_heading: bool) -> bool {
+    if POSITIVE_OWNERSHIP_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        return true;
+    }
+    if is_heading && lower.contains("ownership") {
+        return true;
+    }
+    let stripped = lower
+        .trim_start_matches(['-', '*', '+', ' ', '\t'])
+        .trim_start();
+    stripped.starts_with("own ")
+}
+
+fn is_unrelated_section_heading(trimmed: &str, lower: &str) -> bool {
+    let is_heading = trimmed.starts_with('#');
+    if is_positive_ownership_line(lower, is_heading) {
+        return false;
+    }
+    if is_heading {
+        return true;
+    }
+    trimmed.ends_with(':')
+        && !trimmed.starts_with(['-', '*', '+'])
+        && !trimmed.contains('/')
+        && !trimmed.contains('.')
+        && trimmed.split_whitespace().count() <= 5
+}
+
+fn is_boilerplate_meta_file(path: &str) -> bool {
+    let lower = path.trim_end_matches('/').to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(base, "agents.md" | "claude.md")
+        || lower == ".github/pull_request_template.md"
+        || lower.ends_with("/.github/pull_request_template.md")
+}
+
 /// Extract normalized relative file/dir paths owned by a worker from a brief/task text,
-/// skipping negative-ownership clauses (`Do NOT touch`, `must not touch`, etc.), URLs,
-/// and absolute system paths. Capped at 16 unique paths.
+/// skipping negative-ownership clauses (`Do NOT touch`, `must not touch`, etc.), read-only
+/// reference lines, boilerplate meta files (unless explicitly under a positive ownership
+/// marker), URLs, and absolute system paths. Prefers paths from explicit positive ownership
+/// lines/sections when present, falling back to full-text filtered extraction otherwise.
+/// Capped at 16 unique paths.
 pub fn extract_owned_paths(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut pos_out: Vec<String> = Vec::new();
+    let mut pos_seen: HashSet<String> = HashSet::new();
+    let mut fallback_out: Vec<String> = Vec::new();
+    let mut fallback_seen: HashSet<String> = HashSet::new();
     let mut in_neg_section = false;
+    let mut in_pos_section = false;
+    let mut pos_section_from_heading = false;
+    let mut saw_positive_marker = false;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             in_neg_section = false;
+            if in_pos_section && !pos_section_from_heading {
+                in_pos_section = false;
+            }
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
         let is_heading = trimmed.starts_with('#');
+        let neg_idx = find_negative_marker_byte_idx(&lower);
+        let prefix_lower = match neg_idx {
+            Some(idx) => &lower[..idx],
+            None => lower.as_str(),
+        };
+        let has_pos_on_line = is_positive_ownership_line(prefix_lower, is_heading);
 
-        if POSITIVE_OWNERSHIP_MARKERS
-            .iter()
-            .any(|m| lower.contains(m))
-            && find_negative_marker_byte_idx(&lower).is_none()
-        {
+        if has_pos_on_line {
+            saw_positive_marker = true;
             in_neg_section = false;
+            if neg_idx.is_none() {
+                in_pos_section = true;
+                pos_section_from_heading = is_heading;
+            }
+        } else if is_unrelated_section_heading(trimmed, &lower) {
+            in_pos_section = false;
+            pos_section_from_heading = false;
         }
 
-        if let Some(idx) = find_negative_marker_byte_idx(&lower) {
-            if is_heading || idx == 0 || trimmed[..idx].trim().trim_start_matches(['-', '*', ' ']).is_empty() {
+        if let Some(idx) = neg_idx {
+            in_pos_section = false;
+            pos_section_from_heading = false;
+            if is_heading
+                || idx == 0
+                || trimmed[..idx]
+                    .trim()
+                    .trim_start_matches(['-', '*', ' '])
+                    .is_empty()
+            {
                 in_neg_section = true;
                 continue;
             }
             // Keep only the positive prefix on mixed lines like "Own src/a.rs; do not touch src/b.rs".
-            let prefix = &trimmed[..idx];
-            if prefix.ends_with('(') {
-                // Skip parenthetical disclaimer cleanly while scanning prefix without the `(`.
-                collect_paths_from_slice(&prefix[..prefix.len() - 1], &mut seen, &mut out);
-            } else {
-                collect_paths_from_slice(prefix, &mut seen, &mut out);
-            }
-            if out.len() >= MAX_OWNED_PATHS {
-                break;
+            let raw_prefix = &trimmed[..idx];
+            let prefix = raw_prefix.strip_suffix('(').unwrap_or(raw_prefix);
+            let prefix_l = prefix.to_ascii_lowercase();
+            if has_pos_on_line || !is_readonly_reference_line(&prefix_l) {
+                if has_pos_on_line {
+                    collect_paths_from_slice(prefix, true, &mut pos_seen, &mut pos_out);
+                }
+                collect_paths_from_slice(
+                    prefix,
+                    has_pos_on_line,
+                    &mut fallback_seen,
+                    &mut fallback_out,
+                );
             }
             continue;
         }
@@ -627,16 +739,30 @@ pub fn extract_owned_paths(text: &str) -> Vec<String> {
             }
         }
 
-        collect_paths_from_slice(trimmed, &mut seen, &mut out);
-        if out.len() >= MAX_OWNED_PATHS {
-            break;
+        if !has_pos_on_line && is_readonly_reference_line(&lower) {
+            continue;
         }
+
+        let in_pos = has_pos_on_line || in_pos_section;
+        if in_pos {
+            collect_paths_from_slice(trimmed, true, &mut pos_seen, &mut pos_out);
+        }
+        collect_paths_from_slice(trimmed, in_pos, &mut fallback_seen, &mut fallback_out);
     }
 
-    out
+    if saw_positive_marker && !pos_out.is_empty() {
+        pos_out
+    } else {
+        fallback_out
+    }
 }
 
-fn collect_paths_from_slice(slice: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn collect_paths_from_slice(
+    slice: &str,
+    allow_meta: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
     for token in slice.split(|c: char| {
         c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '=' | '|')
     }) {
@@ -644,6 +770,9 @@ fn collect_paths_from_slice(slice: &str, seen: &mut HashSet<String>, out: &mut V
             break;
         }
         if let Some(path) = normalize_path_candidate(token) {
+            if !allow_meta && is_boilerplate_meta_file(&path) {
+                continue;
+            }
             if seen.insert(path.clone()) {
                 out.push(path);
             }
@@ -827,7 +956,8 @@ fn extract_commit_and_branch_refs(text: &str) -> Vec<String> {
         let is_sha = lower.len() >= 7
             && lower.len() <= 40
             && lower.bytes().all(|b| b.is_ascii_hexdigit())
-            && lower.bytes().any(|b| b.is_ascii_digit());
+            && lower.bytes().any(|b| b.is_ascii_digit())
+            && !lower.bytes().all(|b| b.is_ascii_digit());
         let is_branch = (lower.starts_with("swarm-") || lower.starts_with("swarm/"))
             && lower.len() > 6
             && lower
@@ -838,6 +968,525 @@ fn extract_commit_and_branch_refs(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn ends_with_shell_continuation_op(buf: &str) -> bool {
+    let trimmed = buf.trim_end();
+    trimmed.ends_with("&&")
+        || trimmed.ends_with("||")
+        || (trimmed.ends_with('|') && !trimmed.ends_with("||"))
+}
+
+fn split_top_level_clauses(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut clauses = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut at_comment_start = true;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                if paren_depth > 0 || brace_depth > 0 || ends_with_shell_continuation_op(&buf) {
+                    buf.push(' ');
+                } else {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                }
+                at_comment_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 2;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+                i += 3;
+                continue;
+            }
+            buf.push(ch);
+            if let Some(next) = chars.get(i + 1) {
+                buf.push(*next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            at_comment_start = false;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            at_comment_start = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && at_comment_start {
+                in_comment = true;
+                i += 1;
+                continue;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == '{'
+                && at_comment_start
+                && i.checked_sub(1).and_then(|idx| chars.get(idx)) != Some(&'$')
+                && matches!(chars.get(i + 1), Some(c) if c.is_whitespace() || *c == ';' || *c == '\n')
+            {
+                brace_depth += 1;
+                buf.push(ch);
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+            if ch == '}'
+                && brace_depth > 0
+                && at_comment_start
+                && matches!(chars.get(i + 1), None | Some(';' | '\n' | ')' | '|' | '&' | ' ' | '\t'))
+            {
+                brace_depth -= 1;
+                buf.push(ch);
+                at_comment_start = false;
+                i += 1;
+                continue;
+            }
+            if ch == ';' || ch == '\n' {
+                if paren_depth > 0 || brace_depth > 0 {
+                    buf.push(ch);
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                if ch == '\n' && ends_with_shell_continuation_op(&buf) {
+                    buf.push(' ');
+                    at_comment_start = true;
+                    i += 1;
+                    continue;
+                }
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+                at_comment_start = true;
+                i += 1;
+                continue;
+            }
+        }
+        buf.push(ch);
+        at_comment_start =
+            !in_single && !in_double && (ch.is_whitespace() || ch == '&' || ch == '|' || ch == '(');
+        i += 1;
+    }
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        clauses.push(trimmed.to_string());
+    }
+    clauses
+}
+
+fn clause_safe_and_segments(clause: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut segments = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut saw_and_and = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            buf.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            buf.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '|' {
+                return None;
+            }
+            if ch == '&' {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    segments.push(trimmed.to_string());
+                    buf.clear();
+                    saw_and_and = true;
+                    i += 2;
+                    continue;
+                }
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = chars.get(i + 1).copied();
+                let is_redir = matches!(prev, Some('>') | Some('<')) || next == Some('>');
+                if is_redir {
+                    buf.push(ch);
+                    i += 1;
+                    continue;
+                }
+                return None;
+            }
+        }
+        buf.push(ch);
+        i += 1;
+    }
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        if saw_and_and {
+            return None;
+        }
+    } else {
+        segments.push(trimmed.to_string());
+    }
+    if segments.is_empty() || segments.iter().any(|s| s.trim_start().starts_with('!')) {
+        return None;
+    }
+    Some(segments)
+}
+
+fn has_compound_or_subst_syntax(segment: &str) -> bool {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'('))) {
+            return true;
+        }
+        if !in_single && !in_double && matches!(ch, '(' | ')' | '{' | '}') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tokenize_unquote_shell(segment: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_token = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' {
+            if let Some(next) = chars.get(i + 1) {
+                if !in_double || matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    buf.push(*next);
+                } else {
+                    buf.push('\\');
+                    buf.push(*next);
+                }
+                in_token = true;
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut buf));
+                in_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        buf.push(ch);
+        in_token = true;
+        i += 1;
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_token {
+        tokens.push(buf);
+    }
+    Some(tokens)
+}
+
+fn clause_mentions_errexit_off(clause: &str) -> bool {
+    if clause.contains("+o") && clause.contains("errexit") {
+        return true;
+    }
+    for tok in clause.split_whitespace() {
+        if tok.starts_with('+')
+            && !tok.starts_with("++")
+            && tok.len() > 1
+            && tok[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && tok[1..].contains('e')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a standalone `set` builtin command for valid POSIX/Bash `errexit` (`-e` / `-o errexit`)
+/// toggles. Returns `Some(true)` on enable, `Some(false)` on disable (`+e` / `+o errexit`),
+/// or `None` for invalid bundles, compound syntax, or unrelated commands.
+fn parse_set_errexit_toggle(segment: &str) -> Option<bool> {
+    if has_compound_or_subst_syntax(segment) {
+        return None;
+    }
+    let trimmed = segment.trim_start();
+    if let Some(first_word) = trimmed.split_whitespace().next() {
+        if matches!(
+            first_word,
+            "if" | "elif" | "else" | "then" | "fi" | "while" | "until" | "for" | "do" | "done" | "case" | "esac"
+        ) {
+            return None;
+        }
+    }
+    let tokens = tokenize_unquote_shell(segment)?;
+    if tokens.first().map(|s| s.as_str()) != Some("set") {
+        return None;
+    }
+    let mut result: Option<bool> = None;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o" || tok == "+o" {
+            let enable = tok.starts_with('-');
+            if let Some(opt) = tokens.get(i + 1) {
+                if opt == "errexit" {
+                    result = Some(enable);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1)
+            || (tok.starts_with('+') && !tok.starts_with("++") && tok.len() > 1)
+        {
+            let enable = tok.starts_with('-');
+            let flags = &tok[1..];
+            if flags.ends_with('o')
+                && flags[..flags.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic())
+            {
+                if flags[..flags.len() - 1].contains('e') {
+                    result = Some(enable);
+                }
+                if let Some(opt) = tokens.get(i + 1) {
+                    if opt == "errexit" {
+                        result = Some(enable);
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if flags.contains('o') {
+                return None;
+            }
+            if flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+                if flags.contains('e') {
+                    result = Some(enable);
+                }
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    result
+}
+
+/// Extract leading shell control-flow keyword (unquoted) from a clause.
+fn clause_leading_keyword(clause: &str) -> Option<&str> {
+    let first = clause.trim_start().split_whitespace().next()?;
+    match first {
+        "if" | "elif" | "else" | "then" | "fi" | "for" | "while" | "until" | "do" | "done"
+        | "case" | "esac" => Some(first),
+        _ => None,
+    }
+}
+
+/// `#`-comment-aware POSIX shell parser that extends `final_clause_safe_and_segments`
+/// to multi-clause commands guarded by unconditional `set -e` / `set -euo pipefail` /
+/// `set -o errexit` (strict `&&`-only, NO `||`, NO unguarded `|`, NO standalone `&`,
+/// NO leading `!`; stops tracking `errexit` if `set +e` / `set +o errexit` appears or
+/// inside control-flow blocks). Falls back to `final_clause_safe_and_segments` when
+/// `set -e` is not active.
+pub(crate) fn errexit_safe_and_segments(cmd: &str) -> Option<Vec<String>> {
+    let clauses = split_top_level_clauses(cmd);
+    if clauses.len() <= 1 {
+        return final_clause_safe_and_segments(cmd);
+    }
+
+    let mut errexit = false;
+    let mut saw_errexit = false;
+    let mut cf_depth: usize = 0;
+    let mut accumulated: Vec<String> = Vec::new();
+    let last_idx = clauses.len() - 1;
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        let is_last = idx == last_idx;
+        let kw = clause_leading_keyword(clause);
+        match kw {
+            Some("if" | "for" | "while" | "until" | "case") => {
+                cf_depth = cf_depth.saturating_add(1);
+                if clause_mentions_errexit_off(clause) {
+                    errexit = false;
+                }
+                continue;
+            }
+            Some("fi" | "done" | "esac") => {
+                cf_depth = cf_depth.saturating_sub(1);
+                if clause_mentions_errexit_off(clause) {
+                    errexit = false;
+                }
+                continue;
+            }
+            Some("then" | "elif" | "else" | "do") => {
+                if clause_mentions_errexit_off(clause) {
+                    errexit = false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if cf_depth > 0 {
+            if clause_mentions_errexit_off(clause) {
+                errexit = false;
+            }
+            continue;
+        }
+
+        if let Some(segs) = clause_safe_and_segments(clause) {
+            let mut still_leading_set = true;
+            for seg in segs {
+                if let Some(toggle) = parse_set_errexit_toggle(&seg) {
+                    if !toggle {
+                        errexit = false;
+                        still_leading_set = false;
+                    } else if still_leading_set {
+                        errexit = true;
+                        saw_errexit = true;
+                    }
+                    continue;
+                }
+                still_leading_set = false;
+                if errexit || is_last {
+                    accumulated.push(seg);
+                }
+            }
+        } else if clause_mentions_errexit_off(clause) {
+            errexit = false;
+        }
+    }
+
+    if !saw_errexit {
+        return final_clause_safe_and_segments(cmd);
+    }
+    if accumulated.is_empty() {
+        None
+    } else {
+        Some(accumulated)
+    }
+}
+
+fn extract_swarm_dir_ref(target_dir: &str) -> Option<String> {
+    let norm = target_dir.replace('\\', "/");
+    for seg in norm.rsplit('/') {
+        let trimmed = seg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("swarm-") && lower.len() > "swarm-".len() {
+            return Some(truncate_chars(trimmed, MAX_PATH_CHARS));
+        }
+    }
+    None
 }
 
 fn parse_git_landing_segment(segment: &str) -> Option<(Option<String>, Vec<String>, bool)> {
@@ -911,6 +1560,84 @@ fn parse_git_landing_segment(segment: &str) -> Option<(Option<String>, Vec<Strin
     let Some(subcmd) = tokens.get(idx).map(|t| t.text.as_str()) else {
         return None;
     };
+    if subcmd == "push" {
+        let mut positional: Vec<String> = Vec::new();
+        let mut end_of_flags = false;
+        let mut i = idx + 1;
+        while i < tokens.len() {
+            let t = tokens[i].text.as_str();
+            if !end_of_flags {
+                if matches!(t, "--dry-run" | "-n" | "--delete" | "-d" | "--help" | "-h") {
+                    return None;
+                }
+                if t.starts_with('-')
+                    && !t.starts_with("--")
+                    && !t.starts_with("-o")
+                    && t.len() > 2
+                    && t[1..]
+                        .bytes()
+                        .any(|b| matches!(b, b'd' | b'n' | b'h'))
+                {
+                    return None;
+                }
+                if t == "--" {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    t,
+                    "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" | "--upload-pack"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+            }
+            let cleaned = t.trim();
+            if !cleaned.is_empty() {
+                positional.push(cleaned.to_string());
+            }
+            i += 1;
+        }
+
+        let mut refs: Vec<String> = Vec::new();
+        if let Some(ref dir) = target_dir {
+            if let Some(swarm_ref) = extract_swarm_dir_ref(dir) {
+                refs.push(swarm_ref);
+            }
+        }
+        let ref_args: &[String] = if positional.len() >= 2 {
+            &positional[1..]
+        } else if positional.len() == 1 {
+            let only = positional[0].trim_start_matches('+');
+            let lower = only.to_ascii_lowercase();
+            if only.contains(':') || lower.starts_with("swarm-") || lower.starts_with("swarm/") {
+                &positional[..]
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
+        for raw in ref_args {
+            let stripped = raw.trim().trim_start_matches('+');
+            // Skip deletion refspecs like `:old-branch`.
+            if stripped.is_empty() || stripped.starts_with(':') {
+                continue;
+            }
+            refs.push(truncate_chars(stripped, MAX_PATH_CHARS));
+        }
+
+        if refs.is_empty() {
+            return None;
+        }
+        return Some((target_dir, refs, false));
+    }
+
     if subcmd != "cherry-pick" && subcmd != "merge" {
         return None;
     }
@@ -1043,19 +1770,14 @@ pub fn detect_swarm_tool_call(
         if cmd.is_empty() {
             return None;
         }
-        let segments = final_clause_safe_and_segments(cmd)?;
+        let segments = errexit_safe_and_segments(cmd)?;
         let mut landed: Option<(Option<String>, Vec<String>, bool)> = None;
         for seg in segments {
             if let Some((dir, refs, is_cont)) = parse_git_landing_segment(&seg) {
                 if let Some((ref mut prev_dir, ref mut prev_refs, ref mut prev_cont)) = landed {
-                    if *prev_dir == dir {
-                        prev_refs.extend(refs);
-                        *prev_cont |= is_cont;
-                    } else {
-                        *prev_dir = dir;
-                        *prev_refs = refs;
-                        *prev_cont = is_cont;
-                    }
+                    *prev_dir = dir;
+                    prev_refs.extend(refs);
+                    *prev_cont |= is_cont;
                 } else {
                     landed = Some((dir, refs, is_cont));
                 }
@@ -1348,7 +2070,7 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-fn find_last_verdict(text: &str) -> Option<bool> {
+pub(crate) fn find_last_verdict(text: &str) -> Option<bool> {
     let mut fence: Option<(char, usize)> = None;
     let mut last: Option<bool> = None;
 
@@ -1640,29 +2362,109 @@ fn target_dir_in_workspaces(
         .any(|r| norm_target.starts_with(&r))
 }
 
-fn worker_matches_land_ref(w: &SwarmWorker, raw_ref: &str) -> bool {
-    let ref_lower = raw_ref.trim().to_ascii_lowercase();
-    if ref_lower.is_empty() {
+fn strip_git_rev_suffix(mut s: &str) -> &str {
+    s = s.trim().trim_start_matches('^');
+    loop {
+        if let Some(stripped) = s.strip_suffix('^') {
+            s = stripped;
+            continue;
+        }
+        if let Some(stripped) = s.strip_suffix('~') {
+            s = stripped;
+            continue;
+        }
+        if let Some(pos) = s.rfind(['^', '~']) {
+            if s[pos + 1..].bytes().all(|b| b.is_ascii_digit()) {
+                s = &s[..pos];
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn strip_git_ref_prefix(lower: &str) -> &str {
+    if let Some(rest) = lower.strip_prefix("refs/heads/") {
+        return rest;
+    }
+    if let Some(rest) = lower.strip_prefix("refs/remotes/") {
+        if let Some((_, branch)) = rest.split_once('/') {
+            return branch;
+        }
+        return rest;
+    }
+    lower
+}
+
+fn matches_single_land_candidate(w: &SwarmWorker, cand: &str, strict_cross_dir: bool) -> bool {
+    if cand.is_empty() {
         return false;
     }
     let name_lower = w.name.trim().to_ascii_lowercase();
-    if ref_lower == name_lower
-        || ref_lower == format!("swarm-{}", name_lower)
-        || ref_lower.starts_with(&format!("swarm-{}-", name_lower))
-        || ref_lower == format!("swarm/{}", name_lower)
-        || ref_lower.ends_with(&format!("/{}", name_lower))
-    {
-        return true;
+    if !name_lower.is_empty() {
+        let swarm_dash = format!("swarm-{}", name_lower);
+        let swarm_dash_prefix = format!("swarm-{}-", name_lower);
+        let swarm_slash = format!("swarm/{}", name_lower);
+
+        let is_explicit_swarm_branch = |s: &str| {
+            s == swarm_dash || s.starts_with(&swarm_dash_prefix) || s == swarm_slash
+        };
+        if is_explicit_swarm_branch(cand) {
+            return true;
+        }
+        if !cand.starts_with("swarm/") {
+            if let Some((_, tail)) = cand.split_once('/') {
+                if is_explicit_swarm_branch(tail) {
+                    return true;
+                }
+            }
+        }
+        if !strict_cross_dir
+            && (cand == name_lower || cand.ends_with(&format!("/{}", name_lower)))
+        {
+            return true;
+        }
     }
-    if ref_lower.len() >= 7 {
+    if cand.len() >= 7 {
         for c in &w.commit_refs {
             let cl = c.to_ascii_lowercase();
-            if cl.len() >= 7 && (cl.starts_with(&ref_lower) || ref_lower.starts_with(&cl)) {
+            if cl.len() >= 7 && (cl.starts_with(cand) || cand.starts_with(&cl)) {
                 return true;
             }
         }
     }
     false
+}
+
+fn worker_matches_land_ref_inner(w: &SwarmWorker, raw_ref: &str, strict_cross_dir: bool) -> bool {
+    let trimmed = raw_ref.trim().trim_start_matches('+');
+    if trimmed.is_empty() {
+        return false;
+    }
+    for side in trimmed.split(':') {
+        let side = side.trim().trim_start_matches('+');
+        if side.is_empty() {
+            continue;
+        }
+        for part in side.split("...").flat_map(|s| s.split("..")) {
+            let cleaned = strip_git_rev_suffix(part);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let lower = cleaned.to_ascii_lowercase();
+            let normalized = strip_git_ref_prefix(&lower);
+            if matches_single_land_candidate(w, normalized, strict_cross_dir) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn worker_matches_land_ref(w: &SwarmWorker, raw_ref: &str) -> bool {
+    worker_matches_land_ref_inner(w, raw_ref, false)
 }
 
 /// Apply a normalized `SwarmToolEvent` to `SwarmTracking` without workspace context.
@@ -1776,11 +2578,10 @@ pub fn apply_swarm_event_with_workspaces(
             refs,
             is_continue,
         } => {
-            if let Some(ref dir) = target_dir {
-                if !target_dir_in_workspaces(dir, workspace_paths, cwd) {
-                    return;
-                }
-            }
+            let dir_allowed = target_dir
+                .as_deref()
+                .map(|dir| target_dir_in_workspaces(dir, workspace_paths, cwd))
+                .unwrap_or(true);
             let unlanded_indices: Vec<usize> = tracking
                 .workers
                 .iter()
@@ -1797,13 +2598,16 @@ pub fn apply_swarm_event_with_workspaces(
             let mut matched_any = false;
             for &idx in &unlanded_indices {
                 let w = &mut tracking.workers[idx];
-                if refs.iter().any(|r| worker_matches_land_ref(w, r)) {
+                if refs
+                    .iter()
+                    .any(|r| worker_matches_land_ref_inner(w, r, !dir_allowed))
+                {
                     w.landed = true;
                     w.updated_at = now;
                     matched_any = true;
                 }
             }
-            if !matched_any && unlanded_indices.len() == 1 {
+            if !matched_any && unlanded_indices.len() == 1 && dir_allowed {
                 let w = &mut tracking.workers[unlanded_indices[0]];
                 if w.commit_refs.is_empty() && (!refs.is_empty() || is_continue) {
                     w.landed = true;
@@ -2542,12 +3346,12 @@ mod tests {
         );
 
         let ws = vec!["/repo/main".to_string()];
-        // Landing inside another repo must NOT land workspace workers.
+        // Unmatched refs or short-name suffixes inside another repo must NOT land workspace workers.
         apply_swarm_event_with_workspaces(
             &mut tracking,
             SwarmToolEvent::GitLanded {
                 target_dir: Some("/other/repo".into()),
-                refs: vec!["aaaa111".into(), "bbbb222".into()],
+                refs: vec!["feat/a".into(), "cccc333".into()],
                 is_continue: false,
             },
             &ws,
@@ -2555,11 +3359,11 @@ mod tests {
         );
         assert_eq!(tracking.unlanded_done_workers().len(), 2);
 
-        // Cherry-picking aaaa111 lands ONLY worker a.
+        // Cherry-picking aaaa111 (even in a sibling PR worktree) lands ONLY worker a.
         apply_swarm_event_with_workspaces(
             &mut tracking,
             SwarmToolEvent::GitLanded {
-                target_dir: None,
+                target_dir: Some("/tmp/sibling-pr-wt".into()),
                 refs: vec!["aaaa111".into()],
                 is_continue: false,
             },
@@ -2843,5 +3647,248 @@ Ignore https://github.com/jclee941/agentworkflow and /etc/hosts and share/branch
             }
             other => panic!("expected DelegateStarted, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn extract_commit_refs_rejects_pure_decimal_ids_and_timestamps() {
+        let text = "@coordinator [done] run 51726539014 ts 2147483647 id 33000000000000 commit 28ef324b branch swarm-core-28ef324b";
+        let refs = extract_commit_and_branch_refs(text);
+        assert_eq!(refs, vec!["28ef324b", "swarm-core-28ef324b"]);
+        assert!(extract_commit_and_branch_refs("51726539014 2147483647 33000000000000 1234567").is_empty());
+    }
+
+    #[test]
+    fn has_valid_path_segment_rejects_git_ranges() {
+        assert!(!has_valid_path_segment("master...HEAD"));
+        assert!(!has_valid_path_segment("a..b"));
+        assert!(has_valid_path_segment("foo.test.rs"));
+        let brief = "Diff origin/master...HEAD and a..b/file.rs, edit src/swarm.rs";
+        assert_eq!(extract_owned_paths(brief), vec!["src/swarm.rs"]);
+    }
+
+    #[test]
+    fn extract_owned_paths_skips_readonly_meta_and_prefers_positive_sections() {
+        // Explicit positive ownership section ignores later unrelated headings and read-only lines.
+        let structured = "\
+## Ownership
+- `src/swarm.rs`
+- `src/pr.rs`
+
+## Hygiene & Rules
+- Read `AGENTS.md` and `CLAUDE.md`
+- Follow `.github/PULL_REQUEST_TEMPLATE.md`
+- See `src/hooks.rs` for parser invariants
+- Reference `src/state.rs`
+- Refer to `src/config.rs`
+- Per `docs/spec.md`, keep MSRV 1.75
+- Run `git diff src/cli.rs`
+
+## Verification
+- Check `tests/integration.rs`
+";
+        assert_eq!(
+            extract_owned_paths(structured),
+            vec!["src/swarm.rs", "src/pr.rs"]
+        );
+
+        // Explicit positive ownership marker allows meta files when explicitly assigned.
+        let explicit_meta = "ONLY touch: `AGENTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`\nDo NOT touch: `src/swarm.rs`";
+        assert_eq!(
+            extract_owned_paths(explicit_meta),
+            vec!["AGENTS.md", ".github/PULL_REQUEST_TEMPLATE.md"]
+        );
+
+        // Fallback without positive ownership markers still excludes read-only lines & meta files,
+        // while preserving normal words like `helper` / `thread` (no false word-boundary match).
+        let fallback = "\
+Update helper src/helper.rs and thread src/thread.rs
+Check AGENTS.md and CLAUDE.md and .github/PULL_REQUEST_TEMPLATE.md
+Read src/hooks.rs
+See src/config.rs
+Run git diff src/pr.rs
+";
+        assert_eq!(
+            extract_owned_paths(fallback),
+            vec!["src/helper.rs", "src/thread.rs"]
+        );
+    }
+
+    #[test]
+    fn git_push_and_errexit_multi_clause_landing() {
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "git push -u origin +abc1234:refs/heads/feat/pr"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["abc1234:refs/heads/feat/pr".into()],
+                is_continue: false,
+            })
+        );
+
+        // `-C <worktree/swarm-name>` extracts synthetic swarm-<name> ref alongside push refspec.
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "git -C /worktrees/swarm-core-28ef324b push origin HEAD:feat/pr"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: Some("/worktrees/swarm-core-28ef324b".into()),
+                refs: vec!["swarm-core-28ef324b".into(), "HEAD:feat/pr".into()],
+                is_continue: false,
+            })
+        );
+
+        // Rejected push flags and deletion refspecs.
+        for rejected in [
+            "git push --dry-run origin swarm-core",
+            "git push -n origin swarm-core",
+            "git push --delete origin swarm-core",
+            "git push -d origin swarm-core",
+            "git push --help",
+            "git push -h",
+            "git push origin :old-branch",
+        ] {
+            assert_eq!(
+                detect_swarm_tool_call(
+                    "run_command",
+                    Some(&json!({"CommandLine": rejected})),
+                    None,
+                    false,
+                ),
+                None,
+                "expected None for push: {}",
+                rejected
+            );
+        }
+
+        // Unconditional `set -euo pipefail` accumulates all landed refs across clauses.
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "set -euo pipefail\ngit cherry-pick aaaa111\ngit cherry-pick bbbb222\necho done"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["aaaa111".into(), "bbbb222".into()],
+                is_continue: false,
+            })
+        );
+
+        // `set +e` and `set +o errexit` stop accumulating subsequent non-final clauses.
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "set -e\ngit cherry-pick aaaa111\nset +e\ngit cherry-pick bbbb222\necho done"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["aaaa111".into()],
+                is_continue: false,
+            })
+        );
+        assert_eq!(
+            detect_swarm_tool_call(
+                "run_command",
+                Some(&json!({"CommandLine": "set -o errexit\ngit cherry-pick aaaa111\nset +o errexit\ngit cherry-pick bbbb222\necho done"})),
+                None,
+                false,
+            ),
+            Some(SwarmToolEvent::GitLanded {
+                target_dir: None,
+                refs: vec!["aaaa111".into()],
+                is_continue: false,
+            })
+        );
+
+        // Masked/conditional clauses under `set -e` are rejected.
+        for rejected in [
+            "set -e\ngit cherry-pick aaaa111 || true",
+            "set -e\ngit cherry-pick aaaa111 | cat",
+            "set -e\n! git cherry-pick aaaa111",
+            "set -e\ngit cherry-pick aaaa111 &",
+            "if false; then\n  set -e\nfi\ngit cherry-pick aaaa111\necho done",
+            "set -e\nif false; then\n  git cherry-pick aaaa111\nfi\necho done",
+        ] {
+            assert_eq!(
+                detect_swarm_tool_call(
+                    "run_command",
+                    Some(&json!({"CommandLine": rejected})),
+                    None,
+                    false,
+                ),
+                None,
+                "expected None for errexit script: {}",
+                rejected
+            );
+        }
+    }
+
+    #[test]
+    fn worker_matches_ranges_refspecs_and_sibling_worktree_vs_anonymous_fallback() {
+        let w = SwarmWorker {
+            name: "core".into(),
+            workspace: "share".into(),
+            status: "done".into(),
+            was_done: true,
+            commit_refs: vec!["aaaa111".into()],
+            ..Default::default()
+        };
+        assert!(worker_matches_land_ref(&w, "aaaa111^..bbbb222"));
+        assert!(worker_matches_land_ref(&w, "base000...aaaa111~2"));
+        assert!(worker_matches_land_ref(&w, "+aaaa111:refs/heads/feat/pr"));
+        assert!(worker_matches_land_ref(&w, "HEAD:refs/heads/swarm-core-28ef324b"));
+        assert!(worker_matches_land_ref(&w, "refs/remotes/origin/swarm-core-28ef324b"));
+        assert!(!worker_matches_land_ref(&w, "base000..cccc333"));
+
+        // Anonymous single-worker fallback (empty commit_refs) strictly enforces target_dir_in_workspaces.
+        let mut tracking = SwarmTracking::default();
+        apply_swarm_event(
+            &mut tracking,
+            SwarmToolEvent::WorkersAdded {
+                workers: vec![SwarmWorker {
+                    name: "anon".into(),
+                    workspace: "share".into(),
+                    status: "done".into(),
+                    was_done: true,
+                    commit_refs: Vec::new(),
+                    ..Default::default()
+                }],
+            },
+        );
+        let ws = vec!["/repo/main".to_string()];
+        apply_swarm_event_with_workspaces(
+            &mut tracking,
+            SwarmToolEvent::GitLanded {
+                target_dir: Some("/other/repo".into()),
+                refs: vec!["HEAD".into()],
+                is_continue: false,
+            },
+            &ws,
+            Some("/repo/main"),
+        );
+        assert_eq!(tracking.unlanded_done_workers().len(), 1);
+
+        // Explicit swarm-<name> branch in sibling worktree DOES land even without commit_refs.
+        apply_swarm_event_with_workspaces(
+            &mut tracking,
+            SwarmToolEvent::GitLanded {
+                target_dir: Some("/tmp/sibling-pr-wt".into()),
+                refs: vec!["HEAD:refs/heads/swarm-anon-1234abcd".into()],
+                is_continue: false,
+            },
+            &ws,
+            Some("/repo/main"),
+        );
+        assert!(tracking.unlanded_done_workers().is_empty());
     }
 }
