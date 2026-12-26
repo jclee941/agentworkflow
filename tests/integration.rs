@@ -4515,7 +4515,7 @@ esac
     );
 
     // 7. `issue check-dup --strict` and `issue audit --strict` (dirty exit 1, clean exit 0).
-    let chk_dirty = run_bin(
+    let chk_soft = run_bin(
         &[
             "issue",
             "check-dup",
@@ -4524,7 +4524,6 @@ esac
             "--title",
             "중복이슈 검사",
             "--refresh",
-            "--strict",
             "--gh-bin",
             &gh_bin,
             "--json",
@@ -4533,7 +4532,35 @@ esac
         &fake_home,
         None,
     );
-    assert_eq!(chk_dirty.status.code(), Some(1));
+    assert!(chk_soft.status.success(), "{}", String::from_utf8_lossy(&chk_soft.stderr));
+    let soft_val: Value = serde_json::from_slice(&chk_soft.stdout).unwrap();
+    assert!(
+        soft_val["candidates"].as_array().unwrap().iter().any(|c| c["number"] == 12),
+        "expected #12 candidate on Korean spacing variant: {}",
+        soft_val
+    );
+
+    let chk_dirty = run_bin(
+        &[
+            "issue",
+            "check-dup",
+            "--cwd",
+            &ws,
+            "--title",
+            "중복이슈 점검 개선",
+            "--strict",
+            "--json",
+        ],
+        &state_dir,
+        &fake_home,
+        None,
+    );
+    assert_eq!(
+        chk_dirty.status.code(),
+        Some(1),
+        "stdout: {}",
+        String::from_utf8_lossy(&chk_dirty.stdout)
+    );
     let chk_val: Value = serde_json::from_slice(&chk_dirty.stdout).unwrap();
     assert_eq!(chk_val["has_high_confidence"], true);
     assert_eq!(chk_val["clean"], false);

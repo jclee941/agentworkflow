@@ -200,6 +200,7 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "작성",
         "추가",
         "생성",
+        "등록",
         "삭제",
         "리팩터",
         "리팩토링",
@@ -255,6 +256,10 @@ fn has_action(compact: &str, lower: &str) -> bool {
         "run test",
         "run tests",
         "rewrite",
+        "file issue",
+        "file an issue",
+        "open pr",
+        "open a pr",
     ];
     compact == "ㅇㅇ"
         || contains_any_compact(compact, KO_TERMS)
