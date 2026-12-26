@@ -53,20 +53,20 @@ agentworkflow/
 ├── src/
 │   ├── lib.rs                         # 크레이트 공개 모듈 및 버전
 │   ├── main.rs                        # agentwf 진입점 (hook 고속 경로 포함)
-│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, swarm, edited_this_turn, active_blockers) 및 턴 디바운스
-│   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크 분류기 (외부 크레이트 0개)
+│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, swarm, edited_this_turn, active_blockers), TTL 정리(clear_older_than) 및 턴 디바운스
+│   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크·하네스 알림(HarnessNotification) 분류기
 │   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
 │   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
-│   ├── github.rs                      # GitHub 이슈·프로젝트 보드 추적, Closes #<n> 추출, .github/ 템플릿 탐색
-│   ├── swarm.rs                       # Swarm/Worktree 원장, 착지·검증 게이트, 소유권 충돌 감지, 반복 차단 에스컬레이션
+│   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json)·.git/config 저장소 감지·Closes #<n>·.github/ 템플릿 탐색
+│   ├── swarm.rs                       # Swarm/Worktree 원장, git push/범위/refspec 착지, 엄격 소유권 경로 추출, 반복 차단 에스컬레이션
 │   ├── routing.rs                     # Gemini+OpenCode DeepSeek 동적 모델 탐색·버전 랭킹·계층 설정·디렉티브 포맷터
-│   ├── hooks.rs                       # 엄격 protojson 핸들러 및 set -o pipefail 검증 파서(final_clause_verification_segments)
+│   ├── hooks.rs                       # 엄격 protojson 핸들러, 종료코드·임시경로 필터, set -o pipefail/set -e 검증 파서
 │   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
-│   ├── pr.rs                          # PR 수명주기 및 크로스 프로바이더 리뷰 게이트 추적 (`review_model` 포함)
-│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (`routing` 포함)
+│   ├── pr.rs                          # PR 수명주기(닫힘·마일스톤·응답 URL 추출)·명시 verdict 리뷰 게이트 추적
+│   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (마일스톤·routing 포함)
 │   ├── metrics.rs                     # 락 보호 fail-open 훅 메트릭(_metrics.json)
-│   └── cli.rs                         # status/init/pause/resume/done/clear/plan/issue/swarm/routing/pr/stats/hook/install CLI
+│   └── cli.rs                         # status/init/pause/resume/done/clear(--older-than)/plan/issue/milestone/swarm/routing/pr/stats/hook/install CLI
 ├── plugin/
 │   ├── plugin.json                    # Antigravity 플러그인 매니페스트
 │   ├── hooks.json                     # 생명주기 훅 등록 (단일 바이너리 탐색 + fail-open)
@@ -93,3 +93,12 @@ agentworkflow/
   - `routing.rs` / `agentwf routing status|refresh|set|clear-cache`: 전역(`~/.config/agentworkflow/routing.json`)·프로젝트(`.agentworkflow.json` `routing`)·환경변수(`AGENTWORKFLOW_ROUTING_MODE`, `AGENTWORKFLOW_DEEPSEEK_ENABLED`) 계층 설정과 `_models_cache.json` 동적 모델 카탈로그(fail-open, 훅 경로 서브프로세스 0회). 기본 `mode="gemini"`로 네이티브 Gemini `swarm` + 읽기 전용 `@verifier`(`gemini-4-neon-xhigh`)만 자동 주입합니다.
   - `PostToolUse`가 `orchestrator_capabilities` 응답(부분 `search`/`omittedModels` 병합 보존)을 자동 캐시하며, 프롬프트 명시(`"딥시크로"`) 또는 `mode=hybrid|deepseek` 설정 시에만 `parse_model_version` 기반 버전/티어 랭킹으로 최신 DeepSeek pro/flash 구현 워커를 하드코딩 없이 선택합니다. 리뷰는 항상 네이티브 Gemini `@verifier`(Codex에서는 `Antigravity delegate_task(role:'review')`)만 사용합니다(기존 `cross_review`/`review_*` JSON 키는 fail-open 무시).
   - `pr.rs` / `swarm.rs`가 `delegate_task`의 `driverKind` / 모델 접두사 기반 프로바이더 추론과 `review_model` · `DelegatedChild.model`을 추적합니다.
+- **Phase 8 (실관측 결함 7건 수정 · GitHub 마일스톤 · TTL 정리, 완료)**:
+  - **결함 #1 (종료코드/에러 판정)**: `detect_tool_result_error`가 구조화 종료코드(`exit_code`/`returncode`/`exitCode`), `is_error`/`success`/`status`/`error`, MCP `content[i].text`, 셸 응답 상단 헤더(`Command output:`/`---` 이전 3줄)의 비-0 종료코드를 공통 판정하며, 실패한 편집은 `dirty_files` 기록에서 제외합니다(`hooks.rs`·`codex.rs` 공용).
+  - **결함 #2 (임시/외부 편집 필터)**: `is_ephemeral_or_external_edit_path`로 `brain/` 아티팩트 경로와 워크스페이스 외부 절대경로를 쓰기(`PostToolUse`)와 읽기(`Stop`/`SessionStart`) 양쪽에서 걸러 기존 상태도 자동 정화합니다.
+  - **결함 #3 (검증 파서 & `errexit`)**: `set -e`/`set -euo pipefail`/`set -o errexit` 무조건적 다중 절(`errexit_safe_and_segments`)과 확장 검증 명령을 지원하되, `final_clause_safe_and_segments`의 `|` 엄격 차단 불변식은 유지합니다.
+  - **결함 #4 (Swarm 착지·ref·소유권 오탐 수정)**: 순수 숫자 SHA 거부, `..` 포함 git 범위 경로 거부, 읽기 전용 참조 라인·메타 파일 기본 제외(긍정 소유권 마커 하에서만 허용), `git push`/범위(`..`/`...`)/refspec(`+`, `SRC:DST`) 착지 매칭 및 형제 PR 워크트리에서의 명시적 매칭 인정을 구현합니다.
+  - **결함 #5 (하네스 알림 보호 & 읽기 전용 Guard 4)**: `detect_harness_notification`(`PrMerged`/`PrClosed`/`PrUpdate`/`SessionResume`/`DelegatedTaskUpdate`/`InterThreadMessage`)이 세션 목표를 덮어쓰지 않고 상태만 안전하게 갱신하며, `turn_read_only` + 깨끗한 상태에서는 `fullyIdle=false`여도 즉시 종료를 허용합니다.
+  - **결함 #6 (PR URL & 리뷰 verdict)**: `gh pr create`의 응답 텍스트/JSON에서 PR URL을 추출하고(`VAR=$(gh pr create ...)` 포함), `task_status`는 명시적 `VERDICT: PASS|FAIL`(`crate::swarm::find_last_verdict`)이 확인될 때만 승인합니다.
+  - **결함 #7 (오래된 상태 TTL 정리)**: `BoulderStore::clear_older_than` 및 `agentwf clear --older-than DAYS`로 `paused`·`_*.json`·비소유 JSON을 보호하며 오래된 비일시정지 상태만 정리합니다.
+  - **GitHub 마일스톤 통합**: `LinkedIssue`/`IssueTracking`/`PrTracking` 마일스톤 필드, `IssueToolEvent::MilestoneAssigned`, `PrToolEvent::{PrClosed, PrMilestoneSet}`, `_milestones_cache.json`(`MilestoneCacheStore`·`PostToolUse` 패시브 캐싱·훅 무서브프로세스 `.git/config` 저장소 감지), 턴 시작 디렉티브 힌트(`inject_github_milestones`), `Stop` 게이트(`require_milestone`, `milestone_exclude_issues`), `issue link --milestone`, `pr set --milestone`, `agentwf milestone status|list|sync|assign|audit|clear` CLI 및 `plugin/rules/AGENTS.md` 1줄 규칙을 추가합니다.

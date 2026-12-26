@@ -17,4 +17,5 @@ Loaded automatically in Antigravity and T3 Code (no `/swarm` or skill call neede
 
 ## 3. Autonomous Completion Loop
 - Run checks directly or with `set -o pipefail` (no `|| true`).
+- When a repo defines open milestones, assign new/claimed actionable issues & PRs to the active operational milestone (match PR milestone to `Closes #<n>`, skip permanent ledger/state issues) and keep them current (`agentwf milestone sync|audit`).
 - Clear plan checkboxes, unlanded workers, verifier failures, and quality findings; respect Stop hooks (`agentwf pause` only if externally blocked).
