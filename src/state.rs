@@ -973,8 +973,10 @@ impl BoulderStore {
         }
     }
 
-    /// Remove only verified Boulder state JSON files matching schema and filename/conversation_id.
-    pub fn clear_all(&self) -> io::Result<usize> {
+    fn remove_matching_states<F>(&self, mut should_remove: F) -> io::Result<usize>
+    where
+        F: FnMut(&Path, &fs::Metadata, &str) -> bool,
+    {
         let entries = match fs::read_dir(&self.state_dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -984,7 +986,11 @@ impl BoulderStore {
         for entry_res in entries {
             let entry = entry_res?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
             if !meta.file_type().is_file() {
                 continue;
             }
@@ -999,6 +1005,9 @@ impl BoulderStore {
             if !is_owned_state_file(&path, stem) {
                 continue;
             }
+            if !should_remove(&path, &meta, stem) {
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => removed += 1,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1006,6 +1015,47 @@ impl BoulderStore {
             }
         }
         Ok(removed)
+    }
+
+    /// Remove only verified Boulder state JSON files matching schema and filename/conversation_id.
+    pub fn clear_all(&self) -> io::Result<usize> {
+        self.remove_matching_states(|_, _, _| true)
+    }
+
+    /// Remove verified non-paused Boulder state JSON files older than `days` days.
+    pub fn clear_older_than(&self, days: u64) -> io::Result<usize> {
+        if days == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "days must be >= 1",
+            ));
+        }
+        let threshold_secs = (days as f64) * 86_400.0;
+        let now = now_secs();
+        let sys_now = SystemTime::now();
+        self.remove_matching_states(|path, meta, stem| {
+            let (Some(val), LoadStatus::Ok) = read_json_object(path) else {
+                return false;
+            };
+            let Some(state) = parse_owned_state_value(val, stem) else {
+                return false;
+            };
+            if state.paused {
+                return false;
+            }
+            let age_secs = if state.updated_at > 0.0 && state.updated_at.is_finite() {
+                (now - state.updated_at).max(0.0)
+            } else {
+                match meta.modified() {
+                    Ok(mtime) => sys_now
+                        .duration_since(mtime)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0),
+                    Err(_) => 0.0,
+                }
+            };
+            age_secs > threshold_secs
+        })
     }
 
     pub fn list_states(&self) -> Vec<(BoulderState, LoadStatus)> {
@@ -1549,5 +1599,62 @@ mod tests {
         let (_, bad_status) = store.load("mig-bad");
         assert_eq!(bad_status, LoadStatus::Missing);
         assert!(!new_dir.join("mig-bad.json").exists());
+    }
+
+    #[test]
+    fn clear_older_than_prunes_only_old_unpaused_owned_states() {
+        let td = TestDir::new("clear-older-than");
+        let store = BoulderStore::new(Some(&td.0));
+
+        // days == 0 must return InvalidInput.
+        let zero_err = store.clear_older_than(0).unwrap_err();
+        assert_eq!(zero_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Missing state_dir returns Ok(0).
+        let missing_store = BoulderStore::new(Some(&td.0.join("missing-dir")));
+        assert_eq!(missing_store.clear_older_than(7).unwrap(), 0);
+
+        let now = now_secs();
+        let ten_days_ago = now - 10.0 * 86_400.0;
+
+        // Old non-paused state -> removed.
+        let mut old_active = default_state("old-active", None);
+        old_active.active = true;
+        old_active.paused = false;
+        old_active.updated_at = ten_days_ago;
+        atomic_write_json(&store.path_for("old-active"), &old_active).unwrap();
+
+        // Recent non-paused state -> kept.
+        store
+            .init_boulder("recent-active", "Recent", &[], "boulder", 3, &[])
+            .unwrap();
+
+        // Old paused state -> kept (never purge paused sessions).
+        let mut old_paused = default_state("old-paused", None);
+        old_paused.active = true;
+        old_paused.paused = true;
+        old_paused.updated_at = ten_days_ago;
+        atomic_write_json(&store.path_for("old-paused"), &old_paused).unwrap();
+
+        // State with updated_at <= 0.0 falls back to recent file mtime -> kept.
+        let mut zero_ts = default_state("zero-ts", None);
+        zero_ts.paused = false;
+        zero_ts.updated_at = 0.0;
+        atomic_write_json(&store.path_for("zero-ts"), &zero_ts).unwrap();
+
+        // _metrics.json and unrelated JSON files -> kept.
+        let metrics = td.0.join("_metrics.json");
+        fs::write(&metrics, r#"{"invocations":10}"#).unwrap();
+        let unrelated = td.0.join("settings.json");
+        fs::write(&unrelated, r#"{"theme":"dark"}"#).unwrap();
+
+        let removed = store.clear_older_than(7).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.exists("old-active"));
+        assert!(store.exists("recent-active"));
+        assert!(store.exists("old-paused"));
+        assert!(store.exists("zero-ts"));
+        assert!(metrics.is_file());
+        assert!(unrelated.is_file());
     }
 }
