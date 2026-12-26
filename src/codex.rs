@@ -19,10 +19,12 @@ use crate::github::{
     IssueToolEvent,
 };
 use crate::hooks::{
-    build_duplicate_directive_hint, build_milestone_directive_hint, collect_extra_stop_reasons,
-    detect_tool_result_error, effective_workspace_list, extract_edited_paths,
-    extract_shell_command_str, format_dirty_files_reason, format_session_summary, is_edit_tool,
+    build_duplicate_directive_hint, build_milestone_directive_hint, classify_shell_response,
+    collect_extra_stop_reasons, detect_tool_result_error, effective_workspace_list,
+    extract_edited_paths, extract_shell_command_str, format_dirty_files_reason,
+    format_failed_verification_reason, format_session_summary, is_edit_tool,
     is_ephemeral_or_external_edit_path, is_verification_tool_call, maybe_mirror_milestone_to_pr,
+    ShellOutcome,
 };
 use crate::metrics::{MetricEvent, MetricsStore};
 use crate::pr::{
@@ -393,6 +395,46 @@ fn load_codex_config(payload: &Value, fallback_ws: &[String]) -> ProjectConfig {
     }
 }
 
+fn extract_exec_session_id(tool_input: Option<&Value>) -> Option<String> {
+    let input = tool_input?;
+    match input {
+        Value::Object(map) => {
+            for key in ["session_id", "process_id"] {
+                if let Some(val) = map.get(key) {
+                    match val {
+                        Value::Number(n) => {
+                            if let Some(u) = n.as_u64() {
+                                return Some(u.to_string());
+                            }
+                            if let Some(i) = n.as_i64() {
+                                return Some(i.to_string());
+                            }
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                    return extract_exec_session_id(Some(&parsed));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn is_codex_shell_tool(tool_name: &str) -> bool {
     let norm = tool_name.trim().to_ascii_lowercase();
     matches!(
@@ -640,6 +682,8 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         }
     }
 
+    let incoming_turn_id =
+        non_empty_str(payload, "turn_id").map(|s| truncate_chars(s.trim(), 128));
     let turn_key = make_codex_turn_key(payload, &effective_prompt);
     let store = BoulderStore::new(state_dir);
 
@@ -657,7 +701,15 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             return json!({});
         }
 
-        if state.pending_continuation && state.matches_turn_input(&effective_prompt) {
+        let turn_id_differs = match (&incoming_turn_id, state.last_turn_id.trim()) {
+            (Some(inc), prev) if !prev.is_empty() => inc.as_str() != prev,
+            _ => false,
+        };
+
+        if state.pending_continuation
+            && !turn_id_differs
+            && state.matches_turn_input(&effective_prompt)
+        {
             state.pending_continuation = false;
             let _ = store.save(&mut state);
             return json!({});
@@ -674,6 +726,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
         clear_stop_blocker_progress(&mut state.swarm);
         state.last_user_input = normalize_turn_input(&effective_prompt);
         state.last_user_input_hash = fingerprint_turn_input(&effective_prompt);
+        state.last_turn_id = incoming_turn_id.unwrap_or_default();
         if let Some(dir) = cwd {
             state.workspace_paths = vec![dir.to_string()];
         }
@@ -795,7 +848,7 @@ pub fn handle_codex_user_prompt_submit(payload: &Value, state_dir: Option<&Path>
             }
         };
 
-        if should_save {
+        if should_save || !state.last_turn_id.is_empty() {
             let _ = store.save(&mut state);
         }
         let state_repo = if !state.pr.repo.trim().is_empty() {
@@ -909,7 +962,10 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
     }
     let tool_input = payload.get("tool_input");
     let tool_response = extract_codex_tool_response(payload);
-    let (has_error, error_str) = detect_codex_tool_error(payload, is_codex_shell_tool(tool_name));
+    let is_shell = is_codex_shell_tool(tool_name);
+    let is_write_stdin = tool_name.trim().eq_ignore_ascii_case("write_stdin");
+    let is_shell_like = is_shell || is_write_stdin;
+    let (has_error, error_str) = detect_codex_tool_error(payload, is_shell_like);
     let cwd = extract_cwd(payload);
     let store = BoulderStore::new(state_dir);
     let (cfg, effective_ws) = if let Some(dir) = cwd {
@@ -956,18 +1012,49 @@ pub fn handle_codex_post_tool_use(payload: &Value, state_dir: Option<&Path>) -> 
     let verify_cmd = detect_codex_verification(tool_name, tool_input)
         .or_else(|| detect_codex_extra_verification(tool_name, tool_input, &cfg));
     if let Some(cmd_summary) = verify_cmd {
-        let (_, ver_status) = store.record_verification(
-            sid,
-            &cmd_summary,
-            !has_error,
-            if has_error { &error_str } else { "" },
-        );
-        if ver_status == LoadStatus::Ok {
-            metric_events.push(if has_error {
-                MetricEvent::PostToolVerificationFail
-            } else {
-                MetricEvent::PostToolVerificationOk
-            });
+        let shell_outcome = if is_shell {
+            classify_shell_response(tool_response, has_error)
+        } else {
+            ShellOutcome::Terminal
+        };
+        match shell_outcome {
+            ShellOutcome::Running { session_id } => {
+                if let Some(ref psid) = session_id {
+                    let _ = store.record_pending_verification(sid, psid, &cmd_summary);
+                }
+            }
+            ShellOutcome::Terminal => {
+                let (_, ver_status) = store.record_verification(
+                    sid,
+                    &cmd_summary,
+                    !has_error,
+                    if has_error { &error_str } else { "" },
+                );
+                if ver_status == LoadStatus::Ok {
+                    metric_events.push(if has_error {
+                        MetricEvent::PostToolVerificationFail
+                    } else {
+                        MetricEvent::PostToolVerificationOk
+                    });
+                }
+            }
+        }
+    } else if is_write_stdin {
+        if let Some(exec_sid) = extract_exec_session_id(tool_input) {
+            if classify_shell_response(tool_response, has_error) == ShellOutcome::Terminal {
+                if let Some((_, LoadStatus::Ok)) = store.complete_pending_verification(
+                    sid,
+                    &exec_sid,
+                    !has_error,
+                    if has_error { &error_str } else { "" },
+                ) {
+                    metric_events.push(if has_error {
+                        MetricEvent::PostToolVerificationFail
+                    } else {
+                        MetricEvent::PostToolVerificationOk
+                    });
+                }
+            }
         }
     }
 
@@ -1042,6 +1129,19 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     let metrics = MetricsStore::new(state_dir);
     let (has_err, _) = detect_codex_tool_error(payload, false);
     if has_err {
+        if let Some(sid) = extract_session_id(payload) {
+            let store = BoulderStore::new(state_dir);
+            if let Some(_lock) = store.lock_for(sid) {
+                let (mut state, status) = store.load(sid);
+                if status == LoadStatus::Ok
+                    && state.pending_continuation
+                    && !load_codex_config(payload, &state.workspace_paths).disabled
+                {
+                    state.pending_continuation = false;
+                    let _ = store.save(&mut state);
+                }
+            }
+        }
         metrics.record_many(&[
             MetricEvent::CodexEvent,
             MetricEvent::StopTotal,
@@ -1127,6 +1227,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         && extra_reasons.is_empty()
         && pr_reasons.is_empty()
     {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record_many(&[MetricEvent::CodexEvent, MetricEvent::StopTotal]);
         return json!({});
@@ -1144,6 +1248,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     // If Codex signals stop_hook_active without persisted continuation state,
     // fail open immediately to prevent an unbounded continuation loop.
     if stop_hook_active && state.continuation_count == 0 {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record_many(&[
             MetricEvent::CodexEvent,
@@ -1153,6 +1261,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
         return json!({});
     }
     if state.continuation_count >= max_c {
+        if state.pending_continuation {
+            state.pending_continuation = false;
+            let _ = store.save(&mut state);
+        }
         drop(_lock);
         metrics.record_many(&[
             MetricEvent::CodexEvent,
@@ -1168,6 +1280,11 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
             &dirty_files,
             state.last_verification_ok,
         ));
+    } else if !state.turn_read_only
+        && state.last_verification_ok == Some(false)
+        && (state.last_edit_at.is_some() || !state.edited_this_turn.is_empty() || state.active)
+    {
+        reasons.push(format_failed_verification_reason(&state));
     }
     if state.active && !pending_items.is_empty() {
         let next_title = if !pending_items[0].title.trim().is_empty() {
@@ -1189,8 +1306,10 @@ pub fn handle_codex_stop(payload: &Value, state_dir: Option<&Path>) -> Value {
     if reasons.is_empty() {
         let had_blockers = !state.active_blockers.is_empty()
             || !state.swarm.last_blocker_fingerprint.is_empty()
-            || state.swarm.blocker_repeat_count > 0;
+            || state.swarm.blocker_repeat_count > 0
+            || state.pending_continuation;
         if had_blockers {
+            state.pending_continuation = false;
             state.active_blockers.clear();
             clear_stop_blocker_progress(&mut state.swarm);
             let _ = store.save(&mut state);
@@ -2230,5 +2349,326 @@ mod tests {
             ),
             json!({})
         );
+    }
+
+    #[test]
+    fn bug1_codex_async_exec_command_and_write_stdin_completion() {
+        let td = TestDir::new("codex-bug1");
+        let state_dir = td.0.join("state");
+        let store = BoulderStore::new(Some(&state_dir));
+        let metrics = MetricsStore::new(Some(&state_dir));
+        let sid = "s-async";
+
+        store.record_edit(sid, &["src/codex.rs".to_string()], None);
+
+        // 1. exec_command returns running session_id -> dirty_files NOT cleared, pending recorded.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "exec_command",
+                "tool_input": {"cmd": "cargo test --lib codex::"},
+                "tool_response": {"session_id": 4242, "output": "compiling..."}
+            }),
+            Some(&state_dir),
+        );
+        let st1 = store.load(sid).0;
+        assert_eq!(st1.dirty_files, vec!["src/codex.rs"]);
+        assert_eq!(st1.last_verification_ok, None);
+        assert_eq!(st1.pending_verifications.len(), 1);
+        assert_eq!(st1.pending_verifications[0].session_id, "4242");
+
+        // 2. Intermediate write_stdin still running -> dirty_files remains, pending remains.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "write_stdin",
+                "tool_input": {"session_id": 4242, "chars": ""},
+                "tool_response": "Chunk ID: c1\nWall time: 1.0s\nProcess running with session ID 4242\nOutput:\nrunning 5 tests"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.dirty_files, vec!["src/codex.rs"]);
+        assert_eq!(store.load(sid).0.pending_verifications.len(), 1);
+
+        // 3. Terminal failing write_stdin (JSON-encoded string tool_input) -> records fail & keeps dirty_files.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "write_stdin",
+                "tool_input": "{\"session_id\": 4242, \"chars\": \"\"}",
+                "tool_response": "Chunk ID: c2\nWall time: 2.0s\nProcess exited with code 101\nOutput:\nFAILED"
+            }),
+            Some(&state_dir),
+        );
+        let st_fail = store.load(sid).0;
+        assert_eq!(st_fail.dirty_files, vec!["src/codex.rs"]);
+        assert_eq!(st_fail.last_verification_ok, Some(false));
+        assert!(st_fail.pending_verifications.is_empty());
+        assert_eq!(metrics.load().post_tool_verifications_fail, 1);
+
+        // 4. New async exec_command with string process_id -> terminal passing write_stdin clears dirty_files.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "exec_command",
+                "tool_input": {"cmd": "cargo test --lib codex::"},
+                "tool_response": {"process_id": "proc-99", "status": "running"}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.dirty_files, vec!["src/codex.rs"]);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "write_stdin",
+                "tool_input": {"process_id": "proc-99", "chars": ""},
+                "tool_response": {"exit_code": 0, "output": "test result: ok"}
+            }),
+            Some(&state_dir),
+        );
+        let st_ok = store.load(sid).0;
+        assert!(st_ok.dirty_files.is_empty());
+        assert_eq!(st_ok.last_verification_ok, Some(true));
+        assert_eq!(metrics.load().post_tool_verifications_ok, 1);
+
+        // 5. Unknown session_id on write_stdin and post-edit stale completion must NOT clear new dirty_files.
+        store.record_edit(sid, &["src/hooks.rs".to_string()], None);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "write_stdin",
+                "tool_input": {"session_id": 99999},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.dirty_files, vec!["src/hooks.rs"]);
+
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "exec_command",
+                "tool_input": {"cmd": "cargo test"},
+                "tool_response": {"session_id": 5555}
+            }),
+            Some(&state_dir),
+        );
+        store.record_edit(sid, &["src/hooks.rs".to_string()], None);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "write_stdin",
+                "tool_input": {"session_id": 5555},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.dirty_files, vec!["src/hooks.rs"]);
+    }
+
+    #[test]
+    fn bug2_codex_stop_blocks_on_failed_verification_after_dirty_files_cleared() {
+        let td = TestDir::new("codex-bug2");
+        let state_dir = td.0.join("state");
+        let store = BoulderStore::new(Some(&state_dir));
+        let sid = "s-bug2";
+
+        // Edit -> cargo build clears dirty_files -> cargo test fails.
+        store.record_edit(sid, &["src/codex.rs".to_string()], None);
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo build"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(sid).0.dirty_files.is_empty());
+
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --lib codex::"},
+                "tool_response": {"exit_code": 101}
+            }),
+            Some(&state_dir),
+        );
+        assert!(store.load(sid).0.dirty_files.is_empty());
+        assert_eq!(store.load(sid).0.last_verification_ok, Some(false));
+
+        // Codex Stop blocks with failing command details.
+        let blk = dispatch_codex_hook(
+            "Stop",
+            &json!({"session_id": sid, "stop_hook_active": false}),
+            Some(&state_dir),
+        );
+        assert!(validate_codex_hook_output("Stop", &blk).is_empty());
+        assert_eq!(blk["decision"], "block");
+        let reason = blk["reason"].as_str().unwrap();
+        assert!(reason.contains("last verification failed"), "reason: {}", reason);
+        assert!(reason.contains("cargo test --lib codex::"), "reason: {}", reason);
+
+        // Passing cargo test unblocks Codex Stop.
+        dispatch_codex_hook(
+            "PostToolUse",
+            &json!({
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --lib codex::"},
+                "tool_response": {"exit_code": 0}
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "stop_hook_active": false}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn bug4_codex_continuation_reset_on_allow_stop_and_turn_id() {
+        let td = TestDir::new("codex-bug4");
+        let state_dir = td.0.join("state");
+        let store = BoulderStore::new(Some(&state_dir));
+        let sid = "s-bug4";
+
+        // 1. Turn 1 records last_turn_id, hits loop-breaker -> pending_continuation cleared.
+        dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "turn_id": "t-1",
+                "prompt": "계속해"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.last_turn_id, "t-1");
+
+        store.record_edit(sid, &["src/codex.rs".to_string()], None);
+        for _ in 0..3 {
+            let blk = dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "stop_hook_active": false}),
+                Some(&state_dir),
+            );
+            assert_eq!(blk["decision"], "block");
+            assert!(store.load(sid).0.pending_continuation);
+        }
+        assert_eq!(
+            dispatch_codex_hook(
+                "Stop",
+                &json!({"session_id": sid, "stop_hook_active": true}),
+                Some(&state_dir),
+            ),
+            json!({})
+        );
+        assert!(!store.load(sid).0.pending_continuation);
+        assert_eq!(store.load(sid).0.continuation_count, 3);
+
+        // Turn 2 with SAME prompt ("계속해") and new turn_id resets continuation_count = 0!
+        dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "turn_id": "t-2",
+                "prompt": "계속해"
+            }),
+            Some(&state_dir),
+        );
+        let st_t2 = store.load(sid).0;
+        assert_eq!(st_t2.continuation_count, 0);
+        assert_eq!(st_t2.last_turn_id, "t-2");
+
+        // 2. Stale pending_continuation: same turn_id preserves count, different turn_id resets count.
+        let (mut st, _) = store.load(sid);
+        st.continuation_count = 2;
+        st.pending_continuation = true;
+        store.save(&mut st).unwrap();
+
+        dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "turn_id": "t-2",
+                "prompt": "계속해"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.continuation_count, 2);
+        assert!(!store.load(sid).0.pending_continuation);
+
+        let (mut st2, _) = store.load(sid);
+        st2.pending_continuation = true;
+        store.save(&mut st2).unwrap();
+        dispatch_codex_hook(
+            "UserPromptSubmit",
+            &json!({
+                "session_id": sid,
+                "turn_id": "t-3",
+                "prompt": "계속해"
+            }),
+            Some(&state_dir),
+        );
+        assert_eq!(store.load(sid).0.continuation_count, 0);
+        assert_eq!(store.load(sid).0.last_turn_id, "t-3");
+
+        // 3. Error stop, read-only stop, and clean stop all clear pending_continuation.
+        for (label, payload, setup_ro, clean_dirty) in [
+            (
+                "error-stop",
+                json!({"session_id": sid, "error": "interrupted"}),
+                false,
+                false,
+            ),
+            (
+                "guard4-ro",
+                json!({"session_id": sid, "stop_hook_active": false}),
+                true,
+                true,
+            ),
+            (
+                "guard6-clean",
+                json!({"session_id": sid, "stop_hook_active": false}),
+                false,
+                true,
+            ),
+        ] {
+            let (mut s, _) = store.load(sid);
+            s.pending_continuation = true;
+            s.turn_read_only = setup_ro;
+            if clean_dirty {
+                s.dirty_files.clear();
+            } else {
+                s.dirty_files = vec!["src/codex.rs".to_string()];
+            }
+            store.save(&mut s).unwrap();
+            assert_eq!(
+                dispatch_codex_hook("Stop", &payload, Some(&state_dir)),
+                json!({}),
+                "{}",
+                label
+            );
+            assert!(
+                !store.load(sid).0.pending_continuation,
+                "{} must clear pending_continuation",
+                label
+            );
+        }
     }
 }

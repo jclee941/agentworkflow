@@ -391,6 +391,36 @@ fn strip_leading_env_and_wrappers(tokens: &[String]) -> &[String] {
     &tokens[idx..]
 }
 
+fn is_non_execution_flag(tok: &str) -> bool {
+    if matches!(tok, "-h" | "-V") {
+        return true;
+    }
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "--help"
+            | "--version"
+            | "--dry-run"
+            | "--no-run"
+            | "--collect-only"
+            | "--co"
+            | "--list"
+            | "--list-tests"
+            | "--listtests"
+            | "--show-config"
+            | "--showconfig"
+            | "--print-config"
+    )
+}
+
+fn pattern_explicitly_allows_flag(pattern_tokens: &[String], tok: &str) -> bool {
+    if tok.starts_with("--") {
+        pattern_tokens.iter().any(|p| p.eq_ignore_ascii_case(tok))
+    } else {
+        pattern_tokens.iter().any(|p| p == tok)
+    }
+}
+
 fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String]) -> bool {
     if pattern_tokens.is_empty() || segment_tokens.is_empty() {
         return false;
@@ -418,10 +448,16 @@ fn segment_matches_pattern(segment_tokens: &[String], pattern_tokens: &[String])
     if !first_matches {
         return false;
     }
-    seg[1..pattern_tokens.len()]
+    if !seg[1..pattern_tokens.len()]
         .iter()
         .zip(pattern_tokens[1..].iter())
         .all(|(s, p)| s == p)
+    {
+        return false;
+    }
+    !seg[pattern_tokens.len()..]
+        .iter()
+        .any(|tok| is_non_execution_flag(tok) && !pattern_explicitly_allows_flag(pattern_tokens, tok))
 }
 
 impl ProjectConfig {
@@ -799,6 +835,52 @@ mod tests {
     }
 
     #[test]
+    fn matches_extra_verify_command_rejects_non_execution_flags_preserving_case() {
+        let cfg = ProjectConfig {
+            extra_verify_commands: vec![
+                "just test".to_string(),
+                "./scripts/verify.sh".to_string(),
+                "./scripts/check.sh --dry-run".to_string(),
+            ],
+            ..ProjectConfig::default()
+        };
+
+        for rejected in [
+            "just test --help",
+            "just test -h",
+            "just test --version",
+            "just test -V",
+            "just test --dry-run",
+            "just test --release --dry-run",
+            "just test -- --help",
+            "./scripts/verify.sh -V",
+            "./scripts/verify.sh --help",
+            "./scripts/check.sh --dry-run --help",
+        ] {
+            assert!(
+                !cfg.matches_extra_verify_command(rejected),
+                "non-execution flag must be rejected: {}",
+                rejected
+            );
+        }
+
+        for accepted in [
+            "just test -v",
+            "just test --verbose",
+            "just test --release -v",
+            "./scripts/verify.sh -v --verbose",
+            "./scripts/check.sh --dry-run",
+            "./scripts/check.sh --dry-run -v",
+        ] {
+            assert!(
+                cfg.matches_extra_verify_command(accepted),
+                "execution flag should be accepted: {}",
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn new_project_config_fields_default_and_override() {
         let def = ProjectConfig::default();
         assert!(!def.require_issue_link);
@@ -1007,5 +1089,33 @@ mod tests {
         // Invalid types fail open cleanly.
         let invalid = parse_config_str(r#"{"work_cache_ttl_secs": "fast"}"#);
         assert_eq!(invalid, ProjectConfig::default());
+    }
+
+    #[test]
+    fn extra_verify_command_rejects_case_insensitive_non_exec_flags() {
+        let cfg = parse_config_str(
+            r#"{"extra_verify_commands": ["just test", "pytest", "cargo test"]}"#,
+        );
+        for blocked in [
+            "just test --list",
+            "just test --HELP",
+            "just test --Version",
+            "pytest --collect-only",
+            "pytest --CO",
+            "cargo test --no-run",
+            "just test --listTests",
+            "just test --show-config",
+            "just test --print-config",
+            "pytest -V",
+            "pytest -h",
+        ] {
+            assert!(
+                !cfg.matches_extra_verify_command(blocked),
+                "should block non-exec extra verify command: {}",
+                blocked
+            );
+        }
+        assert!(cfg.matches_extra_verify_command("pytest -v"));
+        assert!(cfg.matches_extra_verify_command("just test --verbose"));
     }
 }

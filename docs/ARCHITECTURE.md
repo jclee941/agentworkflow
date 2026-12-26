@@ -53,16 +53,16 @@ agentworkflow/
 ├── src/
 │   ├── lib.rs                         # 크레이트 공개 모듈 및 버전
 │   ├── main.rs                        # agentwf 진입점 (hook 고속 경로 포함)
-│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, swarm, edited_this_turn, active_blockers), TTL 정리(clear_older_than) 및 턴 디바운스
+│   ├── state.rs                       # 원자적 Boulder 상태 저장소(plan_file, issues, swarm, edited_this_turn, active_blockers, pending_verifications, last_verification_ok, last_turn_id, pending_continuation, record_edit_with_input), TTL 정리(clear_older_than) 및 턴 디바운스
 │   ├── classifier.rs                  # 한국어/영어 의도·카테고리(research/quick/deep/visual/ops)·울트라워크·하네스 알림(HarnessNotification) 분류기
 │   ├── plan.rs                        # Markdown Plan 체크박스 파서·자동 바인딩·256 KiB 상한 로더 (코드 펜스 무시)
-│   ├── quality.rs                     # 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
-│   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json, 21600s TTL)·.git/config 감지·{owner}/{repo} 해석·패시브 view/link_pull_request 백필·Closes #<n>·.github/ 템플릿
+│   ├── quality.rs                     # LineLexState(code_part/comment_part) 기반 편집 파일 품질 가드(충돌 마커, todo!/unimplemented!/NotImplementedError/debugger;, 선택적 comment_slop)
+│   ├── github.rs                      # GitHub 이슈·마일스톤 캐시(_milestones_cache.json, 21600s TTL)·.git/config 감지·{owner}/{repo} 해석·패시브 view/link_pull_request 백필·Working... 스피너 허용 JSON 추출(extract_json_value_from_text)·Closes #<n>·.github/ 템플릿
 │   ├── dup.rs                         # GitHub 중복 이슈·활성 PR/파일 충돌 캐시(_github_work_cache.json, 3600s TTL)·유사도/하드 충돌 검사·ack-dup 상태 관리
 │   ├── swarm.rs                       # Swarm/Worktree 원장, git push/범위/refspec 착지, 엄격 소유권 경로 추출, 반복 차단 에스컬레이션
 │   ├── routing.rs                     # Gemini+OpenCode DeepSeek 동적 모델 탐색·버전 랭킹·계층 설정·디렉티브 포맷터
-│   ├── hooks.rs                       # 엄격 protojson 핸들러, 종료코드·임시경로 필터, set -o pipefail/set -e 검증 파서
-│   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop)
+│   ├── hooks.rs                       # 엄격 protojson 핸들러, 종료코드·임시경로 필터, set -o pipefail/set -e·비실행 플래그 거부 검증 파서, ShellOutcome::Running 비동기 추적, last_turn_id/pending_continuation 제어
+│   ├── codex.rs                       # Codex CLI 훅 어댑터 (SessionStart/UserPromptSubmit/PostToolUse/Stop, exec_command session_id+write_stdin 비동기 검증 매칭, last_turn_id/pending_continuation 제어)
 │   ├── install.rs                     # 검증된 tar.zst 백업·rules/AGENTS.md 번들 검증·비파괴 Codex 병합 설치/제거 엔진
 │   ├── pr.rs                          # PR 수명주기(닫힘·마일스톤·응답 URL 추출)·명시 verdict 리뷰 게이트 추적
 │   ├── config.rs                      # 프로젝트별 .agentworkflow.json 오버라이드 로더·매처 (require_milestone auto/bool·exclude_labels·cache_ttl·check_github_duplicates·require_no_duplicates·work_cache_ttl_secs·routing 포함)
@@ -104,3 +104,10 @@ agentworkflow/
   - **결함 #7 (오래된 상태 TTL 정리)**: `BoulderStore::clear_older_than` 및 `agentwf clear --older-than DAYS`로 `paused`·`_*.json`·비소유 JSON을 보호하며 오래된 비일시정지 상태만 정리합니다.
   - **GitHub 마일스톤 통합**: `LinkedIssue`/`IssueTracking`/`PrTracking` 마일스톤 필드, `IssueToolEvent::MilestoneAssigned`, `PrToolEvent::{PrClosed, PrMilestoneSet}`, `_milestones_cache.json`(`MilestoneCacheStore`·기본 `21600`s `milestone_cache_ttl_secs`·`PostToolUse` 패시브 캐싱 및 `gh issue view`/`gh pr view`/`link_pull_request` 백필·훅 무서브프로세스 `.git/config` 저장소 감지·`{owner}/{repo}` 플레이스홀더 해석), 콜드/만료 캐시 포함 턴 시작 디렉티브 힌트(`inject_github_milestones`), 자동 강제 `Stop` 게이트(`require_milestone` 기본 `auto`: 열린 마일스톤 존재 시 자동 활성, `true`/`false` 지원; PR ↔ `Closes #<n>` 마일스톤 일치·닫힌 마일스톤 차단·`milestone_exclude_labels` 기본 `["improvement-loop-ledger", "improvement-loop-state"]`·`milestone_exclude_issues`), `issue link --milestone`, `pr set --milestone`, `agentwf milestone status|list|sync|create|update|close|assign [--apply]|audit [--strict] [--exclude-label LABEL]|clear` CLI 및 `plugin/rules/AGENTS.md` Section 4(`GitHub Milestones (Strict Keep-Current)`) 규칙을 포함합니다.
   - **GitHub 중복 이슈·활성 작업 가드**: `src/dup.rs`와 `_github_work_cache.json`(기본 `3600`s `work_cache_ttl_secs`)으로 열린 이슈·활성 PR 및 PR 대상 파일 목록을 훅 무서브프로세스 캐시로 유지하고, 턴 시작 시 `[github-dup]` 힌트를 주입합니다. `check_github_duplicates`(기본 `true`)와 `require_no_duplicates`(`None`=캐시 존재 시 하드 충돌 자동 차단, `Some(true)`=`>=0.60` 유사도 포함 엄격 차단, `Some(false)`=비활성화) 게이트, `agentwf issue sync|check-dup|audit [--strict]|ack-dup` CLI, `plugin/rules/AGENTS.md` Section 5(`GitHub Duplicate Issue & Active Work Guard`) 규칙을 포함합니다.
+  - **비동기 검증·품질 렉서·연속 턴 하드닝**:
+    - 비동기/진행 중 검증 추적: `pending_verifications` 및 `ShellOutcome::Running`으로 Codex `exec_command`(`session_id`) + `write_stdin` 매칭·완료와 Antigravity 백그라운드 `run_command`의 조기 통과 방지를 처리합니다.
+    - 빌드 후 검증 실패 가드: 선행 빌드가 `dirty_files`를 비운 뒤에도 `last_verification_ok == Some(false)`이면 `Stop`을 차단하며, 읽기 전용/무편집 세션에서는 fail-open을 유지합니다.
+    - 편집 후 승인 무효화: `record_edit_with_input`이 stale `pr.review_status="approved"`, `pr.review_task_id`, `swarm.verifier_passed` 및 편집 전 `pending_verifications`를 초기화합니다.
+    - 동일 프롬프트 새 턴 연속 초기화: `PreInvocation`/`UserPromptSubmit`에서 `last_turn_id`를 비교해 새 턴이면 `continuation_count`를 초기화하고, 모든 `Stop` 허용 경로에서 `pending_continuation=false`를 정리합니다.
+    - 비실행 검증 플래그 거부: `--help`, `-h`, `--version`, `-V`, `--no-run`, `--collect-only`, `--dry-run`, `make -n` 등을 검증 통과에서 제외하되 `-v` 상세 출력과 `bash -n` 구문 검사는 유지합니다.
+    - 언어 인식 어휘 스캐너 & `gh` 스피너 허용: `src/quality.rs`의 `LineLexState`가 `code_part`와 `comment_part`를 분리해 문자열 리터럴·인라인 주석 오탐을 막고, `src/github.rs`의 `extract_json_value_from_text`가 `gh` CLI 선행 `Working...` 스피너 출력을 건너뛰어 JSON을 파싱합니다.

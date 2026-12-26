@@ -218,26 +218,512 @@ fn contains_placeholder_comment_tag(line: &str) -> bool {
     false
 }
 
-fn detect_incomplete_marker(line: &str, trimmed: &str, ext: Option<&str>) -> Option<&'static str> {
-    if contains_placeholder_comment_tag(line) {
+fn detect_incomplete_marker(code_part: &str, comment_part: &str) -> Option<&'static str> {
+    if contains_placeholder_comment_tag(comment_part) {
         return Some("placeholder_comment");
     }
-    if is_comment_only_line(trimmed, ext) {
-        return None;
-    }
-    if contains_macro_call(line, "todo") {
+    if contains_macro_call(code_part, "todo") {
         return Some("todo_macro");
     }
-    if contains_macro_call(line, "unimplemented") {
+    if contains_macro_call(code_part, "unimplemented") {
         return Some("unimplemented_macro");
     }
-    if contains_raise_not_implemented(line) {
+    if contains_raise_not_implemented(code_part) {
         return Some("not_implemented_error");
     }
-    if contains_debugger_stmt(line) {
+    if contains_debugger_stmt(code_part) {
         return Some("debugger_statement");
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleQuoteMode {
+    CharLiteral,
+    StringEscaped,
+    StringRaw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BacktickMode {
+    None,
+    Escaped,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LexProfile {
+    rust_strings: bool,
+    python_strings: bool,
+    triple_double_quote: bool,
+    slash_line_comment: bool,
+    dash_line_comment: bool,
+    hash_line_comment: bool,
+    block_comment: bool,
+    nested_block_comment: bool,
+    double_quote_multiline: bool,
+    single_quote_mode: SingleQuoteMode,
+    backtick_mode: BacktickMode,
+}
+
+impl LexProfile {
+    const BASE: Self = Self {
+        rust_strings: false,
+        python_strings: false,
+        triple_double_quote: false,
+        slash_line_comment: false,
+        dash_line_comment: false,
+        hash_line_comment: false,
+        block_comment: false,
+        nested_block_comment: false,
+        double_quote_multiline: false,
+        single_quote_mode: SingleQuoteMode::StringEscaped,
+        backtick_mode: BacktickMode::None,
+    };
+
+    fn for_extension(ext: Option<&str>) -> Self {
+        match ext {
+            Some("rs") => Self {
+                rust_strings: true,
+                slash_line_comment: true,
+                block_comment: true,
+                nested_block_comment: true,
+                double_quote_multiline: true,
+                single_quote_mode: SingleQuoteMode::CharLiteral,
+                ..Self::BASE
+            },
+            Some("py" | "pyi") => Self {
+                python_strings: true,
+                hash_line_comment: true,
+                ..Self::BASE
+            },
+            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => Self {
+                slash_line_comment: true,
+                block_comment: true,
+                backtick_mode: BacktickMode::Escaped,
+                ..Self::BASE
+            },
+            Some("go") => Self {
+                slash_line_comment: true,
+                block_comment: true,
+                single_quote_mode: SingleQuoteMode::CharLiteral,
+                backtick_mode: BacktickMode::Raw,
+                ..Self::BASE
+            },
+            Some("sql") => Self {
+                dash_line_comment: true,
+                block_comment: true,
+                single_quote_mode: SingleQuoteMode::StringRaw,
+                ..Self::BASE
+            },
+            Some("lua") => Self {
+                dash_line_comment: true,
+                ..Self::BASE
+            },
+            Some("css" | "scss") => Self {
+                slash_line_comment: true,
+                block_comment: true,
+                ..Self::BASE
+            },
+            Some(e) if NO_HASH_COMMENT_EXTENSIONS.contains(&e) => Self {
+                triple_double_quote: matches!(e, "java" | "kt" | "kts" | "swift" | "cs"),
+                slash_line_comment: true,
+                block_comment: true,
+                nested_block_comment: matches!(e, "kt" | "kts" | "swift"),
+                single_quote_mode: SingleQuoteMode::CharLiteral,
+                ..Self::BASE
+            },
+            Some("sh" | "bash" | "zsh" | "ksh" | "fish") => Self {
+                hash_line_comment: true,
+                single_quote_mode: SingleQuoteMode::StringRaw,
+                ..Self::BASE
+            },
+            _ => Self {
+                hash_line_comment: true,
+                ..Self::BASE
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexMode {
+    Code,
+    BlockComment { depth: usize },
+    RustRawString { hashes: usize },
+    DoubleQuote,
+    SingleQuote,
+    TripleQuote { quote: u8 },
+    Backtick { escaped: bool },
+}
+
+/// Fast, single-pass, language-aware per-file lexical splitter that separates
+/// executable code from string literals and comments across lines.
+struct LineLexState {
+    profile: LexProfile,
+    mode: LexMode,
+}
+
+fn push_space_boundary(buf: &mut String) {
+    if !buf.ends_with(' ') {
+        buf.push(' ');
+    }
+}
+
+fn match_python_string_open(bytes: &[u8], pos: usize) -> Option<(usize, u8, bool)> {
+    let prefix_allowed = pos == 0 || !is_word_byte(bytes[pos - 1]);
+    let mut i = pos;
+
+    if prefix_allowed {
+        let b0 = bytes.get(i).copied().map(|b| b.to_ascii_lowercase());
+        let b1 = bytes.get(i + 1).copied().map(|b| b.to_ascii_lowercase());
+        let two_char = matches!(
+            (b0, b1),
+            (Some(b'r'), Some(b'f'))
+                | (Some(b'f'), Some(b'r'))
+                | (Some(b'r'), Some(b'b'))
+                | (Some(b'b'), Some(b'r'))
+        );
+        if two_char && matches!(bytes.get(i + 2), Some(b'"' | b'\'')) {
+            i += 2;
+        } else if matches!(b0, Some(b'r' | b'f' | b'b' | b'u'))
+            && matches!(bytes.get(i + 1), Some(b'"' | b'\''))
+        {
+            i += 1;
+        }
+    }
+
+    let quote = match bytes.get(i) {
+        Some(&q @ (b'"' | b'\'')) => q,
+        _ => return None,
+    };
+    if bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote) {
+        Some((i + 3, quote, true))
+    } else {
+        Some((i + 1, quote, false))
+    }
+}
+
+impl LineLexState {
+    fn for_extension(ext: Option<&str>) -> Self {
+        Self {
+            profile: LexProfile::for_extension(ext),
+            mode: LexMode::Code,
+        }
+    }
+
+    /// Split `line` into `(code_part, comment_part)`, replacing non-code spans
+    /// in `code_part` with ASCII spaces so word boundaries remain intact.
+    fn split_line(&mut self, line: &str) -> (String, String) {
+        let bytes = line.as_bytes();
+        let mut code = String::with_capacity(line.len());
+        let mut comment = String::new();
+        let mut i = 0usize;
+        let mut line_continued = false;
+
+        while i < bytes.len() {
+            match self.mode {
+                LexMode::BlockComment { mut depth } => {
+                    let start = i;
+                    while i < bytes.len() {
+                        if self.profile.nested_block_comment
+                            && bytes[i] == b'/'
+                            && bytes.get(i + 1) == Some(&b'*')
+                        {
+                            depth += 1;
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    if !comment.is_empty() && start == 0 {
+                        push_space_boundary(&mut comment);
+                    }
+                    comment.push_str(&line[start..i]);
+                    push_space_boundary(&mut code);
+                    self.mode = if depth == 0 {
+                        LexMode::Code
+                    } else {
+                        LexMode::BlockComment { depth }
+                    };
+                }
+                LexMode::RustRawString { hashes } => {
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#'))
+                        {
+                            i += 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_space_boundary(&mut code);
+                    if closed {
+                        self.mode = LexMode::Code;
+                    }
+                }
+                LexMode::TripleQuote { quote } => {
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if self.profile.python_strings && bytes[i] == b'\\' {
+                            if i + 1 < bytes.len() {
+                                i += 1;
+                                let step = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                                i += step;
+                            } else {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[i] == quote
+                            && bytes.get(i + 1) == Some(&quote)
+                            && bytes.get(i + 2) == Some(&quote)
+                        {
+                            i += 3;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_space_boundary(&mut code);
+                    if closed {
+                        self.mode = LexMode::Code;
+                    }
+                }
+                LexMode::Backtick { escaped } => {
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if escaped && bytes[i] == b'\\' {
+                            if i + 1 < bytes.len() {
+                                i += 1;
+                                let step = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                                i += step;
+                            } else {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'`' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_space_boundary(&mut code);
+                    if closed {
+                        self.mode = LexMode::Code;
+                    }
+                }
+                LexMode::DoubleQuote => {
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            if i + 1 < bytes.len() {
+                                i += 1;
+                                let step = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                                i += step;
+                            } else {
+                                line_continued = true;
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_space_boundary(&mut code);
+                    if closed {
+                        self.mode = LexMode::Code;
+                    }
+                }
+                LexMode::SingleQuote => {
+                    let allow_escape =
+                        self.profile.single_quote_mode == SingleQuoteMode::StringEscaped;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if allow_escape && bytes[i] == b'\\' {
+                            if i + 1 < bytes.len() {
+                                i += 1;
+                                let step = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                                i += step;
+                            } else {
+                                line_continued = true;
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    push_space_boundary(&mut code);
+                    if closed {
+                        self.mode = LexMode::Code;
+                    }
+                }
+                LexMode::Code => {
+                    if (self.profile.slash_line_comment
+                        && bytes[i] == b'/'
+                        && bytes.get(i + 1) == Some(&b'/'))
+                        || (self.profile.dash_line_comment
+                            && bytes[i] == b'-'
+                            && bytes.get(i + 1) == Some(&b'-'))
+                        || (self.profile.hash_line_comment && bytes[i] == b'#')
+                    {
+                        if !comment.is_empty() {
+                            push_space_boundary(&mut comment);
+                        }
+                        comment.push_str(&line[i..]);
+                        push_space_boundary(&mut code);
+                        break;
+                    }
+
+                    if self.profile.block_comment
+                        && bytes[i] == b'/'
+                        && bytes.get(i + 1) == Some(&b'*')
+                    {
+                        if !comment.is_empty() {
+                            push_space_boundary(&mut comment);
+                        }
+                        comment.push_str("/*");
+                        push_space_boundary(&mut code);
+                        self.mode = LexMode::BlockComment { depth: 1 };
+                        i += 2;
+                        continue;
+                    }
+
+                    if self.profile.rust_strings {
+                        if let Some((after_open, hashes)) = match_raw_string_open(bytes, i) {
+                            push_space_boundary(&mut code);
+                            self.mode = LexMode::RustRawString { hashes };
+                            i = after_open;
+                            continue;
+                        }
+                        if (bytes[i] == b'b' || bytes[i] == b'c')
+                            && bytes.get(i + 1) == Some(&b'"')
+                            && (i == 0 || !is_word_byte(bytes[i - 1]))
+                        {
+                            push_space_boundary(&mut code);
+                            self.mode = LexMode::DoubleQuote;
+                            i += 2;
+                            continue;
+                        }
+                    }
+
+                    if self.profile.python_strings {
+                        if let Some((after_open, quote, is_triple)) =
+                            match_python_string_open(bytes, i)
+                        {
+                            push_space_boundary(&mut code);
+                            self.mode = if is_triple {
+                                LexMode::TripleQuote { quote }
+                            } else if quote == b'"' {
+                                LexMode::DoubleQuote
+                            } else {
+                                LexMode::SingleQuote
+                            };
+                            i = after_open;
+                            continue;
+                        }
+                    }
+
+                    if self.profile.triple_double_quote
+                        && bytes[i] == b'"'
+                        && bytes.get(i + 1) == Some(&b'"')
+                        && bytes.get(i + 2) == Some(&b'"')
+                    {
+                        push_space_boundary(&mut code);
+                        self.mode = LexMode::TripleQuote { quote: b'"' };
+                        i += 3;
+                        continue;
+                    }
+
+                    if bytes[i] == b'"' {
+                        push_space_boundary(&mut code);
+                        self.mode = LexMode::DoubleQuote;
+                        i += 1;
+                        continue;
+                    }
+
+                    if bytes[i] == b'\'' {
+                        match self.profile.single_quote_mode {
+                            SingleQuoteMode::CharLiteral => {
+                                if let Some(after_char) = skip_char_literal(line, i) {
+                                    push_space_boundary(&mut code);
+                                    i = after_char;
+                                    continue;
+                                }
+                            }
+                            SingleQuoteMode::StringEscaped | SingleQuoteMode::StringRaw => {
+                                push_space_boundary(&mut code);
+                                self.mode = LexMode::SingleQuote;
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if bytes[i] == b'`' {
+                        match self.profile.backtick_mode {
+                            BacktickMode::Escaped => {
+                                push_space_boundary(&mut code);
+                                self.mode = LexMode::Backtick { escaped: true };
+                                i += 1;
+                                continue;
+                            }
+                            BacktickMode::Raw => {
+                                push_space_boundary(&mut code);
+                                self.mode = LexMode::Backtick { escaped: false };
+                                i += 1;
+                                continue;
+                            }
+                            BacktickMode::None => {}
+                        }
+                    }
+
+                    if bytes[i] < 0x80 {
+                        code.push(bytes[i] as char);
+                        i += 1;
+                    } else if let Some(ch) = line[i..].chars().next() {
+                        code.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        if self.mode == LexMode::DoubleQuote
+            && !self.profile.double_quote_multiline
+            && !line_continued
+        {
+            self.mode = LexMode::Code;
+        }
+        if self.mode == LexMode::SingleQuote && !line_continued {
+            self.mode = LexMode::Code;
+        }
+
+        (code, comment)
+    }
 }
 
 fn read_text_file_bounded(path: &Path) -> Option<String> {
@@ -287,6 +773,8 @@ fn match_raw_string_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
         i += 2;
     } else if bytes.get(i) == Some(&b'r') && bytes.get(i + 1) == Some(&b'b') {
         i += 2;
+    } else if bytes.get(i) == Some(&b'c') && bytes.get(i + 1) == Some(&b'r') {
+        i += 2;
     } else if bytes.get(i) == Some(&b'r') {
         i += 1;
     } else {
@@ -310,7 +798,11 @@ fn skip_char_literal(line: &str, pos: usize) -> Option<usize> {
     let rest = &line[pos + 1..];
     let mut chars = rest.char_indices();
     let (_, first) = chars.next()?;
+    if first == '\'' {
+        return None;
+    }
     if first == '\\' {
+        let (_, _escaped) = chars.next()?;
         let mut depth = 0usize;
         for (idx, ch) in chars {
             depth += 1;
@@ -534,6 +1026,7 @@ pub fn scan_files_for_issues(paths: &[String], options: QualityOptions) -> Vec<Q
         let is_rust = ext.as_deref() == Some("rs");
         let check_incomplete = !is_test_path(path);
         let mut cfg_tracker = RustCfgTestTracker::default();
+        let mut lex_state = LineLexState::for_extension(ext.as_deref());
         let mut non_empty_lines = 0usize;
         let mut comment_only_lines = 0usize;
 
@@ -564,14 +1057,17 @@ pub fn scan_files_for_issues(paths: &[String], options: QualityOptions) -> Vec<Q
                 false
             };
 
-            if check_incomplete && !in_rust_cfg_test {
-                if let Some(kind) = detect_incomplete_marker(line, trimmed, ext.as_deref()) {
-                    findings.push(QualityFinding {
-                        path: path.clone(),
-                        line: line_no,
-                        kind: kind.to_string(),
-                        snippet: truncate_chars(trimmed, MAX_SNIPPET_CHARS),
-                    });
+            if check_incomplete {
+                let (code_part, comment_part) = lex_state.split_line(line);
+                if !in_rust_cfg_test {
+                    if let Some(kind) = detect_incomplete_marker(&code_part, &comment_part) {
+                        findings.push(QualityFinding {
+                            path: path.clone(),
+                            line: line_no,
+                            kind: kind.to_string(),
+                            snippet: truncate_chars(trimmed, MAX_SNIPPET_CHARS),
+                        });
+                    }
                 }
             }
         }
@@ -812,6 +1308,175 @@ mod tests {{\n\
         let findings = scan_files_for_issues(&[p], QualityOptions::default());
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].snippet.chars().count(), MAX_SNIPPET_CHARS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_rust_markers_inside_strings_raw_strings_byte_strings_and_inline_comments() {
+        let dir = make_temp_dir("rust-lex");
+        let src = concat!(
+            "pub const HINT: &str = \"Replace ", "todo", "!() before shipping.\";\n",
+            "pub const RAW: &str = r#\"", "unimplemented", "!()\"#;\n",
+            "pub const RAW_BYTE: &[u8] = br#\"", "todo", "!()\"#;\n",
+            "pub const BYTE_STR: &[u8] = b\"", "todo", "!()\";\n",
+            "pub const ESCAPED: &str = \"quote \\\" ", "todo", "!() \\\"\";\n",
+            "pub const MULTILINE_RAW: &str = r##\"\n",
+            "    ", "todo", "!();\n",
+            "    ", "TODO", ": implement inside raw string\n",
+            "\"##;\n",
+            "pub const CHAR_QUOTE: char = '\"';\n",
+            "pub const CHAR_ESC: char = '\\'';\n",
+            "pub fn ok<'a, 'b>(x: &'a str, _y: &'b str) -> &'a str {\n",
+            "    let n = 1; // ", "todo", "!() in inline comment\n",
+            "    /* nested /* block */ ", "unimplemented", "!() */\n",
+            "    let _ = x;\n",
+            "    \"ok\"\n",
+            "}\n",
+        );
+        let p = write_file(&dir.join("src/clean.rs"), src);
+        let findings = scan_files_for_issues(&[p], QualityOptions::default());
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+
+        let same_line_src = concat!(
+            "pub fn mixed<'a>(s: &'a str) {\n",
+            "    let _c = '\\'';\n",
+            "    let _s = \"ok\"; ", "todo", "!();\n",
+            "    let _ = s;\n",
+            "}\n",
+        );
+        let p_mixed = write_file(&dir.join("src/mixed.rs"), same_line_src);
+        let mixed_findings = scan_files_for_issues(&[p_mixed], QualityOptions::default());
+        assert_eq!(mixed_findings.len(), 1);
+        assert_eq!(mixed_findings[0].kind, "todo_macro");
+        assert_eq!(mixed_findings[0].line, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_strings_and_multiline_triple_quotes_avoid_false_positives() {
+        let dir = make_temp_dir("py-lex");
+        let clean_src = concat!(
+            "MSG = \"raise NotImplementedError\"\n",
+            "SINGLE = 'raise NotImplementedError'\n",
+            "DOC = \"\"\"\n",
+            "Example:\n",
+            "    raise NotImplementedError('demo')\n",
+            "    ", "TODO", ": implement inside docstring\n",
+            "\"\"\"\n",
+            "RAW_DOC = r'''\n",
+            "raise NotImplementedError\n",
+            "'''\n",
+            "FMT_DOC = f\"\"\"raise NotImplementedError\"\"\"\n",
+            "x = 1  # raise NotImplementedError in comment\n",
+        );
+        let p_clean = write_file(&dir.join("src/clean.py"), clean_src);
+        let clean_findings = scan_files_for_issues(&[p_clean], QualityOptions::default());
+        assert!(
+            clean_findings.is_empty(),
+            "unexpected findings: {clean_findings:?}"
+        );
+
+        let real_src = concat!(
+            "def f():\n",
+            "    msg = \"ok\"\n",
+            "    raise NotImplementedError(msg)\n",
+        );
+        let p_real = write_file(&dir.join("src/real.py"), real_src);
+        let real_findings = scan_files_for_issues(&[p_real], QualityOptions::default());
+        assert_eq!(real_findings.len(), 1);
+        assert_eq!(real_findings[0].kind, "not_implemented_error");
+        assert_eq!(real_findings[0].line, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_ts_strings_and_template_literals_avoid_false_positives() {
+        let dir = make_temp_dir("js-lex");
+        let clean_src = concat!(
+            "const a = \"debugger;\";\n",
+            "const b = 'debugger;';\n",
+            "const c = `debugger;`;\n",
+            "const d = `\n",
+            "  debugger;\n",
+            "  ", "TODO", ": implement inside template\n",
+            "`;\n",
+            "const e = 1; // debugger;\n",
+            "/* debugger; */\n",
+        );
+        let p_clean = write_file(&dir.join("src/clean.ts"), clean_src);
+        let clean_findings = scan_files_for_issues(&[p_clean], QualityOptions::default());
+        assert!(
+            clean_findings.is_empty(),
+            "unexpected findings: {clean_findings:?}"
+        );
+
+        let real_src = concat!(
+            "function run() {\n",
+            "  const s = `ok`; debugger;\n",
+            "}\n",
+        );
+        let p_real = write_file(&dir.join("src/real.ts"), real_src);
+        let real_findings = scan_files_for_issues(&[p_real], QualityOptions::default());
+        assert_eq!(real_findings.len(), 1);
+        assert_eq!(real_findings[0].kind, "debugger_statement");
+        assert_eq!(real_findings[0].line, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placeholder_tags_trigger_only_in_comments_not_strings() {
+        let dir = make_temp_dir("placeholder-lex");
+        let rs_src = concat!(
+            "pub const S1: &str = \"", "TODO", ": implement\";\n",
+            "pub const S2: &str = \"", "FIXME", ": implement\";\n",
+            "/// ", "TODO", ": implement doc\n",
+            "let x = 1; // ", "TODO", ": implement inline\n",
+            "/* ", "TBD", ": implement block */\n",
+        );
+        let p_rs = write_file(&dir.join("src/tags.rs"), rs_src);
+
+        let py_src = concat!(
+            "S = \"", "TODO", ": implement\"\n",
+            "x = 1 # ", "FIXME", ": implement\n",
+        );
+        let p_py = write_file(&dir.join("src/tags.py"), py_src);
+
+        let sh_src = concat!(
+            "echo \"", "TODO", ": implement\"\n",
+            "echo '", "FIXME", ": implement'\n",
+            "# ", "TODO", ": implement shell\n",
+        );
+        let p_sh = write_file(&dir.join("src/tags.sh"), sh_src);
+
+        let sql_src = concat!(
+            "SELECT '", "TODO", ": implement';\n",
+            "-- ", "TODO", ": implement sql\n",
+        );
+        let p_sql = write_file(&dir.join("src/tags.sql"), sql_src);
+
+        let findings = scan_files_for_issues(&[p_rs, p_py, p_sh, p_sql], QualityOptions::default());
+        let summary: Vec<(&str, usize, &str)> = findings
+            .iter()
+            .map(|f| {
+                let name = Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                (name, f.line, f.kind.as_str())
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("tags.rs", 3, "placeholder_comment"),
+                ("tags.rs", 4, "placeholder_comment"),
+                ("tags.rs", 5, "placeholder_comment"),
+                ("tags.py", 2, "placeholder_comment"),
+                ("tags.sh", 3, "placeholder_comment"),
+                ("tags.sql", 2, "placeholder_comment"),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

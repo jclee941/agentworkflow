@@ -1069,18 +1069,69 @@ fn strip_redirections(tokens: Vec<ShellToken>) -> Vec<ShellToken> {
     out
 }
 
+const MAX_LEADING_NON_JSON_LINES: usize = 12;
+
+fn parse_json_object_or_array(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .filter(|v| v.is_array() || v.is_object())
+    } else {
+        None
+    }
+}
+
+fn parse_json_after_leading_lines(text: &str, max_skipped_lines: usize) -> Option<Value> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(val) = parse_json_object_or_array(text) {
+        return Some(val);
+    }
+
+    let mut offset = 0usize;
+    let mut skipped = 0usize;
+    for raw_line in text.split('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = if line_end < text.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+
+        let line_trimmed = raw_line.trim();
+        if line_trimmed.starts_with('[') || line_trimmed.starts_with('{') {
+            if let Some(val) = parse_json_object_or_array(&text[line_start..]) {
+                return Some(val);
+            }
+        }
+        if let Some(cr_pos) = raw_line.rfind('\r') {
+            let after_cr = &raw_line[cr_pos + 1..];
+            let after_cr_trimmed = after_cr.trim_start();
+            if after_cr_trimmed.starts_with('[') || after_cr_trimmed.starts_with('{') {
+                if let Some(val) = parse_json_object_or_array(&text[line_start + cr_pos + 1..]) {
+                    return Some(val);
+                }
+            }
+        }
+        skipped += 1;
+        if skipped > max_skipped_lines {
+            break;
+        }
+    }
+    None
+}
+
 pub(crate) fn extract_json_value_from_text(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        if let Some(val) = serde_json::from_str::<Value>(trimmed)
-            .ok()
-            .filter(|v| v.is_array() || v.is_object())
-        {
-            return Some(val);
-        }
+    if let Some(val) = parse_json_object_or_array(trimmed) {
+        return Some(val);
     }
 
     let mut offset = 0usize;
@@ -1095,12 +1146,8 @@ pub(crate) fn extract_json_value_from_text(raw: &str) -> Option<Value> {
         let lower = line_trimmed.to_ascii_lowercase();
 
         if line_trimmed == "---" {
-            let rem = raw[after_line..].trim();
-            if rem.starts_with('[') || rem.starts_with('{') {
-                if let Some(val) = serde_json::from_str::<Value>(rem)
-                    .ok()
-                    .filter(|v| v.is_array() || v.is_object())
-                {
+            if let Some(rem) = raw.get(after_line..) {
+                if let Some(val) = parse_json_after_leading_lines(rem, MAX_LEADING_NON_JSON_LINES) {
                     return Some(val);
                 }
             }
@@ -1115,14 +1162,11 @@ pub(crate) fn extract_json_value_from_text(raw: &str) -> Option<Value> {
             if let Some(plen) = prefix_len {
                 let leading_ws = raw_line.len() - raw_line.trim_start().len();
                 let after_prefix = offset + leading_ws + plen;
-                if let Some(rem) = raw.get(after_prefix..).map(str::trim) {
-                    if rem.starts_with('[') || rem.starts_with('{') {
-                        if let Some(val) = serde_json::from_str::<Value>(rem)
-                            .ok()
-                            .filter(|v| v.is_array() || v.is_object())
-                        {
-                            return Some(val);
-                        }
+                if let Some(rem) = raw.get(after_prefix..) {
+                    if let Some(val) =
+                        parse_json_after_leading_lines(rem, MAX_LEADING_NON_JSON_LINES)
+                    {
+                        return Some(val);
                     }
                 }
             }
@@ -1130,7 +1174,7 @@ pub(crate) fn extract_json_value_from_text(raw: &str) -> Option<Value> {
         offset = after_line;
     }
 
-    None
+    parse_json_after_leading_lines(trimmed, MAX_LEADING_NON_JSON_LINES)
 }
 
 fn parse_json_object_value(val: &Value) -> Option<Value> {
@@ -6579,6 +6623,38 @@ esac
     }
 
     #[test]
+    fn extract_json_value_from_text_skips_gh_spinner_and_backfills_milestone() {
+        let spinner_obj = "Command exited with code 0.\n\nCommand output:\nWorking...\r\n{\"number\":10,\"milestone\":{\"number\":2,\"title\":\"M2\"}}";
+        let parsed_obj = extract_json_value_from_text(spinner_obj).expect("should extract object");
+        assert_eq!(parsed_obj["number"], 10);
+        assert_eq!(parsed_obj["milestone"]["number"], 2);
+
+        let events = detect_issue_tool_events(
+            "run_command",
+            Some(&json!({"CommandLine": "gh issue view 10 --json number,milestone,labels,title,url"})),
+            Some(&json!({"output": spinner_obj})),
+            false,
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            IssueToolEvent::IssueMetadataObserved {
+                number: Some(10),
+                milestone_number: Some(2),
+                milestone_title: Some(title),
+                ..
+            } if title == "M2"
+        )));
+
+        let spinner_arr = "Working...\n[{\"number\":1,\"title\":\"M1\",\"state\":\"open\"}]";
+        let parsed_arr = extract_json_value_from_text(spinner_arr).expect("should extract array");
+        assert!(parsed_arr.is_array());
+        assert_eq!(parsed_arr[0]["number"], 1);
+        assert_eq!(parsed_arr[0]["title"], "M1");
+
+        assert!(extract_json_value_from_text("Working...\nnot json").is_none());
+    }
+
+    #[test]
     fn short_flag_m_equals_and_compact_consistency() {
         for (cmd, expected_num) in [
             ("gh -R owner/repo issue edit 10 -m=1", 1),
@@ -7219,5 +7295,18 @@ esac
 
         // Assign milestone to issue/PR
         assign_issue_milestone_via_gh("Owner/Repo", 12, 5, Some(&bin)).unwrap();
+    }
+
+    #[test]
+    fn extract_json_tolerates_bracketed_log_prefix_and_cr_spinner() {
+        let bracketed = "Command exited with code 0.\n\nCommand output:\n[info] Working...\n{\"number\":10,\"milestone\":{\"number\":2,\"title\":\"M2\"}}";
+        let val = extract_json_value_from_text(bracketed).expect("should skip [info] prefix");
+        assert_eq!(val["number"], 10);
+        assert_eq!(val["milestone"]["number"], 2);
+
+        let cr_spinner = "Working...\r{\"number\":11,\"milestone\":{\"number\":3,\"title\":\"M3\"}}";
+        let val2 = extract_json_value_from_text(cr_spinner).expect("should parse after CR spinner");
+        assert_eq!(val2["number"], 11);
+        assert_eq!(val2["milestone"]["number"], 3);
     }
 }
