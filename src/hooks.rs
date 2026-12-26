@@ -245,6 +245,8 @@ pub const VERIFY_TOOL_NAMES: &[&str] = &[
     "fast_run_checks",
 ];
 
+pub const PLAN_TOOL_NAMES: &[&str] = &["update_steps"];
+
 pub fn is_edit_tool(tool_name: &str) -> bool {
     let norm = normalize_tool_name(tool_name);
     EDIT_TOOL_NAMES.contains(&norm.as_str())

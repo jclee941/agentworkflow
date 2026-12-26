@@ -512,6 +512,13 @@ fn is_plumbing_command(base: &str) -> bool {
             | "pwd"
             | "mkdir"
             | "touch"
+            | "git"
+            | "ls"
+            | "stat"
+            | "date"
+            | "cp"
+            | "mv"
+            | "rm"
     )
 }
 
@@ -933,6 +940,10 @@ mod tests {
         assert_eq!(
             infer_verify_command_scope("cargo test && pnpm typecheck"),
             VerifyScope::Languages(vec!["rust", "js_ts"])
+        );
+        assert_eq!(
+            infer_verify_command_scope("set -euo pipefail\ncargo test\ngit status"),
+            VerifyScope::Languages(vec!["rust"])
         );
         assert_eq!(
             infer_verify_command_scope("go test ./..."),
